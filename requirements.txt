@@ -1,0 +1,11 @@
+requests>=2.31.0
+pydantic>=2.5.0
+rich>=13.7.0
+click>=8.1.0
+pandas>=2.1.0
+numpy>=1.24.0
+python-dotenv>=1.0.0
+pytz>=2023.3
+yfinance>=0.2.35
+nse>=0.1.0
+nsemine>=0.1.0

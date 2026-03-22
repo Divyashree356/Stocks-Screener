@@ -1,0 +1,97 @@
+{
+    "nifty50": {
+        "name": "Nifty 50",
+        "description": "Top 50 large-cap companies",
+        "nse_index_id": "NIFTY 50"
+    },
+    "nifty100": {
+        "name": "Nifty 100",
+        "description": "Top 100 companies by market cap",
+        "nse_index_id": "NIFTY 100"
+    },
+    "niftynext50": {
+        "name": "Nifty Next 50",
+        "description": "Next 50 after Nifty 50",
+        "nse_index_id": "NIFTY NEXT 50"
+    },
+    "niftybank": {
+        "name": "Nifty Bank",
+        "description": "Top banking stocks",
+        "nse_index_id": "NIFTY BANK"
+    },
+    "niftymidcap50": {
+        "name": "Nifty Midcap 50",
+        "description": "Top 50 mid-cap companies",
+        "nse_index_id": "NIFTY MIDCAP 50"
+    },
+    "niftymidcap100": {
+        "name": "Nifty Midcap 100",
+        "description": "Top 100 mid-cap companies",
+        "nse_index_id": "NIFTY MIDCAP 100"
+    },
+    "niftysmallcap100": {
+        "name": "Nifty Smallcap 100",
+        "description": "Top 100 small-cap companies",
+        "nse_index_id": "NIFTY SMLCAP 100"
+    },
+    "niftyit": {
+        "name": "Nifty IT",
+        "description": "Top IT sector stocks",
+        "nse_index_id": "NIFTY IT"
+    },
+    "niftypharma": {
+        "name": "Nifty Pharma",
+        "description": "Top pharma sector stocks",
+        "nse_index_id": "NIFTY PHARMA"
+    },
+    "niftyauto": {
+        "name": "Nifty Auto",
+        "description": "Top auto sector stocks",
+        "nse_index_id": "NIFTY AUTO"
+    },
+    "niftymetal": {
+        "name": "Nifty Metal",
+        "description": "Top metal sector stocks",
+        "nse_index_id": "NIFTY METAL"
+    },
+    "niftyenergy": {
+        "name": "Nifty Energy",
+        "description": "Top energy sector stocks",
+        "nse_index_id": "NIFTY ENERGY"
+    },
+    "niftyfmcg": {
+        "name": "Nifty FMCG",
+        "description": "Top FMCG sector stocks",
+        "nse_index_id": "NIFTY FMCG"
+    },
+    "niftyrealty": {
+        "name": "Nifty Realty",
+        "description": "Top real estate stocks",
+        "nse_index_id": "NIFTY REALTY"
+    },
+    "niftypsubank": {
+        "name": "Nifty PSU Bank",
+        "description": "Top PSU banking stocks",
+        "nse_index_id": "NIFTY PSU BANK"
+    },
+    "niftyprivatebank": {
+        "name": "Nifty Private Bank",
+        "description": "Top private banking stocks",
+        "nse_index_id": "NIFTY PVT BANK"
+    },
+    "nifty500": {
+        "name": "Nifty 500",
+        "description": "Top 500 companies by market cap",
+        "nse_index_id": "NIFTY 500"
+    },
+    "nifty200": {
+        "name": "Nifty 200",
+        "description": "Top 200 companies by market cap",
+        "nse_index_id": "NIFTY 200"
+    },
+    "niftymidcap150": {
+        "name": "Nifty Midcap 150",
+        "description": "101st to 250th companies by market cap",
+        "nse_index_id": "NIFTY MIDCAP 150"
+    }
+}
