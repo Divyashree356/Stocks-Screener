@@ -1,0 +1,197 @@
+"""Stock data fetching - OHLCV via yfinance."""
+
+import logging
+import os
+import shutil
+from datetime import datetime, timedelta
+from typing import List, Optional
+
+import pandas as pd
+import pytz
+import yfinance as yf
+
+logger = logging.getLogger(__name__)
+
+
+def clear_yfinance_cache():
+    """Clear yfinance local cache to force fresh data fetch."""
+    try:
+        home_dir = os.path.expanduser("~")
+        if not home_dir:
+            logger.debug("Could not determine home directory")
+            return False
+
+        cache_dir = os.path.join(home_dir, ".cache", "py-yfinance")
+        if os.path.exists(cache_dir):
+            try:
+                shutil.rmtree(cache_dir)
+                os.makedirs(cache_dir, exist_ok=True)
+                logger.info("Cleared yfinance cache")
+                return True
+            except Exception as e:
+                logger.warning(f"Could not clear yfinance cache: {e}")
+        return False
+    except Exception as e:
+        logger.debug(f"Error in clear_yfinance_cache: {e}")
+        return False
+
+
+# Set yfinance cache location
+try:
+    _home = os.path.expanduser("~")
+    if _home:
+        _cache_dir = os.path.join(_home, ".cache", "py-yfinance")
+        os.makedirs(_cache_dir, exist_ok=True)
+        yf.set_tz_cache_location(_cache_dir)
+except Exception as e:
+    logger.debug(f"Could not set yfinance cache location: {e}")
+
+
+def check_data_freshness(df: pd.DataFrame, symbol: str) -> dict:
+    """Check how fresh the fetched data is."""
+    if df is None or df.empty:
+        return {
+            "is_fresh": False,
+            "last_date": None,
+            "hours_old": None,
+            "warning": f"No data available for {symbol}",
+        }
+
+    last_date = df.index[-1]
+    now_ist = datetime.now(pytz.timezone("Asia/Kolkata"))
+
+    if hasattr(last_date, "tzinfo") and last_date.tzinfo:
+        last_date_ist = last_date.astimezone(pytz.timezone("Asia/Kolkata"))
+    else:
+        last_date_ist = pytz.timezone("Asia/Kolkata").localize(
+            pd.Timestamp(last_date).to_pydatetime()
+        )
+
+    hours_old = (now_ist - last_date_ist).total_seconds() / 3600
+    is_weekend = now_ist.weekday() >= 5
+    stale_threshold = 72 if is_weekend else 30
+    is_stale = hours_old > stale_threshold
+
+    warning = None
+    if is_stale and not is_weekend:
+        warning = (
+            f"⚠ Data may be stale — last candle: "
+            f"{last_date_ist.strftime('%d %b %Y %H:%M IST')} "
+            f"({hours_old:.0f} hours ago)"
+        )
+
+    return {
+        "is_fresh": not is_stale,
+        "last_date": last_date_ist.strftime("%d %b %Y"),
+        "last_time": last_date_ist.strftime("%H:%M IST"),
+        "hours_old": round(hours_old, 1),
+        "warning": warning,
+    }
+
+
+class StockDataFetcher:
+    """Fetch historical OHLCV data using yfinance."""
+
+    def __init__(self):
+        self.cache = {}
+        self.cache_ttl_seconds = 60
+
+    def fetch_ohlcv(
+        self,
+        symbols: List[str],
+        period: str = "6mo",
+        interval: str = "1d",
+        force_fresh: bool = False,
+    ) -> pd.DataFrame:
+        """Fetch historical OHLCV data for multiple symbols."""
+        if force_fresh:
+            clear_yfinance_cache()
+            self.cache = {}
+
+        all_data = []
+
+        for symbol in symbols:
+            if not symbol.startswith("^") and not symbol.endswith((".NS", ".BO")):
+                symbol = f"{symbol}.NS"
+
+            try:
+                df = self._fetch_single_ohlcv(symbol, period, interval, force_fresh)
+                if not df.empty:
+                    df["symbol"] = symbol
+                    all_data.append(df)
+            except Exception as e:
+                logger.warning(f"Failed to fetch {symbol}: {e}")
+
+        if not all_data:
+            return pd.DataFrame()
+
+        combined = pd.concat(all_data, ignore_index=False)
+        return combined
+
+    def _fetch_single_ohlcv(
+        self,
+        symbol: str,
+        period: str,
+        interval: str,
+        force_fresh: bool = False,
+    ) -> pd.DataFrame:
+        cache_key = f"{symbol}_{period}_{interval}"
+
+        if not force_fresh and cache_key in self.cache:
+            cached_time, cached_data = self.cache[cache_key]
+            if datetime.now() - cached_time < timedelta(seconds=self.cache_ttl_seconds):
+                return cached_data
+
+        ticker = yf.Ticker(symbol)
+
+        try:
+            _ = ticker.history_metadata
+        except:
+            pass
+
+        df = ticker.history(
+            period=period,
+            interval=interval,
+            auto_adjust=True,
+            actions=False,
+            raise_errors=False,
+        )
+
+        if not df.empty:
+            self.cache[cache_key] = (datetime.now(), df)
+
+        return df
+
+    def fetch_single_stock_info(self, symbol: str, force_fresh: bool = False) -> Optional[dict]:
+        """Fetch current info for a single stock."""
+        if not symbol.startswith("^") and not symbol.endswith((".NS", ".BO")):
+            symbol = f"{symbol}.NS"
+
+        try:
+            ticker = yf.Ticker(symbol)
+
+            if force_fresh:
+                try:
+                    _ = ticker.history_metadata
+                except:
+                    pass
+
+            info = ticker.info
+            return {
+                "symbol": symbol,
+                "name": info.get("longName") or info.get("shortName"),
+                "current_price": info.get("currentPrice")
+                or info.get("regularMarketPrice"),
+                "previous_close": info.get("previousClose"),
+                "open": info.get("open"),
+                "day_high": info.get("dayHigh"),
+                "day_low": info.get("dayLow"),
+                "volume": info.get("volume"),
+                "market_cap": info.get("marketCap"),
+                "pe_ratio": info.get("trailingPE"),
+                "sector": info.get("sector"),
+                "industry": info.get("industry"),
+            }
+        except Exception as e:
+            logger.warning(f"Failed to fetch info for {symbol}: {e}")
+            return None

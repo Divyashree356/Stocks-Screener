@@ -12,11 +12,11 @@ CACHE_TTL = int(os.getenv("CACHE_TTL", "300"))
 
 # Screener Settings
 MIN_CONFIDENCE_THRESHOLD = int(os.getenv("MIN_CONFIDENCE_THRESHOLD", "75"))
-VOLUME_SPIKE_THRESHOLD = float(os.getenv("VOLUME_SPIKE_THRESHOLD", "2.0"))
+VOLUME_SPIKE_THRESHOLD = float(os.getenv("VOLUME_SPIKE_THRESHOLD", "1.5"))
 MAX_POSITIONS_PER_DAY = int(os.getenv("MAX_POSITIONS_PER_DAY", "5"))
 
 # Holding Period Settings (in days)
-DEFAULT_HOLDING_PERIOD = int(os.getenv("DEFAULT_HOLDING_PERIOD", "1"))  # 1 = BTST, 2-30 = short term
+DEFAULT_HOLDING_PERIOD = int(os.getenv("DEFAULT_HOLDING_PERIOD", "30"))  # 1 = BTST, 2-30 = short term
 
 # ATR-Based Target Settings (stock-specific, data-driven)
 ATR_TARGET_MULTIPLIER = float(os.getenv("ATR_TARGET_MULTIPLIER", "0.15"))  # More conservative per-day multiplier
@@ -59,7 +59,7 @@ if VOLUME_WEIGHT + MOMENTUM_WEIGHT + TECHNICAL_WEIGHT + PATTERN_WEIGHT != 100:
 
 # Market Regime Settings
 REGIME_SIDEWAYS_ADJUSTMENT = int(os.getenv("REGIME_SIDEWAYS_ADJUSTMENT", "10"))
-REGIME_BEAR_ADJUSTMENT = int(os.getenv("REGIME_BEAR_ADJUSTMENT", "30"))  # Effectively filters bear market signals
+REGIME_BEAR_ADJUSTMENT = int(os.getenv("REGIME_BEAR_ADJUSTMENT", "25"))  # Effectively filters bear market signals
 REGIME_CACHE_MINUTES = int(os.getenv("REGIME_CACHE_MINUTES", "60"))
 
 # Events Calendar Settings
@@ -69,7 +69,7 @@ EVENTS_LOOKAHEAD_DAYS = int(os.getenv("EVENTS_LOOKAHEAD_DAYS", "3"))
 BACKTEST_DB_PATH = os.getenv("BACKTEST_DB_PATH", "data/backtest.db")
 BACKTEST_MIN_PERIOD = os.getenv("BACKTEST_MIN_PERIOD", "6mo")
 BACKTEST_MAX_HOLDING_DAYS = int(os.getenv("BACKTEST_MAX_HOLDING_DAYS", "30"))
-BACKTEST_MIN_HOLD_DAYS = int(os.getenv("BACKTEST_MIN_HOLD_DAYS", "3"))  # Time-based stop filter — don't check SL for first N days
+BACKTEST_MIN_HOLD_DAYS = int(os.getenv("BACKTEST_MIN_HOLD_DAYS", "5"))  # Time-based stop filter — don't check SL for first N days
 CATASTROPHIC_DROP_PCT = float(os.getenv("CATASTROPHIC_DROP_PCT", "5.0"))  # Immediate exit if price drops >X% in single day
 
 # Delivery % Thresholds (for volume sub-score, max 15 pts)

@@ -3,8 +3,8 @@
 
 import sys
 from src.cli import main
-from src.database import DatabaseManager
-from src.profile import UserProfile
+from src.storage.database import DatabaseManager
+from src.storage.profile import UserProfile
 from rich.console import Console
 
 console = Console()

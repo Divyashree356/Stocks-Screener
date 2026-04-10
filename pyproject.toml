@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "btst-screener"
+version = "2.4.0"
+description = "BTST Stock Screener - Buy Today Sell Tomorrow signals for Indian markets"
+readme = "Readme.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [
+    {name = "BTST Screener", email = "dev@btst.local"}
+]
+dependencies = [
+    "yfinance>=0.2.28",
+    "requests>=2.31.0",
+    "pandas>=2.0.3",
+    "numpy>=1.24.3",
+    "click>=8.1.7",
+    "rich>=13.5.2",
+    "pydantic>=2.0.0",
+    "pytz>=2023.3",
+    "nsemine>=0.1.0",
+]
+
+[project.scripts]
+btst = "src.cli:cli"
+
+[project.urls]
+Homepage = "https://github.com/0xramm/Indian-Stock-Market-API"
+Repository = "https://github.com/0xramm/Indian-Stock-Market-API"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]

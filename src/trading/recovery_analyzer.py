@@ -9,13 +9,13 @@ from datetime import date
 
 import pandas as pd
 
-from src.indicators import (
+from src.core.indicators import (
     calculate_relative_strength,
     calculate_rsi,
     calculate_support_resistance,
 )
-from src.market_regime import RegimeDetector
-from src.models import RecoveryAssessment
+from src.analysis.market_regime import RegimeDetector
+from src.core.models import RecoveryAssessment
 
 logger = logging.getLogger(__name__)
 

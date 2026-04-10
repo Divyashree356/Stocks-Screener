@@ -4,8 +4,8 @@ from typing import Dict, List, Optional
 from dataclasses import dataclass
 from statistics import mean
 
-from src.database import DatabaseManager
-from src.models import BacktestRun, BacktestSignal
+from src.storage.database import DatabaseManager
+from src.core.models import BacktestRun, BacktestSignal
 
 
 @dataclass

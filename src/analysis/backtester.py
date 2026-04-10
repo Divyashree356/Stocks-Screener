@@ -9,11 +9,11 @@ import yfinance as yf
 import pandas as pd
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 
-from src.models import BacktestRun, BacktestSignal
-from src.data_fetcher import IndexFetcher
-from src.database import DatabaseManager
-from src import indicators
-from src.indicators import calculate_adx, calculate_close_position
+from src.core.models import BacktestRun, BacktestSignal
+from src.data import IndexFetcher
+from src.storage.database import DatabaseManager
+from src.core import indicators
+from src.core.indicators import calculate_adx, calculate_close_position
 import config
 
 # Nifty 50 ticker for regime detection from historical data
@@ -185,7 +185,17 @@ class BacktestRunner:
         # Get the last N days from the data
         if isinstance(self.all_data.columns, pd.MultiIndex):
             # Multiple symbols - use first symbol's dates
-            dates = self.all_data[self.symbols[0]].index
+        
+            valid_symbol = next(
+                (s for s in self.symbols
+                if s in self.all_data.columns
+                and self.all_data[s] is not None
+                and not self.all_data[s].dropna(how='all').empty),
+                None
+            )
+            if valid_symbol is None:
+                return []
+            dates = self.all_data[valid_symbol].index
         else:
             # Single symbol
             dates = self.all_data.index
@@ -205,6 +215,9 @@ class BacktestRunner:
             for symbol in self.symbols:
                 if symbol in self.all_data.columns:
                     sym_data = self.all_data[symbol]
+                    if sym_data is None or sym_data.dropna(how='all').empty:
+                        logger.warning(f"No data for {symbol}, skipping")
+                        continue
                     sliced = sym_data[sym_data.index.date <= day]
                     if len(sliced) >= 30:  # Need 30 candles for indicators
                         slice_data[symbol] = sliced
@@ -283,7 +296,7 @@ class BacktestRunner:
             # Full regime detection with both EMAs
             if current > ema50 and current > ema200 and adx > 25:
                 return "bull"
-            elif current < ema50 and current < ema200:
+            elif current < ema50 and current < ema200 and adx > 20:
                 return "bear"
             else:
                 return "sideways"
@@ -291,7 +304,7 @@ class BacktestRunner:
             # Fallback: EMA50 + ADX only (early backtest periods)
             if current > ema50 and adx > 25:
                 return "bull"
-            elif current < ema50:
+            elif current < ema50 and adx > 20:
                 return "bear"
             else:
                 return "sideways"
@@ -492,6 +505,10 @@ class BacktestRunner:
                 signal.actual_return_pct = 0.0
                 return
             symbol_data = self.all_data[signal.symbol]
+            if symbol_data is None or symbol_data.dropna(how='all').empty:
+                signal.outcome = "expired"
+                signal.actual_return_pct = 0.0
+                return
         else:
             symbol_data = self.all_data
         

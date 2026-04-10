@@ -1,0 +1,17 @@
+#!/bin/bash
+# BTST Stock Screener CLI wrapper
+# Usage: ./btst <command> [args]
+
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+VENV_DIR="$PROJECT_DIR/.venv"
+
+# Check if virtual environment exists
+if [ ! -d "$VENV_DIR" ]; then
+    echo "Virtual environment not found at $VENV_DIR"
+    echo "Run: python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt"
+    exit 1
+fi
+
+# Activate and run
+source "$VENV_DIR/bin/activate"
+python "$PROJECT_DIR/main.py" "$@"

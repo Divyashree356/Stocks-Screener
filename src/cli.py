@@ -15,22 +15,22 @@ import pandas as pd
 import yfinance as yf
 from datetime import date, datetime, timedelta
 
-from src.screener import BTSTScreener
-from src.client import StockClient
-from src.models import Position, PositionSizing, BTSTSignal
-from src.accuracy_tracker import AccuracyTracker
-from src.events_calendar import EventsCalendar
-from src.data_fetcher import IndexFetcher, StockDataFetcher
-from src.position_sizer import PositionSizer
-from src.indicators import calculate_trailing_stop, calculate_pyramid_signal, detect_reversal_signal, calculate_relative_strength
-from src.profile import UserProfile, get_effective_capital
-from src.position_tracker import PositionTracker
-from src.backtester import BacktestRunner
-from src.backtest_report import BacktestReportGenerator
-from src.database import DatabaseManager
-from src.recovery_analyzer import RecoveryAnalyzer
-from src.market_regime import RegimeDetector
-from src import utils
+from src.core.screener import BTSTScreener
+from src.data.client import StockClient
+from src.core.models import Position, PositionSizing, BTSTSignal
+from src.analysis.accuracy_tracker import AccuracyTracker
+from src.market.events_calendar import EventsCalendar
+from src.data import IndexFetcher, StockDataFetcher
+from src.trading.position_sizer import PositionSizer
+from src.core.indicators import calculate_trailing_stop, calculate_pyramid_signal, detect_reversal_signal, calculate_relative_strength
+from src.storage.profile import UserProfile, get_effective_capital
+from src.trading.position_tracker import PositionTracker
+from src.analysis.backtester import BacktestRunner
+from src.analysis.backtest_report import BacktestReportGenerator
+from src.storage.database import DatabaseManager
+from src.trading.recovery_analyzer import RecoveryAnalyzer
+from src.analysis.market_regime import RegimeDetector
+from src import helpers as utils
 import config
 
 console = Console()
@@ -204,7 +204,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         # Position sizing if capital provided
         position_data = None
         if capital:
-            from src.position_sizer import PositionSizer
+            from src.trading.position_sizer import PositionSizer
             sizer = PositionSizer(total_capital=capital)
             position_data = {}
             for signal in buy_signals:
@@ -287,7 +287,7 @@ def analyze(symbol: str, holding_days: int, debug_rsi: bool, fresh: bool):
       python main.py analyze TMCV --debug-rsi
       python main.py analyze TMCV --fresh
     """
-    from src.data_fetcher import StockDataFetcher, check_data_freshness
+    from src.data import StockDataFetcher, check_data_freshness
     
     utils.print_banner()
     
@@ -309,7 +309,7 @@ def analyze(symbol: str, holding_days: int, debug_rsi: bool, fresh: bool):
                 df.columns = df.columns.droplevel(1)
             
             # Full indicator debug
-            from src.indicators import debug_all_indicators, calculate_rsi
+            from src.core.indicators import debug_all_indicators, calculate_rsi
             debug_all_indicators(df, symbol)
             
             # Also run standard RSI debug
@@ -808,8 +808,8 @@ def fetch(symbols: Optional[str], index: Optional[str], file: Optional[str], exp
       python main.py fetch -s RELIANCE -e stocks.csv         # Export to CSV
       python main.py fetch --index niftybank -e bank.json -f json
     """
-    from src.data_fetcher import StockDataFetcher
-    
+    from src.data import StockDataFetcher
+
     utils.print_banner()
     fetcher = StockDataFetcher()
     client = StockClient()
@@ -1090,6 +1090,23 @@ def pending():
     console.print("[dim]  • Price hits target → WIN[/dim]")
     console.print("[dim]  • Price hits stop loss → LOSS[/dim]")
     console.print(f"[dim]  • Holding period ({config.DEFAULT_HOLDING_PERIOD} days) expires → Expired[/dim]")
+
+
+@cli.command()
+def regime():
+    """Show current market regime (bull / sideways / bear)."""
+    detector = RegimeDetector()
+    r = detector.get_regime()
+
+    regime_name = r.get("regime", "unknown").upper()
+    color = {"BULL": "green", "SIDEWAYS": "yellow", "BEAR": "red"}.get(regime_name, "dim")
+
+    console.print(f"\n[bold {color}]Market Regime: {regime_name}[/bold {color}]")
+    console.print(f"  Nifty 50 : ₹{r.get('nifty_price', 0):,.2f}")
+    console.print(f"  EMA 50   : ₹{r.get('ema_50', 0):,.2f}")
+    console.print(f"  EMA 200  : ₹{r.get('ema_200', 0):,.2f}")
+    console.print(f"  ADX      : {r.get('adx', 0):.1f}")
+    console.print(f"  Message  : {r.get('message', 'N/A')}\n")
 
 
 @cli.command()
@@ -2168,7 +2185,8 @@ def profile():
     table.add_row("Name", data.get("name") or "[dim]Not set[/dim]")
     table.add_row("Capital", profile.format_capital())
     table.add_row("Risk per trade", f"{data.get('risk_per_trade_pct', 1.0):.1f}%")
-    table.add_row("Default index", data.get("default_index", "nifty50").upper())
+    default_indices = data.get("default_indices") or [data.get("default_index", "nifty50")]
+    table.add_row("Default indices", ", ".join(i.upper() for i in default_indices))
     table.add_row("Default holding days", str(data.get("default_holding_days", 30)))
     table.add_row("Paper trading mode", "✓ Yes" if data.get("paper_trading_mode") else "✗ No")
     
@@ -2426,7 +2444,7 @@ def opportunities(indices, capital, holding_days, fresh):
         console.print(f"\n[bold]💰 Capital Summary[/bold]")
         console.print(f"   Available:        {profile.format_capital()}")
         # Get deployed from position tracker
-        from src.position_tracker import PositionTracker
+        from src.trading.position_tracker import PositionTracker
         tracker = PositionTracker()
         open_pos = tracker.get_open_positions()
         already_deployed = sum(p.position_value for p in open_pos) if open_pos else 0
@@ -2502,9 +2520,9 @@ def _get_nifty_snapshot() -> tuple[float, float]:
 
 def _get_watchlist_stocks(index_name: str, regime: dict, max_stocks: int = 5) -> list:
     """Get top N stocks closest to BUY signal — fast version."""
-    from src.data_fetcher import IndexFetcher, StockDataFetcher
-    from src.screener import BTSTScreener
-    from src.models import BTSTSignal
+    from src.data import IndexFetcher, StockDataFetcher
+    from src.core.screener import BTSTScreener
+    from src.core.models import BTSTSignal
     
     try:
         symbols = IndexFetcher().get_index_symbols(index_name)
@@ -2552,7 +2570,7 @@ def _get_watchlist_stocks(index_name: str, regime: dict, max_stocks: int = 5) ->
 
 def _generate_next_actions(positions, regime, events, recent_signals) -> list[str]:
     """Generate human-readable action items."""
-    from src.models import Position
+    from src.core.models import Position
     
     actions = []
     

@@ -9,8 +9,8 @@ from typing import List, Optional
 from datetime import datetime, timedelta
 import yfinance as yf
 import pandas as pd
-from src.models import Stock, StockList, SearchResult
-from src.data_fetcher import IndexFetcher, StockDataFetcher, clear_yfinance_cache
+from src.core.models import Stock, StockList, SearchResult
+from src.data import IndexFetcher, StockDataFetcher, clear_yfinance_cache
 
 
 class StockClient:

@@ -5,7 +5,7 @@ import uuid
 from datetime import date, datetime
 from typing import List, Optional
 
-from src.models import BacktestRun, BacktestSignal
+from src.core.models import BacktestRun, BacktestSignal
 
 
 class DatabaseManager:

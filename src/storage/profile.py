@@ -15,7 +15,7 @@ class UserProfile:
     
     # Absolute path relative to project root
     PROFILE_PATH = Path(os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
         "data", "profile.json"
     ))
     

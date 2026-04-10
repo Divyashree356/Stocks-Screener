@@ -14,9 +14,9 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import List, Optional
 
-from src.models import Position
-from src.data_fetcher import StockDataFetcher
-from src.indicators import calculate_trailing_stop, calculate_pyramid_signal, detect_reversal_signal
+from src.core.models import Position
+from src.data import StockDataFetcher
+from src.core.indicators import calculate_trailing_stop, calculate_pyramid_signal, detect_reversal_signal
 
 logger = logging.getLogger(__name__)
 

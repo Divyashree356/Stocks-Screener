@@ -6,6 +6,25 @@
 
   ## 🚀 Quick Start
 
+  ### Option 1: Global CLI Installation (Recommended)
+
+  Install `btst` globally so you can use it from anywhere:
+
+  ```bash
+  # Clone/navigate to project
+  cd /Users/divyashree.agrawal/Projects/self/Indian-Stock-Market-API
+
+  # Install globally (editable mode)
+  pip install -e .
+
+  # Now use btst anywhere
+  btst --help
+  btst scan --index nifty50
+  btst analyze RELIANCE
+  ```
+
+  ### Option 2: Virtual Environment (Development)
+
   ```bash
   # Create virtual environment (one-time setup)
   python3 -m venv .venv
@@ -16,14 +35,17 @@
   pip install -r requirements.txt
 
   # Run the application
-  python main.py --help
+  ./btst --help               # Using the CLI wrapper
+  # OR
+  python main.py --help       # Direct Python execution
 
-  # Quick examples
-  python main.py fetch -s RELIANCE,TCS,INFY        # Fetch stock info
-  python main.py scan --index nifty50              # Scan Nifty 50 for signals
-  python main.py analyze RELIANCE                  # Deep analysis
-  python main.py events                            # Show market events calendar
-  ```
+  ### Quick Examples
+
+  btst fetch -s RELIANCE,TCS,INFY        # Fetch stock info
+  btst scan --index nifty50              # Scan Nifty 50 for signals
+  btst analyze RELIANCE                  # Deep analysis
+  btst events                            # Show market events calendar
+  btst dashboard                         # Daily overview
 
   ---
 
@@ -44,24 +66,55 @@
   │   └── backtest.db        # Backtesting database (SQLite)
   └── src/
       ├── __init__.py
+      │
+      ├── core/                      # Core business logic
+      │   ├── models/                # Data models (split by domain)
+      │   │   ├── market.py          # Stock, StockList, SearchResult
+      │   │   ├── signals.py         # BTSTSignal, SignalRecord, BacktestSignal, BacktestRun
+      │   │   └── positions.py       # Position, Portfolio, PositionSizing, RecoveryAssessment
+      │   ├── indicators/            # Technical indicators (split by category)
+      │   │   ├── momentum.py        # RSI, MACD, momentum, get_rsi_signal, get_macd_signal
+      │   │   ├── trend.py           # SMA, EMA, ADX, support/resistance
+      │   │   ├── volatility.py      # ATR, Bollinger Bands, volume spike, volatility
+      │   │   └── signals.py         # close_position, dynamic_target, trailing_stop, pyramid, reversal, relative_strength
+      │   └── screener.py            # BTSTScreener - signal generation engine
+      │
+      ├── data/                      # Data fetching layer
+      │   ├── index_fetcher.py       # IndexFetcher (NSE index constituents)
+      │   ├── stock_fetcher.py       # StockDataFetcher (OHLCV via yfinance)
+      │   └── delivery_fetcher.py    # DeliveryFetcher (NSE delivery %)
+      │
+      ├── trading/                   # Trading & position management
+      │   # → PositionSizer, PositionTracker, RecoveryAnalyzer
+      │
+      ├── analysis/                  # Analysis & backtesting
+      │   # → BacktestRunner, BacktestReportGenerator, AccuracyTracker, RegimeDetector
+      │
+      ├── market/                    # Market context
+      │   # → EventsCalendar, market hours functions
+      │
+      ├── storage/                   # Persistence layer
+      │   # → DatabaseManager, UserProfile
+      │
+      ├── helpers/                   # Shared utility/helper functions
+      │   ├── formatters.py          # format_currency, format_number, format_percentage
+      │   ├── validators.py          # validate_symbol, parse_symbol_list
+      │   ├── exporters.py           # export_signals_to_csv/json
+      │   ├── display.py             # print_banner, get_signal_emoji, get_trend_emoji
+      │   └── watchlist.py           # load/save/add/remove watchlist
+      │
       ├── cli.py            # Command-line interface (click)
       ├── client.py         # StockClient (high-level API)
       ├── database.py       # DatabaseManager for backtesting
       ├── backtester.py     # BacktestRunner - core backtesting engine
       ├── backtest_report.py # BacktestReportGenerator - detailed reports
-      ├── data_fetcher.py   # IndexFetcher, StockDataFetcher
-      ├── models.py         # Data classes (Stock, Signal, BacktestRun, etc.)
-      ├── indicators.py     # Technical indicators (RSI, MACD, etc.)
       ├── profile.py        # UserProfile class (capital, preferences)
-      ├── screener.py       # BTSTScreener (signal generation)
       ├── position_sizer.py # PositionSizer (capital-aware position sizing + pyramid)
       ├── position_tracker.py # PositionTracker (open/close/refresh positions with exit logic)
-      ├── recovery_analyzer.py # RecoveryAnalyzer (HOLD/AVERAGE/EXIT recommendations for underwater positions)
-      ├── delivery_fetcher.py # Delivery % fetcher (NSE/nsemine)
+      ├── recovery_analyzer.py # RecoveryAnalyzer (HOLD/AVERAGE/EXIT recommendations)
       ├── market_regime.py  # RegimeDetector (bull/sideways/bear)
       ├── events_calendar.py # Market events calendar (F&O, RBI, Fed, Budget)
-      ├── market_hours.py   # Market hours checker
-      └── utils.py          # Utility functions
+      └── market_hours.py   # Market hours checker
   ```
 
   ---
@@ -131,7 +184,7 @@
   - `remove`: Remove symbols from watchlist
 
   ### 7. Testing
-  - `test_fetcher`: Verify data fetcher functionality
+  - `test-fetcher`: Verify data fetcher functionality
 
   ### 8. Backtesting (Fully Implemented)
   - **SQLite database** for storing backtest runs and signals
@@ -187,7 +240,8 @@
 | `positions` | Show all tracked positions with daily action recommendations. Uses profile capital if set |
 | `position-add` | Add a new tracked position (symbol, entry, shares, SL, targets) |
 | `position-close` | Manually close a tracked position |
-| `test_fetcher` | Test data fetcher |
+| `regime` | Show current market regime (bull/sideways/bear) with Nifty EMA & ADX values |
+| `test-fetcher` | Test data fetcher |
 
   ---
 
@@ -217,7 +271,7 @@
       - Trend alignment: price > SMA 20 (+4), price > EMA 20 (+4)
   - Configurable holding periods
 
-  ### Delivery % Fetcher (`src/delivery_fetcher.py`)
+  ### Delivery % Fetcher (`src/data/delivery_fetcher.py`)
   - `DeliveryFetcher` class with dual-source fallback:
     1. **Primary**: `nsemine` library (`NSEMine().get_quote()`)
     2. **Fallback**: Direct NSE API (`/api/quote-equity?section=trade_info`)
@@ -230,8 +284,8 @@
   - Uses EMA 50, EMA 200, and ADX (14) for classification:
     - **BULL**: Price > EMA 50 & EMA 200, ADX > 25 → Confidence adjustment: 0
     - **SIDEWAYS**: Mixed signals → Confidence adjustment: +10
-    - **BEAR**: Price < EMA 50 & EMA 200 → Confidence adjustment: +20
-  - **ADX Calculation**: Implemented in `indicators.py` using Wilder's smoothing
+    - **BEAR**: Price < EMA 50 & EMA 200, ADX > 20 → Confidence adjustment: +25
+  - **ADX Calculation**: Implemented in `src/core/indicators/trend.py` using Wilder's smoothing
   - Results cached in-memory for 1 hour (configurable via `REGIME_CACHE_MINUTES`)
   - Regime header displayed in CLI before scan results
   - Effective confidence threshold = `min_confidence + regime_adjustment`
@@ -523,10 +577,10 @@
   ### Task 3: Modify Signal Logic
   - Edit `src/screener.py` - `BTSTScreener` class
   - Adjust scoring weights in `calculate_signal()`
-  - Add new indicators in `src/indicators.py`
+  - Add new indicators in `src/core/indicators/`
 
   ### Task 4: Add New Data Source
-  - Extend `src/data_fetcher.py`
+  - Extend `src/data/`
   - Add new fetcher class
   - Update `config.py` with new settings
 
@@ -683,7 +737,7 @@
 
   ```bash
   # Test data fetcher
-  python main.py test_fetcher
+  python main.py test-fetcher
 
   # Test fetch command
   python main.py fetch -s RELIANCE
@@ -719,7 +773,7 @@
     - `DELIVERY_LOW_THRESHOLD`: 20 → 5 pts
   - **Market Regime Settings:**
     - `REGIME_SIDEWAYS_ADJUSTMENT`: 10 (points added to threshold)
-    - `REGIME_BEAR_ADJUSTMENT`: 30 (points added to threshold — effectively filters bear market signals)
+    - `REGIME_BEAR_ADJUSTMENT`: 25 (points added to threshold — effectively filters bear market signals)
     - `REGIME_CACHE_MINUTES`: 60 (regime cache TTL)
   - **Events Calendar Settings:**
     - `EVENTS_LOOKAHEAD_DAYS`: 3 (how many days ahead to warn in scan)

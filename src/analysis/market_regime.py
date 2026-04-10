@@ -5,7 +5,7 @@ from typing import Optional
 import yfinance as yf
 import pandas as pd
 
-from src.indicators import calculate_ema, calculate_adx
+from src.core.indicators import calculate_ema, calculate_adx
 import config
 
 
@@ -62,14 +62,14 @@ class RegimeDetector:
                 regime = "bull"
                 adjustment = 0
                 message = f"Strong uptrend — Nifty above EMA 50 & 200, ADX {adx_val:.1f} confirms trend strength"
-            elif current_price < ema_50_val and current_price < ema_200_val:
+            elif current_price < ema_50_val and current_price < ema_200_val and adx_val > 20:
                 regime = "bear"
                 adjustment = config.REGIME_BEAR_ADJUSTMENT
-                message = f"Downtrend — Nifty below EMA 50 & 200. Confidence threshold raised by +{adjustment}"
+                message = f"Confirmed downtrend — Nifty below EMA 50 & 200, ADX {adx_val:.1f} confirms trend. Threshold raised by +{adjustment}"
             else:
                 regime = "sideways"
                 adjustment = config.REGIME_SIDEWAYS_ADJUSTMENT
-                message = f"Range-bound market — mixed signals. Confidence threshold raised by +{adjustment}"
+                message = f"Range-bound market — mixed signals or weak trend (ADX {adx_val:.1f}). Threshold raised by +{adjustment}"
             
             return {
                 "regime": regime,

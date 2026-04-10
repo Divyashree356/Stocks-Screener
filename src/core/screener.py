@@ -5,12 +5,12 @@ from typing import List, Dict, Optional
 from datetime import datetime, timedelta
 import pandas as pd
 
-from src.models import Stock, BTSTSignal
-from src.client import StockClient
-from src.delivery_fetcher import DeliveryFetcher
-from src.market_regime import RegimeDetector
-from src import indicators
-from src.indicators import calculate_close_position
+from src.core.models import Stock, BTSTSignal
+from src.data.client import StockClient
+from src.data import DeliveryFetcher
+from src.analysis.market_regime import RegimeDetector
+from src.core import indicators
+from src.core.indicators import calculate_close_position
 import config
 
 logger = logging.getLogger(__name__)
@@ -111,18 +111,26 @@ class BTSTScreener:
         """
         # Calculate all indicators on the provided df
         df = indicators.calculate_all_indicators(history_df)
-        
+
         # Get latest values
         latest = df.iloc[-1]
-        
+
         # Calculate support/resistance
         support, resistance = indicators.calculate_support_resistance(df)
-        
+
         confidence = 0
         reasoning = []
-        
+
         # 1. Volume Analysis (0-VOLUME_WEIGHT points, split: spike 15 + delivery 15)
-        volume_spike_score = self._calculate_volume_spike_score(stock, latest)
+        # Use last completed candle for volume — if the most recent candle has
+        # abnormally low volume (< 30% of 20-day avg) it's likely a partial/intraday
+        # candle. Fall back to the previous completed candle in that case.
+        avg_vol = df['Volume'].rolling(20).mean().iloc[-1]
+        if latest['Volume'] < avg_vol * 0.3 and len(df) > 1:
+            volume_row = df.iloc[-2]
+        else:
+            volume_row = latest
+        volume_spike_score = self._calculate_volume_spike_score(stock, volume_row)
         delivery_score, delivery_available = self._calculate_delivery_score(delivery_pct, stock.symbol)
         volume_score = volume_spike_score + delivery_score
         confidence += volume_score
@@ -235,7 +243,9 @@ class BTSTScreener:
         """Calculate volume spike sub-score (0-15 pts, half of VOLUME_WEIGHT)."""
         max_pts = config.VOLUME_WEIGHT // 2  # 15 pts
         score = 0
-        volume_spike = stock.volume_spike or indicators_data.get('Volume_Spike', 1)
+        # Prefer OHLCV-derived spike (from completed candle) over ticker.info volume
+        # which may reflect a partial intraday candle
+        volume_spike = indicators_data.get('Volume_Spike') or stock.volume_spike or 1
         
         if volume_spike > 3.0:
             score = max_pts
@@ -410,8 +420,16 @@ class BTSTScreener:
         return min(total, config.PATTERN_WEIGHT), close_pos
     
     def _determine_signal_type(self, confidence: int, stock: Stock) -> str:
-        """Determine signal type based on confidence and conditions."""
-        if confidence >= config.MIN_CONFIDENCE_THRESHOLD:
+        """Determine signal type based on confidence and regime-adjusted threshold."""
+        regime_name = self.get_market_regime().get("regime", "unknown")
+        if regime_name in ["bear", "unknown"]:
+            effective_threshold = config.MIN_CONFIDENCE_THRESHOLD + config.REGIME_BEAR_ADJUSTMENT
+        elif regime_name == "sideways":
+            effective_threshold = config.MIN_CONFIDENCE_THRESHOLD + config.REGIME_SIDEWAYS_ADJUSTMENT
+        else:
+            effective_threshold = config.MIN_CONFIDENCE_THRESHOLD
+
+        if confidence >= effective_threshold:
             return "BUY"
         elif stock.change_percent < -2:
             return "AVOID"

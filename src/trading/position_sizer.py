@@ -3,7 +3,7 @@
 import logging
 from typing import List, Optional, Tuple
 
-from src.models import PositionSizing
+from src.core.models import PositionSizing
 import config
 
 logger = logging.getLogger(__name__)

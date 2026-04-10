@@ -9,7 +9,7 @@ from typing import Dict, List, Optional
 import yfinance as yf
 from rich.console import Console
 
-from src.models import BTSTSignal, SignalRecord
+from src.core.models import BTSTSignal, SignalRecord
 
 console = Console()
 

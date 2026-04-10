@@ -14,9 +14,9 @@ Features:
 __version__ = "0.1.0"
 __author__ = "BTST Stock Screener"
 
-from .client import StockClient
-from .models import Stock, StockList, BTSTSignal, Portfolio
-from .screener import BTSTScreener
+from .data.client import StockClient
+from .core.models import Stock, StockList, BTSTSignal, Portfolio
+from .core.screener import BTSTScreener
 
 __all__ = [
     "StockClient",
