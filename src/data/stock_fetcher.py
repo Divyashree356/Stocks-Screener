@@ -9,8 +9,13 @@ from typing import List, Optional
 import pandas as pd
 import pytz
 import yfinance as yf
+from datetime import date
 
 logger = logging.getLogger(__name__)
+
+# Suppress yfinance noise (HTTP 404s, "possibly delisted", "1 Failed download")
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+logging.getLogger("peewee").setLevel(logging.CRITICAL)
 
 
 def clear_yfinance_cache():
@@ -194,4 +199,32 @@ class StockDataFetcher:
             }
         except Exception as e:
             logger.warning(f"Failed to fetch info for {symbol}: {e}")
+            return None
+
+    def fetch_earnings_date(self, symbol: str) -> Optional[date]:
+        """Fetch the next scheduled earnings/results date for a stock.
+
+        Uses yfinance calendar data. Returns None if unavailable or in the past.
+        """
+        if not symbol.startswith("^") and not symbol.endswith((".NS", ".BO")):
+            symbol = f"{symbol}.NS"
+
+        try:
+            calendar = yf.Ticker(symbol).calendar
+            if not calendar:
+                return None
+
+            earnings_dates = calendar.get("Earnings Date")
+            if not earnings_dates:
+                return None
+
+            today = date.today()
+            # calendar returns a list; find the nearest future date
+            future_dates = [d for d in earnings_dates if isinstance(d, date) and d >= today]
+            if not future_dates:
+                return None
+
+            return min(future_dates)
+        except Exception as e:
+            logger.debug(f"Could not fetch earnings date for {symbol}: {e}")
             return None

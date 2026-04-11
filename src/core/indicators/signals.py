@@ -59,17 +59,12 @@ def get_dynamic_target(
     atr = atr_series.iloc[-1]
     current_price = historical_df["Close"].iloc[-1]
 
-    if atr is None or atr == 0 or pd.isna(atr):
-        symbol = historical_df.get("symbol", "UNKNOWN")
-        logger.warning(f"{symbol}: ATR unavailable (atr={atr}), using fixed 1.5% target")
+    if atr is None or pd.isna(atr) or atr == 0:
+        logger.debug(f"ATR unavailable, using 1.5% fallback")
         daily_move_pct = 1.5
+        atr = current_price * daily_move_pct / 100   # synthetic ATR so downstream calcs don't NaN
     else:
         daily_move_pct = (atr / current_price) * 100
-
-    if holding_days <= 1:
-        target_pct = daily_move_pct * 1.5
-    else:
-        target_pct = daily_move_pct * holding_days * multiplier_per_day
 
     if holding_days <= 5:
         tier = "short"
@@ -101,13 +96,35 @@ def get_dynamic_target(
             else max_target_midsmall_cap
         )
 
-    target_pct = min(target_pct, max_target)
-
-    raw_stop_loss_pct = (atr * atr_stop_loss_multiplier / current_price) * 100
-    if market_cap_category == "large_cap":
-        stop_loss_pct = min(raw_stop_loss_pct, max_stop_loss_large_cap)
+    # --- Stop loss calculation ---
+    # BTST (1d): anchor SL to day's low — the natural price-action support level.
+    # If price goes below today's low tomorrow, the bullish thesis is invalidated.
+    # This makes SL stock-specific instead of a uniform ATR cap.
+    #
+    # Multi-day: ATR-based SL with a floor of 0.8× ATR so the SL is never
+    # tighter than normal daily noise (prevents premature stop-outs).
+    if holding_days <= 1:
+        day_low = float(historical_df["Low"].iloc[-1])
+        sl_from_low_pct = max((current_price - day_low) / current_price * 100, 0.0)
+        stop_loss_pct = sl_from_low_pct + 0.3          # 0.3% buffer below day's low
+        stop_loss_pct = max(stop_loss_pct, 0.5)        # floor: never tighter than 0.5%
+        stop_loss_pct = min(stop_loss_pct, 5.0)        # cap: never wider than 5%
+        # Target = SL × desired R:R (1.5) — ensures each stock has a different target
+        target_pct = min(stop_loss_pct * 1.5, max_target)
     else:
-        stop_loss_pct = min(raw_stop_loss_pct, max_stop_loss_midsmall_cap)
+        target_pct = daily_move_pct * holding_days * multiplier_per_day
+        target_pct = min(target_pct, max_target)
+        raw_stop_loss_pct = (atr * atr_stop_loss_multiplier / current_price) * 100
+        # Floor: SL must be at least 0.8× ATR — never tighter than daily noise
+        sl_floor = daily_move_pct * 0.8
+        if market_cap_category == "large_cap":
+            stop_loss_pct = max(min(raw_stop_loss_pct, max_stop_loss_large_cap), sl_floor)
+        else:
+            stop_loss_pct = max(min(raw_stop_loss_pct, max_stop_loss_midsmall_cap), sl_floor)
+        # Minimum R:R guard — target must be at least 1.3× the SL.
+        # Prevents scenarios where the SL floor pushes SL above the ATR-based target.
+        if target_pct < stop_loss_pct * 1.3:
+            target_pct = min(stop_loss_pct * 1.3, max_target)
 
     entry = current_price
     target_price = entry * (1 + target_pct / 100)
@@ -318,11 +335,12 @@ def calculate_relative_strength(
 def calculate_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """Calculate all technical indicators for a dataframe."""
     from src.core.indicators.momentum import calculate_macd, calculate_momentum
-    from src.core.indicators.trend import calculate_sma, calculate_ema
+    from src.core.indicators.trend import calculate_sma, calculate_ema, calculate_adx
     from src.core.indicators.volatility import (
         calculate_volume_spike,
         calculate_atr,
         calculate_volatility,
+        calculate_vwap,
     )
 
     df = df.copy()
@@ -344,8 +362,10 @@ def calculate_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     df["Volume_Spike"] = calculate_volume_spike(df["Volume"])
     df["ATR"] = calculate_atr(df["High"], df["Low"], df["Close"])
+    df["ADX"] = calculate_adx(df)
     df["Momentum"] = calculate_momentum(df["Close"])
     df["Volatility"] = calculate_volatility(df["Close"])
+    df["VWAP"] = calculate_vwap(df)
 
     return df
 
@@ -418,29 +438,3 @@ def debug_all_indicators(df: pd.DataFrame, symbol: str):
     logger.info(f"\n{'='*60}")
 
 
-def calculate_rsi(prices: pd.Series, period: int = 14, debug: bool = False, debug_symbol: str = None) -> pd.Series:
-    """Calculate Relative Strength Index (RSI) using Wilder's smoothing."""
-    import logging
-    logger = logging.getLogger(__name__)
-    
-    if debug_symbol:
-        logger.info(f"calculate_rsi() received {len(prices)} candles")
-        logger.info(f"Last candle date: {prices.index[-1]}")
-        logger.info(f"Last 3 closes: {prices.tail(3).tolist()}")
-    
-    delta = prices.diff()
-    gain = delta.where(delta > 0, 0)
-    loss = -delta.where(delta < 0, 0)
-    avg_gain = gain.ewm(alpha=1/period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1/period, adjust=False).mean()
-    
-    if debug and debug_symbol:
-        logger.info(f"RSI Debug for {debug_symbol}:")
-        logger.info(f"Last 5 closes:\n{prices.tail(5)}")
-        logger.info(f"Data ends on: {prices.index[-1]}")
-        logger.info(f"Total candles: {len(prices)}")
-        logger.info(f"Wilder's smoothing used: alpha=1/{period}={1/period:.4f}")
-    
-    rs = avg_gain / avg_loss
-    rsi = 100 - (100 / (1 + rs))
-    return rsi

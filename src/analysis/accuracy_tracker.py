@@ -71,6 +71,9 @@ class AccuracyTracker:
         Returns:
             SignalRecord that was created
         """
+        regime_dict = signal.market_regime or {}
+        regime_name = regime_dict.get("regime", "unknown") if isinstance(regime_dict, dict) else "unknown"
+
         record = SignalRecord(
             id=str(uuid.uuid4()),
             symbol=signal.symbol,
@@ -88,6 +91,7 @@ class AccuracyTracker:
             },
             delivery_percent=signal.delivery_percent,
             delivery_available=signal.delivery_available,
+            market_regime=regime_name,
             status="pending"
         )
         
@@ -215,6 +219,59 @@ class AccuracyTracker:
             "top_3_worst": sorted_by_return[-3:][::-1] if len(sorted_by_return) >= 3 else sorted_by_return[::-1]
         }
     
+    def get_breakdown(self, resolved: List["SignalRecord"]) -> Dict:
+        """Return win-rate/avg-return breakdowns by tier, regime, and confidence band."""
+
+        def _stats(group):
+            if not group:
+                return None
+            wins = [s for s in group if s.outcome == "win"]
+            losses = [s for s in group if s.outcome == "loss"]
+            avg_ret = sum(s.actual_return_pct or 0 for s in group) / len(group)
+            return {
+                "count": len(group),
+                "wins": len(wins),
+                "losses": len(losses),
+                "win_rate": len(wins) / len(group) * 100,
+                "avg_return": avg_ret,
+            }
+
+        def _tier(days):
+            if days <= 5:
+                return "short (1-5d)"
+            elif days <= 15:
+                return "medium (6-15d)"
+            else:
+                return "long (16-30d)"
+
+        def _band(conf):
+            if conf >= 95:
+                return "95+"
+            elif conf >= 85:
+                return "85-94"
+            else:
+                return "75-84"
+
+        by_tier: Dict[str, list] = {}
+        by_regime: Dict[str, list] = {}
+        by_band: Dict[str, list] = {}
+
+        for s in resolved:
+            t = _tier(s.holding_days)
+            by_tier.setdefault(t, []).append(s)
+
+            r = s.market_regime or "unknown"
+            by_regime.setdefault(r, []).append(s)
+
+            b = _band(s.confidence_score)
+            by_band.setdefault(b, []).append(s)
+
+        return {
+            "by_tier": {k: _stats(v) for k, v in sorted(by_tier.items())},
+            "by_regime": {k: _stats(v) for k, v in sorted(by_regime.items())},
+            "by_band": {k: _stats(v) for k, v in sorted(by_band.items(), reverse=True)},
+        }
+
     def get_current_price(self, symbol: str) -> Optional[float]:
         """Get current price for a symbol.
         

@@ -14,8 +14,8 @@ class BreakdownStats:
     group_name: str
     total_signals: int
     win_rate: float
-    avg_return_pct: float
-    avg_loss_pct: float
+    avg_return_pct: float | None   # None when there are no winning signals in the group
+    avg_loss_pct: float | None     # None when there are no losing signals in the group
     risk_reward_ratio: float
     avg_days: float = 0.0  # Average days to exit for exit timing breakdown
 
@@ -196,14 +196,14 @@ class BacktestReportGenerator:
         losses = [s for s in signals if s.outcome == "loss"]
         
         win_rate = len(wins) / total * 100 if total > 0 else 0
-        
-        avg_return = mean([s.actual_return_pct for s in wins if s.actual_return_pct is not None]) if wins else 0
-        
+
+        avg_return = mean([s.actual_return_pct for s in wins if s.actual_return_pct is not None]) if wins else None
+
         losses_pct = [s.actual_return_pct for s in losses if s.actual_return_pct is not None]
-        avg_loss = mean(losses_pct) if losses_pct else 0
-        
-        risk_reward = abs(avg_return / avg_loss) if avg_loss != 0 else 0
-        
+        avg_loss = mean(losses_pct) if losses_pct else None
+
+        risk_reward = abs(avg_return / avg_loss) if (avg_return is not None and avg_loss) else 0
+
         return {
             "total": total,
             "win_rate": win_rate,
@@ -230,13 +230,13 @@ class BacktestReportGenerator:
         losses = [s for s in signals if s.outcome == "loss"]
         
         win_rate = len(wins) / total * 100
-        
-        avg_return = mean([s.actual_return_pct for s in wins if s.actual_return_pct is not None]) if wins else 0
-        
+
+        avg_return = mean([s.actual_return_pct for s in wins if s.actual_return_pct is not None]) if wins else None
+
         losses_pct = [s.actual_return_pct for s in losses if s.actual_return_pct is not None]
-        avg_loss = mean(losses_pct) if losses_pct else 0
-        
-        risk_reward = abs(avg_return / avg_loss) if avg_loss != 0 else 0
+        avg_loss = mean(losses_pct) if losses_pct else None
+
+        risk_reward = abs(avg_return / avg_loss) if (avg_return is not None and avg_loss) else 0
         
         # Calculate average days to exit
         days_list = [s.days_to_exit for s in signals if s.days_to_exit is not None]

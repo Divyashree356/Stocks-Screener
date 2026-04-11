@@ -12,11 +12,11 @@ class BTSTSignal(BaseModel):
     signal_type: str = Field(..., description="Signal type: BUY, SELL, HOLD")
     confidence: int = Field(..., ge=0, le=100, description="Confidence score 0-100")
 
-    # Signal component scores (volume 30, technical 25, momentum 25, pattern 20)
-    volume_score: int = Field(default=0, ge=0, le=30)
+    # Signal component scores (25/25/25/25)
+    volume_score: int = Field(default=0, ge=0, le=25)
     momentum_score: int = Field(default=0, ge=0, le=25)
     technical_score: int = Field(default=0, ge=0, le=25)
-    pattern_score: int = Field(default=0, ge=0, le=20)
+    pattern_score: int = Field(default=0, ge=0, le=25)
 
     # Reasoning
     reasoning: List[str] = Field(default_factory=list, description="Why this signal")
@@ -46,6 +46,9 @@ class BTSTSignal(BaseModel):
 
     # Market cap classification
     market_cap_category: str = Field(default="large_cap", description="large_cap, mid_cap, or small_cap")
+
+    # Smart-days: optimal holding period detected by algo (may differ from holding_period_days)
+    suggested_holding_days: Optional[int] = Field(None, description="Algo-recommended holding period (smart-days mode)")
 
     # Market regime at signal time
     market_regime: Optional[Dict] = Field(default=None, description="Market regime dict with regime, confidence_adjustment, etc.")
@@ -79,6 +82,9 @@ class SignalRecord(BaseModel):
     # Delivery % tracking
     delivery_percent: Optional[float] = Field(None, description="Raw delivery % at signal time")
     delivery_available: bool = Field(default=False, description="Whether delivery data was available")
+
+    # Market regime at signal time
+    market_regime: Optional[str] = Field(None, description="bull, sideways, bear, or unknown")
 
     # Outcome tracking
     status: str = Field(default="pending", description="pending, hit_target, hit_stoploss, expired")

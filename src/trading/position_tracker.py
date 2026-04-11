@@ -207,6 +207,77 @@ class PositionTracker:
             pos.action = "EXIT"
             pos.action_reason = f"Down {pos.current_pnl_pct:.1f}% with only {pos.days_remaining}d left — consider exiting"
 
+    # ── trailing stop update ─────────────────────────────────────
+
+    def update_trailing_stops(self, atr_multiplier: float = 1.5) -> list[dict]:
+        """Recalculate ATR-based trailing stops for all open positions.
+
+        Uses a 14-period ATR on the latest 30 days of data.
+        New stop = current_price - (ATR × multiplier).
+        Only raises the stop (ratchet up) — never lowers it.
+
+        Returns a list of dicts describing what changed per position.
+        """
+        from src.core.indicators.volatility import calculate_atr
+        import pandas as pd
+
+        open_positions = [p for p in self.positions if p.is_open]
+        if not open_positions:
+            return []
+
+        fetcher = StockDataFetcher()
+        results = []
+
+        for pos in open_positions:
+            try:
+                df = fetcher.fetch_ohlcv([pos.symbol], period="30d", interval="1d")
+                if isinstance(df.columns, pd.MultiIndex):
+                    df.columns = df.columns.droplevel(1)
+                if df.empty or len(df) < 15:
+                    results.append({"symbol": pos.symbol, "status": "skipped", "reason": "insufficient data"})
+                    continue
+
+                current_price = float(df["Close"].iloc[-1])
+                atr_series = calculate_atr(df["High"], df["Low"], df["Close"], period=14)
+                atr = float(atr_series.iloc[-1])
+
+                if pd.isna(atr) or atr <= 0:
+                    results.append({"symbol": pos.symbol, "status": "skipped", "reason": "ATR unavailable"})
+                    continue
+
+                new_stop = round(current_price - atr * atr_multiplier, 2)
+                old_stop = pos.trailing_stop_price or pos.hard_stop_price
+
+                pos.current_price = round(current_price, 2)
+
+                if new_stop > old_stop:
+                    pos.trailing_stop_price = new_stop
+                    pos.trailing_stop_active = True
+                    results.append({
+                        "symbol": pos.symbol,
+                        "status": "updated",
+                        "old_stop": old_stop,
+                        "new_stop": new_stop,
+                        "current_price": current_price,
+                        "atr": round(atr, 2),
+                    })
+                else:
+                    results.append({
+                        "symbol": pos.symbol,
+                        "status": "unchanged",
+                        "current_stop": old_stop,
+                        "new_stop": new_stop,
+                        "current_price": current_price,
+                        "atr": round(atr, 2),
+                    })
+
+            except Exception as e:
+                logger.warning(f"update_trailing_stops failed for {pos.symbol}: {e}")
+                results.append({"symbol": pos.symbol, "status": "error", "reason": str(e)})
+
+        self._save()
+        return results
+
     # ── queries ───────────────────────────────────────────────────
 
     def get_open_positions(self) -> List[Position]:

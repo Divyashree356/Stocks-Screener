@@ -190,6 +190,10 @@ class StockClient:
         """Get list of Nifty 50 stocks."""
         return self.index_fetcher.get_index_symbols("nifty50")
     
+    def fetch_earnings_date(self, symbol: str):
+        """Fetch next scheduled earnings date for a stock. Returns date or None."""
+        return self.stock_fetcher.fetch_earnings_date(symbol)
+
     def get_default_watchlist(self) -> List[str]:
         """Get default watchlist for screening (Nifty 50)."""
         symbols = self.index_fetcher.get_index_symbols("nifty50")

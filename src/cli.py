@@ -7,7 +7,6 @@ import logging
 import click
 from rich.console import Console
 from rich.table import Table
-from rich.panel import Panel
 from rich import box
 from typing import Optional
 
@@ -17,7 +16,7 @@ from datetime import date, datetime, timedelta
 
 from src.core.screener import BTSTScreener
 from src.data.client import StockClient
-from src.core.models import Position, PositionSizing, BTSTSignal
+from src.core.models import PositionSizing, BTSTSignal
 from src.analysis.accuracy_tracker import AccuracyTracker
 from src.market.events_calendar import EventsCalendar
 from src.data import IndexFetcher, StockDataFetcher
@@ -61,14 +60,17 @@ def cli():
 @click.option('--index', '-i', default=None, help='Single index (e.g. nifty50). If not provided, uses profile default_indices.')
 @click.option('--indices', default=None, help='Comma-separated indices (e.g. nifty50,niftybank). Overrides profile default_indices.')
 @click.option('--file', '-f', type=click.Path(), help='File with stock symbols')
+@click.option('--watchlist', '-w', 'use_watchlist', is_flag=True, help='Scan from watchlist (uses per-symbol holding days)')
+@click.option('--list', 'list_name', default=None, help='Watchlist list name to scan (use with --watchlist)')
 @click.option('--min-confidence', '-c', default=config.MIN_CONFIDENCE_THRESHOLD, help='Minimum confidence threshold')
-@click.option('--holding-days', '-d', default=config.DEFAULT_HOLDING_PERIOD, help='Target holding period in days (1-30)')
-@click.option('--period', '-p', default='15d', help='Historical data period: 5d, 15d, 1mo, 3mo, 6mo, 1y')
+@click.option('--holding-days', '-d', default=None, type=int, help='Override holding period for all stocks (1-30)')
 @click.option('--export', '-e', type=click.Path(), help='Export results to file')
 @click.option('--format', 'export_format', type=click.Choice(['csv', 'json']), default='csv', help='Export format')
 @click.option('--capital', '-C', default=None, type=float, help='Total trading capital in INR (e.g. 1000000 for ₹10L). Uses profile value if not provided.')
 @click.option('--fresh', is_flag=True, help='Force fresh data fetch — bypasses cache')
-def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], file: Optional[str], min_confidence: int, holding_days: int, period: str, export: Optional[str], export_format: str, capital: Optional[float], fresh: bool):
+@click.option('--exact-days', 'exact_days', is_flag=True, help='Use exactly the specified holding days (disables smart-days)')
+@click.option('--top', 'top_n', default=5, type=int, help='Max results to show (default: 5)')
+def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], file: Optional[str], use_watchlist: bool, list_name: Optional[str], min_confidence: int, holding_days: Optional[int], export: Optional[str], export_format: str, capital: Optional[float], fresh: bool, exact_days: bool, top_n: int):
     """Scan stocks and generate trading signals.
     
     Examples:
@@ -76,8 +78,6 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
       python main.py scan --index niftybank              # Scan Nifty Bank stocks
       python main.py scan --indices nifty50,niftybank    # Scan multiple indices
       python main.py scan -s RELIANCE,TCS,INFY -d 5     # Specific stocks, 5-day hold
-      python main.py scan -p 1mo --index niftybank       # 1 month history, Nifty Bank
-      python main.py scan -p 3mo -d 10                   # 3 months history, 10-day hold
       python main.py scan --index nifty100 -c 70         # Nifty 100, min confidence 70
       python main.py scan --fresh                        # Force fresh data fetch
     """
@@ -86,13 +86,36 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     # Get effective capital from flag or profile
     effective_capital = get_effective_capital(capital)
     
-    # Validate holding period
+    # holding_days default
+    if holding_days is None:
+        holding_days = config.DEFAULT_HOLDING_PERIOD
     holding_days = max(1, min(holding_days, 30))
+
+    # per-symbol holding days map (populated for watchlist mode)
+    symbol_days: dict = {}
+
     client = StockClient()
-    
+
     # Resolve which indices to scan
-    if symbols:
-        # Explicit symbols take priority
+    if use_watchlist:
+        utils.migrate_txt_to_json()
+        if list_name:
+            entries = utils.get_list_entries(list_name)
+            source_label = f"watchlist:{list_name}"
+        else:
+            all_lists = utils.get_lists()
+            entries = []
+            for lst in all_lists:
+                entries.extend(utils.get_list_entries(lst))
+            source_label = "watchlist (all)"
+        if not entries:
+            console.print("[yellow]Watchlist is empty.[/yellow]")
+            return
+        symbol_list = [e["symbol"] for e in entries]
+        # store per-symbol days; --holding-days overrides if provided explicitly
+        for e in entries:
+            symbol_days[e["symbol"]] = holding_days if holding_days != config.DEFAULT_HOLDING_PERIOD else e["days"]
+    elif symbols:
         symbol_list = utils.parse_symbol_list(symbols)
         source_label = "custom symbols"
     elif file:
@@ -136,12 +159,17 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         return
     
     # Display strategy info
-    if holding_days == 1:
-        strategy = "BTST (Buy Today Sell Tomorrow)"
-    elif holding_days <= 5:
-        strategy = f"Short-term Swing ({holding_days} days)"
+    if use_watchlist:
+        strategy = "Watchlist"
+    elif exact_days:
+        if holding_days == 1:
+            strategy = "BTST"
+        elif holding_days <= 5:
+            strategy = f"Short swing ({holding_days}d)"
+        else:
+            strategy = f"Hold {holding_days}d"
     else:
-        strategy = f"Medium-term Hold ({holding_days} days)"
+        strategy = "Smart Days"
     
     # Determine if we're using multiple indices for display
     index_count = 0
@@ -153,37 +181,36 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         default_indices = profile.get("default_indices", ["nifty50", "niftybank"])
         index_count = len(default_indices)
     
-    console.print(f"[blue]Source: {source_label}[/blue]")
-    console.print(f"[blue]Strategy: {strategy}[/blue]")
-    console.print(f"[blue]History: {period}[/blue]")
     if index_count > 1:
-        console.print(f"[blue]Scanning {len(symbol_list)} stocks (deduplicated across {index_count} indices)...[/blue]\n")
+        console.print(f"[blue]{source_label} | {strategy} | {len(symbol_list)} stocks (deduplicated)[/blue]\n")
     else:
-        console.print(f"[blue]Scanning {len(symbol_list)} stocks...[/blue]\n")
+        console.print(f"[blue]{source_label} | {strategy} | {len(symbol_list)} stocks[/blue]\n")
     
-    # Run screener with holding period and history period
-    screener = BTSTScreener(holding_days=holding_days, period=period)
-    
+    screener = BTSTScreener(holding_days=holding_days or config.DEFAULT_HOLDING_PERIOD)
+
     # Get market regime for display
     regime = screener.get_market_regime()
-    
+
     # Get upcoming events
     events_calendar = EventsCalendar()
     upcoming_events = events_calendar.get_upcoming_events(config.EVENTS_LOOKAHEAD_DAYS)
-    
+
     # Display market regime header with events
     _print_regime_header(regime, min_confidence, upcoming_events)
-    
+
     # Fetch data once for each symbol and pass to screener
     signals = []
+    fetcher = StockDataFetcher()
     for symbol in symbol_list:
-        stock_df = StockDataFetcher().fetch_ohlcv([symbol], period="3mo", interval="1d", force_fresh=fresh)
+        stock_df = fetcher.fetch_ohlcv([symbol], period="3mo", interval="1d", force_fresh=fresh)
         if stock_df is None or stock_df.empty:
             continue
+        sym_days = symbol_days.get(symbol, holding_days or config.DEFAULT_HOLDING_PERIOD)
         signal = screener.calculate_signal_from_df(
             symbol=symbol,
             df=stock_df,
-            holding_days=holding_days
+            holding_days=sym_days,
+            exact_days=exact_days,
         )
         if signal:
             signals.append(signal)
@@ -197,10 +224,9 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     # Filter by effective confidence threshold
     buy_signals = [s for s in signals if s.signal_type == "BUY" and s.confidence >= effective_threshold]
     
-    # Display results
-    console.print(f"\n[green]Found {len(buy_signals)} BUY signals (min confidence: {effective_threshold})[/green]")
-    
     if buy_signals:
+        console.print(f"\n[green]Found {len(buy_signals)} BUY signal(s) (showing top {min(top_n, len(buy_signals))})[/green]")
+        buy_signals = buy_signals[:top_n]
         # Position sizing if capital provided
         position_data = None
         if capital:
@@ -228,42 +254,30 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
             _display_capital_summary(capital, position_data)
         
         # Auto-save BUY signals to accuracy tracker
-        saved_count = 0
         for signal in buy_signals:
             try:
                 accuracy_tracker.save_signal(signal)
-                saved_count += 1
-            except Exception as e:
-                console.print(f"[dim]Warning: Could not save signal for {signal.symbol}: {e}[/dim]")
-        
-        if saved_count > 0:
-            console.print(f"\n[dim]Saved {saved_count} BUY signal(s) to accuracy tracker[/dim]")
+            except Exception:
+                pass
     
-    # Show delivery % warning if any symbols failed
+    # Show delivery % warning only if it affects a minority of stocks (< half)
     if screener.delivery_unavailable_symbols:
-        unavail = ", ".join(screener.delivery_unavailable_symbols[:10])
-        extra = f" (+{len(screener.delivery_unavailable_symbols) - 10} more)" if len(screener.delivery_unavailable_symbols) > 10 else ""
-        console.print(f"\n[yellow]⚠ Delivery % unavailable for: {unavail}{extra}[/yellow]")
-        console.print("[dim]  Volume sub-score capped at 15/30 for these stocks (delivery component = 0)[/dim]")
+        n_unavail = len(screener.delivery_unavailable_symbols)
+        n_total = len(symbol_list)
+        if n_unavail < n_total / 2:
+            unavail = ", ".join(s.replace(".NS", "") for s in screener.delivery_unavailable_symbols[:5])
+            extra = f" (+{n_unavail - 5} more)" if n_unavail > 5 else ""
+            console.print(f"[dim]Delivery % unavailable: {unavail}{extra}[/dim]")
     
     if not buy_signals:
         # Show top 5 even if below threshold
         is_bear_market = regime.get("regime") == "bear"
         
-        top_signals = sorted(signals, key=lambda x: x.confidence, reverse=True)[:5]
+        top_signals = sorted(signals, key=lambda x: x.confidence, reverse=True)[:top_n]
         _display_signals_table(top_signals, effective_threshold=effective_threshold, is_bear_market=is_bear_market, min_confidence=min_confidence)
         
-        if is_bear_market:
-            console.print(f"\n[yellow]⚠ Bear market active — signals above show raw scores vs normal threshold ({min_confidence})[/yellow]")
-            console.print(f"[dim]  Effective threshold: {effective_threshold} | None qualify for entry today[/dim]")
-            console.print(f"[dim]  These stocks are your WATCH LIST for when regime improves[/dim]")
-        else:
-            console.print(f"\n[dim]No BUY signals met confidence threshold ({effective_threshold}). Nothing saved to tracker.[/dim]")
-    
-    # Show tip if capital not provided
-    if not capital and buy_signals:
-        console.print("\n[dim]💡 Use --capital flag to see position sizing and risk calculations[/dim]")
-        console.print("[dim]   Example: python main.py scan --index nifty50 --capital 1000000[/dim]")
+        if not is_bear_market:
+            console.print(f"\n[dim]No BUY signals met threshold ({effective_threshold}).[/dim]")
     
     # Export if requested
     if export:
@@ -275,10 +289,11 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 
 @cli.command()
 @click.argument('symbol')
-@click.option('--holding-days', '-d', default=config.DEFAULT_HOLDING_PERIOD, help='Holding period in days (1-30)')
+@click.option('--holding-days', '-d', default=None, type=int, help='Holding period in days (1-30)')
 @click.option('--debug-rsi', is_flag=True, help='Show RSI calculation debug info')
 @click.option('--fresh', is_flag=True, help='Force fresh data fetch — bypasses cache')
-def analyze(symbol: str, holding_days: int, debug_rsi: bool, fresh: bool):
+@click.option('--exact-days', 'exact_days', is_flag=True, help='Use exactly the specified holding days (disables smart-days)')
+def analyze(symbol: str, holding_days: int, debug_rsi: bool, fresh: bool, exact_days: bool):
     """Deep analysis of a single stock.
     
     Examples:
@@ -292,12 +307,11 @@ def analyze(symbol: str, holding_days: int, debug_rsi: bool, fresh: bool):
     utils.print_banner()
     
     symbol = utils.validate_symbol(symbol)
-    holding_days = max(1, min(holding_days, 30))
-    console.print(f"[blue]Analyzing {symbol} (holding: {holding_days} days)...[/blue]\n")
-    
+    days_explicitly_set = holding_days is not None
+    holding_days = max(1, min(holding_days or config.DEFAULT_HOLDING_PERIOD, 30))
     # Force fresh data if requested
     if fresh:
-        console.print("[dim]Cache cleared — fetching fresh data...[/dim]\n")
+        console.print("[dim]Fetching fresh data...[/dim]\n")
     
     # Debug RSI if requested
     if debug_rsi:
@@ -327,7 +341,7 @@ def analyze(symbol: str, holding_days: int, debug_rsi: bool, fresh: bool):
             return
     
     screener = BTSTScreener(holding_days=holding_days)
-    analysis = screener.analyze_stock(symbol, force_fresh=fresh)
+    analysis = screener.analyze_stock(symbol, force_fresh=fresh, exact_days=exact_days)
     
     if "error" in analysis:
         console.print(f"[red]{analysis['error']}[/red]")
@@ -369,23 +383,25 @@ def analyze(symbol: str, holding_days: int, debug_rsi: bool, fresh: bool):
         # Apply regime threshold to analyze command (same as scan)
         regime = RegimeDetector().get_regime()
         effective_threshold = config.MIN_CONFIDENCE_THRESHOLD + regime.get("confidence_adjustment", 0)
-        
-        # Update signal display based on effective threshold
-        if signal.confidence >= effective_threshold:
-            display_type = "🟢 BUY"
-            regime_note = None
+
+        # Use signal_type from screener as source of truth.
+        # Only add a WATCH label when regime is blocking a would-be BUY.
+        regime_note = None
+        if signal.signal_type == "BUY":
+            display_type = "[green]BUY[/green]"
+        elif signal.signal_type == "AVOID":
+            display_type = "[red]AVOID[/red]"
         elif signal.confidence >= config.MIN_CONFIDENCE_THRESHOLD:
-            display_type = "👀 WATCH"
-            regime_note = f"⚠ Would be BUY in normal market — blocked by {regime.get('regime', 'unknown').upper()} regime (threshold: {effective_threshold})"
-        elif signal.confidence >= 50:
-            display_type = "🟡 HOLD"
-            regime_note = None
+            display_type = "[yellow]WATCH[/yellow]"
+            regime_note = f"Would be BUY in normal market — blocked by {regime.get('regime', 'unknown').upper()} regime (threshold: {effective_threshold})"
         else:
-            display_type = "⚠️ AVOID"
-            regime_note = None
+            display_type = "[dim]HOLD[/dim]"
         
         console.print(f"\n[bold]Signal:[/bold] {display_type} (Confidence: {signal.confidence}/100)")
-        console.print(f"[bold]Holding Period:[/bold] {signal.holding_period_days} day(s)")
+        holding_line = f"{signal.holding_period_days}d"
+        if days_explicitly_set and signal.suggested_holding_days and signal.suggested_holding_days != holding_days:
+            holding_line += f"  [dim](you asked {holding_days}d — algo recommends {signal.suggested_holding_days}d)[/dim]"
+        console.print(f"[bold]Holding:[/bold] {holding_line}")
         
         # Show regime note if applicable
         if regime_note:
@@ -395,11 +411,10 @@ def analyze(symbol: str, holding_days: int, debug_rsi: bool, fresh: bool):
         score_table.add_column("Component", style="cyan")
         score_table.add_column("Score", style="green")
         
-        # Fixed max values: Volume /30, Pattern /20 (others remain /25)
-        score_table.add_row("Volume Score", f"{signal.volume_score}/30")
+        score_table.add_row("Volume Score", f"{signal.volume_score}/25")
         score_table.add_row("Momentum Score", f"{signal.momentum_score}/25")
         score_table.add_row("Technical Score", f"{signal.technical_score}/25")
-        score_table.add_row("Pattern Score", f"{signal.pattern_score}/20")
+        score_table.add_row("Pattern Score", f"{signal.pattern_score}/25")
         
         console.print(score_table)
         
@@ -450,11 +465,7 @@ def stocks(index_name: str):
             index_table.add_row(idx, desc, f"python main.py stocks {idx}")
         
         console.print(index_table)
-        console.print("\n[dim]You can also scan any index directly:[/dim]")
-        console.print("[dim]  python main.py scan --index niftybank -d 5[/dim]")
         return
-    
-    console.print(f"\n[blue]Fetching {index_name.upper()} stocks...[/blue]\n")
     symbols = client.get_index_stocks(index_name)
     
     if not symbols:
@@ -470,140 +481,85 @@ def stocks(index_name: str):
         table.add_row(str(i), symbol)
     
     console.print(table)
-    console.print(f"\n[dim]To scan these stocks:[/dim]")
-    console.print(f"[dim]  python main.py scan --index {index_name}[/dim]")
-    console.print(f"[dim]  python main.py scan --index {index_name} -d 5 -c 70[/dim]")
 
 
 @cli.command()
-def watchlist():
-    """View current watchlist."""
-    symbols = utils.load_watchlist()
-    
-    if not symbols:
-        console.print("[yellow]Watchlist is empty.[/yellow]")
-        console.print("\n[dim]Add stocks manually:[/dim]")
-        console.print("[dim]  python main.py add RELIANCE,TCS,INFY[/dim]")
-        console.print("\n[dim]Or scan an index directly:[/dim]")
-        console.print("[dim]  python main.py scan --index nifty50[/dim]")
-    else:
-        table = Table(title="Your Watchlist", box=box.ROUNDED)
-        table.add_column("#", style="cyan")
+@click.option('--list', 'list_name', default=None, help='Show a specific list')
+def watchlist(list_name: Optional[str]):
+    """View watchlists.
+
+    Examples:
+      btst watchlist               # Show all lists (grouped)
+      btst watchlist --list btst   # Show one list
+    """
+    # One-time migration from watchlist.txt if needed
+    utils.migrate_txt_to_json()
+
+    if list_name:
+        entries = utils.get_list_entries(list_name)
+        if not entries:
+            console.print(f"[yellow]List '{list_name}' is empty or does not exist.[/yellow]")
+            return
+        table = Table(title=list_name, box=box.ROUNDED)
+        table.add_column("#", style="cyan", justify="right")
         table.add_column("Symbol", style="green")
-        
-        for i, symbol in enumerate(symbols, 1):
-            table.add_row(str(i), symbol)
-        
+        table.add_column("Days", justify="right")
+        for i, e in enumerate(entries, 1):
+            table.add_row(str(i), e["symbol"].replace(".NS", "").replace(".BO", ""), str(e["days"]))
         console.print(table)
-        console.print(f"\nTotal: {len(symbols)} stocks")
+    else:
+        lists = utils.get_lists()
+        if not lists:
+            console.print("[yellow]Watchlist is empty.[/yellow]")
+            return
+        for lst in lists:
+            entries = utils.get_list_entries(lst)
+            symbols_str = ", ".join(e["symbol"].replace(".NS", "").replace(".BO", "") for e in entries)
+            console.print(f"[cyan]{lst:<14}[/cyan] {symbols_str} [dim]({len(entries)})[/dim]")
 
 
 @cli.command()
 @click.argument('symbols')
-def add(symbols: str):
-    """Add stocks to watchlist.
-    
+@click.option('--list', 'list_name', default='default', help='Watchlist name (default: default)')
+@click.option('--days', '-d', default=config.DEFAULT_HOLDING_PERIOD, help='Holding period in days')
+def add(symbols: str, list_name: str, days: int):
+    """Add stocks to a watchlist.
+
     Examples:
-      python main.py add RELIANCE,TCS,INFY
-      python main.py add HDFCBANK.NS
+      btst add RELIANCE,TCS --list btst --days 1
+      btst add HDFCBANK --list swing --days 10
     """
     symbol_list = utils.parse_symbol_list(symbols)
     added = []
-    
     for symbol in symbol_list:
-        if utils.add_to_watchlist(symbol):
-            added.append(symbol)
-    
+        if utils.add_to_watchlist(symbol, list_name=list_name, holding_days=days):
+            added.append(symbol.replace(".NS", "").replace(".BO", ""))
     if added:
-        console.print(f"[green]Added {len(added)} stock(s): {', '.join(added)}[/green]")
+        console.print(f"[green]Added to '{list_name}': {', '.join(added)}[/green]")
     else:
         console.print("[yellow]Stock(s) already in watchlist[/yellow]")
 
 
 @cli.command()
 @click.argument('symbols')
-def remove(symbols: str):
+@click.option('--list', 'list_name', default=None, help='Remove from specific list only')
+def remove(symbols: str, list_name: Optional[str]):
     """Remove stocks from watchlist.
-    
+
     Examples:
-      python main.py remove RELIANCE.NS
-      python main.py remove TCS.NS,INFY.NS
+      btst remove RELIANCE
+      btst remove TCS --list btst
     """
     symbol_list = utils.parse_symbol_list(symbols)
     removed = []
-    
     for symbol in symbol_list:
-        if utils.remove_from_watchlist(symbol):
-            removed.append(symbol)
-    
+        if utils.remove_from_watchlist(symbol, list_name=list_name):
+            removed.append(symbol.replace(".NS", "").replace(".BO", ""))
     if removed:
-        console.print(f"[green]Removed {len(removed)} stock(s): {', '.join(removed)}[/green]")
+        console.print(f"[green]Removed: {', '.join(removed)}[/green]")
     else:
         console.print("[yellow]Stock(s) not found in watchlist[/yellow]")
 
-
-@cli.command()
-def test_fetcher():
-    """Test data fetcher (IndexFetcher + StockDataFetcher).
-    
-    Verifies:
-      - Nifty 50 index constituents fetched (>= 40 symbols)
-      - OHLCV data fetched for first symbol (non-empty DataFrame)
-      - Auto .NS suffix works
-    """
-    console.print("\n[bold]Testing Data Fetcher Layer[/bold]\n")
-    
-    # Test IndexFetcher
-    console.print("[blue]1. Testing IndexFetcher (Nifty 50)...[/blue]")
-    index_fetcher = IndexFetcher()
-    symbols = index_fetcher.get_index_symbols("nifty50")
-    
-    console.print(f"   Fetched {len(symbols)} symbols")
-    
-    if len(symbols) >= 40:
-        console.print("   [green]✓ PASS: Got >= 40 symbols[/green]")
-    else:
-        console.print("   [red]✗ FAIL: Got < 40 symbols[/red]")
-        return
-    
-    # Check cache
-    if index_fetcher.is_cache_valid("nifty50"):
-        console.print("   [green]✓ Cache created and valid[/green]")
-    
-    # Get first symbol for testing (no hardcoding)
-    test_symbol = symbols[0]  # e.g., RELIANCE.NS
-    test_symbol_no_suffix = test_symbol.replace('.NS', '')  # e.g., RELIANCE
-    
-    # Test StockDataFetcher
-    console.print(f"\n[blue]2. Testing StockDataFetcher ({test_symbol})...[/blue]")
-    stock_fetcher = StockDataFetcher()
-    df = stock_fetcher.fetch_ohlcv([test_symbol], period="30d", interval="1d")
-    
-    console.print(f"   Fetched {len(df)} rows of OHLCV data")
-    
-    if not df.empty and len(df) >= 20:
-        console.print("   [green]✓ PASS: DataFrame not empty, >= 20 rows[/green]")
-    else:
-        console.print("   [red]✗ FAIL: DataFrame empty or < 20 rows[/red]")
-        return
-    
-    # Check columns
-    expected = ['Open', 'High', 'Low', 'Close', 'Volume', 'symbol']
-    missing_cols = [c for c in expected if c not in df.columns]
-    if not missing_cols:
-        console.print(f"   [green]✓ All expected columns present[/green]")
-    else:
-        console.print(f"   [yellow]! Missing columns: {', '.join(missing_cols)}[/yellow]")
-    
-    # Test auto .NS suffix
-    console.print(f"\n[blue]3. Testing auto .NS suffix ({test_symbol_no_suffix})...[/blue]")
-    df2 = stock_fetcher.fetch_ohlcv([test_symbol_no_suffix], period="5d")  # Without .NS
-    if test_symbol in df2['symbol'].values:
-        console.print("   [green]✓ Auto .NS suffix works[/green]")
-    else:
-        console.print("   [red]✗ Auto .NS suffix failed[/red]")
-    
-    console.print("\n[bold green]All tests passed![/bold green]")
 
 
 def _print_regime_header(regime: dict, min_confidence: int, upcoming_events: list = None):
@@ -613,72 +569,34 @@ def _print_regime_header(regime: dict, min_confidence: int, upcoming_events: lis
     adx = regime.get("adx", 0)
     adjustment = regime.get("confidence_adjustment", 0)
     effective_threshold = min_confidence + adjustment
-    
-    # Separator line
-    separator = "━" * 50
-    
-    # Emoji and color based on regime
-    if regime_name == "BULL":
-        emoji = "📈"
-        color = "green"
-        threshold_msg = f"Confidence threshold: {min_confidence} → {effective_threshold} (no adjustment)"
-    elif regime_name == "BEAR":
-        emoji = "📉"
-        color = "red"
-        threshold_msg = f"⚠ High risk environment — confidence threshold raised to {effective_threshold}"
-    elif regime_name == "SIDEWAYS":
-        emoji = "📊"
-        color = "yellow"
-        threshold_msg = f"Confidence threshold: {min_confidence} → {effective_threshold} (+{adjustment} sideways adjustment)"
-    else:
-        emoji = "❓"
-        color = "dim"
-        threshold_msg = f"Confidence threshold: {min_confidence} (market regime unavailable)"
-    
-    # Format numbers
+
+    color = {"BULL": "green", "BEAR": "red", "SIDEWAYS": "yellow"}.get(regime_name, "dim")
     nifty_str = f"{nifty_price:,.2f}" if nifty_price > 0 else "N/A"
     adx_str = f"{adx:.1f}" if adx > 0 else "N/A"
-    
-    console.print(f"\n[dim]{separator}[/dim]")
-    console.print(f"[{color}]{emoji} Market: {regime_name}[/]  |  Nifty: {nifty_str}  |  ADX: {adx_str}")
-    console.print(f"   {threshold_msg}")
-    
-    # Print events if any
+
+    threshold_part = f"  threshold: {effective_threshold}" if adjustment != 0 else f"  threshold: {min_confidence}"
+
+    console.print(f"\n[{color}]Market: {regime_name}[/]  |  Nifty: {nifty_str}  |  ADX: {adx_str}{threshold_part}")
+
     if upcoming_events:
-        console.print(f"📅 Events:")
         for event in upcoming_events:
-            console.print(f"   {event['warning']}")
-    else:
-        console.print(f"📅 Events: ✅ No major events in next {config.EVENTS_LOOKAHEAD_DAYS} days")
-    
-    console.print(f"[dim]{separator}[/dim]\n")
+            console.print(f"[yellow]  {event['warning']}[/yellow]")
+
+    console.print()
 
 
 def _display_signals_table(signals, position_data=None, effective_threshold=None, is_bear_market=False, min_confidence=None):
-    """Display signals in a formatted table.
-    
-    Args:
-        signals: List of BTSTSignal objects
-        position_data: Optional dict of {symbol: PositionSizing} for capital-aware display
-        effective_threshold: Optional effective confidence threshold for display
-        is_bear_market: Whether bear market is active (affects signal display)
-        min_confidence: Optional min confidence for bear market watch list title
-    """
-    # Determine title based on holding period
+    """Display signals in a formatted table."""
     if signals:
-        holding_days = signals[0].holding_period_days
-        if is_bear_market and min_confidence is not None:
-            # Bear market watch list title
-            if holding_days == 1:
-                title = f"📋 Watch List — Bear Market (1 Day Hold)"
-            else:
-                title = f"📋 Watch List — Bear Market ({holding_days} Days Hold)"
+        holding_days = signals[0].suggested_holding_days or signals[0].holding_period_days
+        if is_bear_market:
+            title = f"Watch List — Bear Market ({holding_days}d)"
         elif holding_days == 1:
-            title = "BTST Signals (1 Day Hold)"
+            title = "BTST Signals"
         else:
-            title = f"Trading Signals ({holding_days} Days Hold)"
+            title = f"Signals ({holding_days}d)"
     else:
-        title = "Trading Signals"
+        title = "Signals"
     
     table = Table(title=title, box=box.ROUNDED)
     
@@ -687,7 +605,8 @@ def _display_signals_table(signals, position_data=None, effective_threshold=None
     table.add_column("Conf", justify="right")
     table.add_column("Price", justify="right")
     table.add_column("Del%", justify="right")
-    table.add_column("Entry → Target", justify="center")
+    table.add_column("Target%", justify="right")
+    table.add_column("SL%", justify="right")
     table.add_column("R:R", justify="right")
     table.add_column("Hold", justify="center")
     
@@ -700,25 +619,12 @@ def _display_signals_table(signals, position_data=None, effective_threshold=None
         table.add_column("1st Target", justify="right")
     
     for signal in signals:
-        # Determine display signal based on effective threshold (for bear market context)
-        if is_bear_market and effective_threshold is not None:
-            # In bear market, recalculate display based on effective threshold
-            if signal.confidence >= effective_threshold:
-                display_signal = "🟢 BUY"
-                display_color = "green"
-            elif signal.confidence >= effective_threshold - 15:
-                display_signal = "👀 WATCH"  # Close but blocked by regime
-                display_color = "yellow"
-            elif signal.confidence >= 50:
-                display_signal = "🟡 HOLD"
-                display_color = "yellow"
-            else:
-                display_signal = "⚠️ AVOID"
-                display_color = "red"
+        if signal.signal_type == "BUY":
+            display_signal = "[green]BUY[/green]"
+        elif signal.signal_type == "AVOID":
+            display_signal = "[red]AVOID[/red]"
         else:
-            # Normal display using signal's own type
-            emoji = utils.get_signal_emoji(signal.signal_type)
-            display_signal = f"{emoji} {signal.signal_type}"
+            display_signal = "[dim]HOLD[/dim]"
         
         # Delivery % display
         if signal.delivery_available and signal.delivery_percent is not None:
@@ -735,15 +641,26 @@ def _display_signals_table(signals, position_data=None, effective_threshold=None
         # Risk-reward display
         rr_display = f"1:{signal.risk_reward_ratio:.1f}" if signal.risk_reward_ratio else "--"
         
+        if signal.suggested_entry and signal.suggested_target and signal.suggested_entry > 0:
+            target_pct = (signal.suggested_target - signal.suggested_entry) / signal.suggested_entry * 100
+            sl_pct = (signal.suggested_entry - signal.suggested_stop_loss) / signal.suggested_entry * 100 if signal.suggested_stop_loss else 0
+            target_pct_display = f"[green]+{target_pct:.1f}%[/green]"
+            sl_pct_display = f"[red]-{sl_pct:.1f}%[/red]"
+        else:
+            target_pct_display = "--"
+            sl_pct_display = "--"
+
+        display_symbol = signal.symbol.replace(".NS", "").replace(".BO", "")
         row = [
-            signal.symbol,
+            display_symbol,
             display_signal,
             f"{signal.confidence}",
             f"₹{signal.current_price:.2f}",
             del_display,
-            f"₹{signal.suggested_entry:.0f} → ₹{signal.suggested_target:.0f}" if signal.suggested_entry else "--",
+            target_pct_display,
+            sl_pct_display,
             rr_display,
-            f"{signal.holding_period_days}d"
+            f"{signal.suggested_holding_days or signal.holding_period_days}d"
         ]
         
         # Add position sizing columns
@@ -790,311 +707,122 @@ def _display_capital_summary(total_capital: float, position_data: dict):
     console.print(f"[dim]{separator}[/dim]")
 
 
-@cli.command()
-@click.option('--symbols', '-s', help='Comma-separated stock symbols')
-@click.option('--index', '-i', help='Fetch stocks from an index: nifty50, nifty100, niftynext50, niftybank, niftymidcap50, niftyit')
-@click.option('--file', '-f', type=click.Path(), help='File with stock symbols (one per line)')
-@click.option('--export', '-e', type=click.Path(), help='Export results to file')
-@click.option('--format', 'export_format', type=click.Choice(['csv', 'json']), default='csv', help='Export format')
-def fetch(symbols: Optional[str], index: Optional[str], file: Optional[str], export: Optional[str], export_format: str):
-    """Fetch stock information for given symbols.
-    
-    Fetches current price, day range, volume, market cap, P/E ratio, and sector info.
-    
-    Examples:
-      python main.py fetch -s RELIANCE,TCS,INFY              # Fetch specific stocks
-      python main.py fetch --index nifty50                   # Fetch all Nifty 50 stocks
-      python main.py fetch -f my_stocks.txt                  # Fetch from file
-      python main.py fetch -s RELIANCE -e stocks.csv         # Export to CSV
-      python main.py fetch --index niftybank -e bank.json -f json
-    """
-    from src.data import StockDataFetcher
-
-    utils.print_banner()
-    fetcher = StockDataFetcher()
-    client = StockClient()
-    
-    # Get symbols (priority: --symbols > --index > --file > watchlist)
-    source_label = ""
-    if symbols:
-        symbol_list = utils.parse_symbol_list(symbols)
-        source_label = "custom symbols"
-    elif index:
-        symbol_list = client.get_index_stocks(index)
-        source_label = index.upper()
-    elif file:
-        symbol_list = utils.load_watchlist(file)
-        source_label = f"file: {file}"
-    else:
-        symbol_list = utils.load_watchlist()
-        if symbol_list:
-            source_label = "your watchlist"
-        else:
-            console.print("[red]No symbols specified. Use --symbols, --index, or --file option.[/red]")
-            console.print("\n[dim]Available indices: nifty50, nifty100, niftynext50, niftybank, niftymidcap50, niftyit[/dim]")
-            return
-    
-    if not symbol_list:
-        console.print("[red]No symbols to fetch.[/red]")
-        return
-    
-    console.print(f"[blue]Source: {source_label}[/blue]")
-    console.print(f"[blue]Fetching info for {len(symbol_list)} stocks...[/blue]\n")
-    
-    # Fetch info for all symbols
-    results = []
-    with console.status("[bold green]Fetching stock data...[/bold green]"):
-        for symbol in symbol_list:
-            info = fetcher.fetch_single_stock_info(symbol)
-            if info:
-                results.append(info)
-    
-    if not results:
-        console.print("[red]Failed to fetch data for any symbols.[/red]")
-        return
-    
-    # Display results in table
-    table = Table(title=f"Stock Information ({len(results)} stocks)", box=box.ROUNDED)
-    
-    table.add_column("Symbol", style="cyan", no_wrap=True)
-    table.add_column("Name", style="white", max_width=30)
-    table.add_column("Price (₹)", justify="right", style="green")
-    table.add_column("Change %", justify="right")
-    table.add_column("Volume", justify="right")
-    table.add_column("Market Cap", justify="right")
-    table.add_column("P/E", justify="right")
-    table.add_column("Sector", style="dim")
-    
-    for stock in results:
-        # Calculate change percent
-        change_pct = 0.0
-        if stock.get('previous_close') and stock.get('current_price'):
-            change_pct = ((stock['current_price'] - stock['previous_close']) / stock['previous_close']) * 100
-        
-        # Format change color
-        change_str = f"{change_pct:+.2f}%"
-        if change_pct > 0:
-            change_display = f"[green]{change_str}[/green]"
-        elif change_pct < 0:
-            change_display = f"[red]{change_str}[/red]"
-        else:
-            change_display = change_str
-        
-        table.add_row(
-            stock.get('symbol', 'N/A').replace('.NS', ''),
-            stock.get('name', 'N/A')[:28] if stock.get('name') else 'N/A',
-            f"{stock.get('current_price', 0):,.2f}" if stock.get('current_price') else "N/A",
-            change_display,
-            utils.format_number(stock.get('volume')) if stock.get('volume') else "N/A",
-            utils.format_currency(stock.get('market_cap')) if stock.get('market_cap') else "N/A",
-            f"{stock.get('pe_ratio', 0):.2f}" if stock.get('pe_ratio') else "N/A",
-            stock.get('sector', 'N/A')[:15] if stock.get('sector') else "N/A"
-        )
-    
-    console.print(table)
-    
-    # Export if requested
-    if export:
-        # Prepare data for export (flatten, remove color codes)
-        export_data = []
-        for stock in results:
-            change_pct = 0.0
-            if stock.get('previous_close') and stock.get('current_price'):
-                change_pct = ((stock['current_price'] - stock['previous_close']) / stock['previous_close']) * 100
-            
-            export_data.append({
-                'symbol': stock.get('symbol', '').replace('.NS', ''),
-                'name': stock.get('name', ''),
-                'current_price': stock.get('current_price'),
-                'previous_close': stock.get('previous_close'),
-                'change_percent': round(change_pct, 2),
-                'open': stock.get('open'),
-                'day_high': stock.get('day_high'),
-                'day_low': stock.get('day_low'),
-                'volume': stock.get('volume'),
-                'market_cap': stock.get('market_cap'),
-                'pe_ratio': stock.get('pe_ratio'),
-                'sector': stock.get('sector'),
-                'industry': stock.get('industry')
-            })
-        
-        if export_format == 'csv':
-            import csv
-            with open(export, 'w', newline='') as f:
-                if export_data:
-                    writer = csv.DictWriter(f, fieldnames=export_data[0].keys())
-                    writer.writeheader()
-                    writer.writerows(export_data)
-        else:
-            import json
-            with open(export, 'w') as f:
-                json.dump(export_data, f, indent=2)
-        
-        console.print(f"\n[green]Exported {len(export_data)} stocks to {export}[/green]")
-
 
 @cli.command()
 def accuracy():
     """Show accuracy report for tracked signals.
-    
-    Updates pending signals and displays performance summary.
-    
+
+    Updates pending signals and displays overall performance
+    plus breakdowns by holding tier, market regime, and confidence band.
+
     Examples:
-      python main.py accuracy
+      btst accuracy
     """
     utils.print_banner()
-    
-    # First update any pending signals
+
     accuracy_tracker.update_outcomes()
-    
-    # Get summary
     summary = accuracy_tracker.get_summary()
-    
-    # Display summary table
-    console.print("\n[bold]📊 Signal Accuracy Report[/bold]\n")
-    
+    resolved = accuracy_tracker.get_resolved_signals()
+
+    console.print("\n[bold]Signal Accuracy Report[/bold]\n")
+
     # Overall stats
-    stats_table = Table(title="Overall Statistics", box=box.ROUNDED)
+    stats_table = Table(box=box.SIMPLE, show_header=True)
     stats_table.add_column("Metric", style="cyan")
-    stats_table.add_column("Value", style="green", justify="right")
-    
+    stats_table.add_column("Value", justify="right")
+
     stats_table.add_row("Total Signals", str(summary["total_signals"]))
-    stats_table.add_row("Pending Signals", str(summary["pending_signals"]))
-    stats_table.add_row("Resolved Signals", str(summary["resolved_signals"]))
-    
+    stats_table.add_row("Pending", str(summary["pending_signals"]))
+    stats_table.add_row("Resolved", str(summary["resolved_signals"]))
+
     if summary["resolved_signals"] > 0:
         stats_table.add_row("Wins", f"[green]{summary['wins']}[/green]")
         stats_table.add_row("Losses", f"[red]{summary['losses']}[/red]")
         stats_table.add_row("Breakeven", str(summary["breakeven"]))
         stats_table.add_row("Win Rate", f"{summary['win_rate']:.1f}%")
         stats_table.add_row("Avg Return", f"{summary['avg_return_pct']:+.2f}%")
-        stats_table.add_row("Avg Confidence (Wins)", f"{summary['avg_confidence_wins']:.1f}")
-        stats_table.add_row("Avg Confidence (Losses)", f"{summary['avg_confidence_losses']:.1f}")
-    
+        stats_table.add_row("Avg Conf (wins)", f"{summary['avg_confidence_wins']:.1f}")
+        stats_table.add_row("Avg Conf (losses)", f"{summary['avg_confidence_losses']:.1f}")
+
     console.print(stats_table)
-    
-    # Top 3 best signals
+
+    if summary["resolved_signals"] == 0:
+        console.print("[dim]No resolved signals yet. Run `btst scan` to generate signals.[/dim]")
+        return
+
+    # Breakdown tables
+    breakdown = accuracy_tracker.get_breakdown(resolved)
+
+    def _breakdown_table(title, data):
+        t = Table(title=title, box=box.SIMPLE, show_header=True)
+        t.add_column("Group", style="cyan")
+        t.add_column("Signals", justify="right")
+        t.add_column("Win Rate", justify="right")
+        t.add_column("Avg Return", justify="right")
+        t.add_column("W / L", justify="right")
+        for group, stats in data.items():
+            if not stats:
+                continue
+            wr_color = "green" if stats["win_rate"] >= 50 else "red"
+            ret_color = "green" if stats["avg_return"] >= 0 else "red"
+            t.add_row(
+                group,
+                str(stats["count"]),
+                f"[{wr_color}]{stats['win_rate']:.0f}%[/{wr_color}]",
+                f"[{ret_color}]{stats['avg_return']:+.2f}%[/{ret_color}]",
+                f"{stats['wins']}W / {stats['losses']}L",
+            )
+        return t
+
+    console.print()
+    console.print(_breakdown_table("By Holding Tier", breakdown["by_tier"]))
+    console.print(_breakdown_table("By Market Regime", breakdown["by_regime"]))
+    console.print(_breakdown_table("By Confidence Band", breakdown["by_band"]))
+
+    # Top 3 best / worst
     if summary["top_3_best"]:
-        console.print("\n[bold green]🏆 Top 3 Best Signals[/bold green]")
-        best_table = Table(box=box.ROUNDED)
+        console.print("\n[bold]Top 3 Best[/bold]")
+        best_table = Table(box=box.SIMPLE, show_header=True)
         best_table.add_column("Symbol", style="cyan")
-        best_table.add_column("Entry", justify="right")
-        best_table.add_column("Exit", justify="right")
         best_table.add_column("Return", justify="right")
         best_table.add_column("Conf", justify="right")
-        best_table.add_column("Outcome", style="green")
-        
-        for signal in summary["top_3_best"]:
+        best_table.add_column("Tier", justify="right")
+        best_table.add_column("Regime")
+        for s in summary["top_3_best"]:
             best_table.add_row(
-                signal.symbol,
-                f"₹{signal.entry_price:.2f}",
-                f"₹{signal.exit_price:.2f}" if signal.exit_price else "--",
-                f"{signal.actual_return_pct:+.2f}%",
-                str(signal.confidence_score),
-                signal.status
+                s.symbol.replace(".NS", ""),
+                f"[green]{s.actual_return_pct:+.2f}%[/green]",
+                str(s.confidence_score),
+                f"{s.holding_days}d",
+                s.market_regime or "--",
             )
         console.print(best_table)
-    
-    # Top 3 worst signals
+
     if summary["top_3_worst"]:
-        console.print("\n[bold red]📉 Top 3 Worst Signals[/bold red]")
-        worst_table = Table(box=box.ROUNDED)
+        console.print("\n[bold]Top 3 Worst[/bold]")
+        worst_table = Table(box=box.SIMPLE, show_header=True)
         worst_table.add_column("Symbol", style="cyan")
-        worst_table.add_column("Entry", justify="right")
-        worst_table.add_column("Exit", justify="right")
         worst_table.add_column("Return", justify="right")
         worst_table.add_column("Conf", justify="right")
-        worst_table.add_column("Outcome", style="red")
-        
-        for signal in summary["top_3_worst"]:
+        worst_table.add_column("Tier", justify="right")
+        worst_table.add_column("Regime")
+        for s in summary["top_3_worst"]:
             worst_table.add_row(
-                signal.symbol,
-                f"₹{signal.entry_price:.2f}",
-                f"₹{signal.exit_price:.2f}" if signal.exit_price else "--",
-                f"{signal.actual_return_pct:+.2f}%",
-                str(signal.confidence_score),
-                signal.status
+                s.symbol.replace(".NS", ""),
+                f"[red]{s.actual_return_pct:+.2f}%[/red]",
+                str(s.confidence_score),
+                f"{s.holding_days}d",
+                s.market_regime or "--",
             )
         console.print(worst_table)
-    
-    if summary["resolved_signals"] == 0:
-        console.print("\n[yellow]No resolved signals yet. Run `python main.py scan` to generate signals.[/yellow]")
+
+
 
 
 @cli.command()
-def pending():
-    """Show all pending (unresolved) signals.
-    
-    Displays current status of signals awaiting resolution.
-    
-    Examples:
-      python main.py pending
-    """
-    utils.print_banner()
-    
-    pending_signals = accuracy_tracker.get_pending_signals()
-    
-    if not pending_signals:
-        console.print("[yellow]No pending signals found.[/yellow]")
-        console.print("\n[dim]Generate signals with:[/dim]")
-        console.print("[dim]  python main.py scan[/dim]")
-        return
-    
-    console.print(f"\n[bold]⏳ Pending Signals ({len(pending_signals)})[/bold]\n")
-    
-    table = Table(box=box.ROUNDED)
-    table.add_column("Symbol", style="cyan")
-    table.add_column("Signal Date", style="white")
-    table.add_column("Entry (₹)", justify="right")
-    table.add_column("Target (₹)", justify="right")
-    table.add_column("Stop Loss (₹)", justify="right")
-    table.add_column("Days Left", justify="right")
-    table.add_column("Current (₹)", justify="right")
-    table.add_column("P&L %", justify="right")
-    
-    with console.status("[bold green]Fetching current prices...[/bold green]"):
-        for signal in pending_signals:
-            # Get current price
-            current_price = accuracy_tracker.get_current_price(signal.symbol)
-            
-            # Calculate P&L
-            if current_price:
-                pnl_pct = ((current_price - signal.entry_price) / signal.entry_price) * 100
-                pnl_str = f"{pnl_pct:+.2f}%"
-                if pnl_pct > 0:
-                    pnl_display = f"[green]{pnl_str}[/green]"
-                elif pnl_pct < 0:
-                    pnl_display = f"[red]{pnl_str}[/red]"
-                else:
-                    pnl_display = pnl_str
-                current_display = f"{current_price:.2f}"
-            else:
-                pnl_display = "[dim]N/A[/dim]"
-                current_display = "[dim]N/A[/dim]"
-            
-            table.add_row(
-                signal.symbol,
-                str(signal.signal_date),
-                f"{signal.entry_price:.2f}",
-                f"{signal.target_price:.2f}",
-                f"{signal.stop_loss:.2f}",
-                str(signal.days_remaining),
-                current_display,
-                pnl_display
-            )
-    
-    console.print(table)
-    
-    # Legend
-    console.print("\n[dim]Signals resolve when:[/dim]")
-    console.print("[dim]  • Price hits target → WIN[/dim]")
-    console.print("[dim]  • Price hits stop loss → LOSS[/dim]")
-    console.print(f"[dim]  • Holding period ({config.DEFAULT_HOLDING_PERIOD} days) expires → Expired[/dim]")
-
-
-@cli.command()
-def regime():
-    """Show current market regime (bull / sideways / bear)."""
+@click.option('--days', '-d', default=30, help='Days ahead to show events (default: 30)')
+def regime(days: int):
+    """Show current market regime and upcoming events."""
     detector = RegimeDetector()
     r = detector.get_regime()
 
@@ -1108,68 +836,25 @@ def regime():
     console.print(f"  ADX      : {r.get('adx', 0):.1f}")
     console.print(f"  Message  : {r.get('message', 'N/A')}\n")
 
-
-@cli.command()
-@click.option('--days', '-d', default=30, help='Number of days ahead to show (default: 30)')
-def events(days: int):
-    """Show upcoming market events calendar.
-    
-    Displays F&O expiry dates, RBI policy decisions, US Fed meetings, and Budget Day.
-    
-    Examples:
-      python main.py events           # Show next 30 days
-      python main.py events -d 60     # Show next 60 days
-    """
-    utils.print_banner()
-    
     calendar = EventsCalendar()
     all_events = calendar.get_all_events(days_ahead=days)
-    
-    if not all_events:
-        console.print(f"[yellow]No upcoming events in the next {days} days.[/yellow]")
-        return
-    
-    console.print(f"\n[bold]📅 Market Events Calendar ({len(all_events)} events in next {days} days)[/bold]\n")
-    
-    table = Table(box=box.ROUNDED)
-    table.add_column("Date", style="cyan", no_wrap=True)
-    table.add_column("Event", style="white")
-    table.add_column("Impact", style="bold")
-    table.add_column("Days Away", justify="right")
-    
-    for event in all_events:
-        # Color code impact
-        impact = event["impact"]
-        if impact == "high":
-            impact_display = "[red]High[/red]"
-        elif impact == "medium":
-            impact_display = "[yellow]Medium[/yellow]"
-        else:
-            impact_display = "[dim]Low[/dim]"
-        
-        # Format days away
-        days_away = event["days_away"]
-        if days_away == 0:
-            days_display = "[red]TODAY[/red]"
-        elif days_away == 1:
-            days_display = "[yellow]Tomorrow[/yellow]"
-        else:
-            days_display = f"{days_away} days"
-        
-        table.add_row(
-            event["date"].strftime("%Y-%m-%d"),
-            event["event"],
-            impact_display,
-            days_display
-        )
-    
-    console.print(table)
-    
-    console.print("\n[dim]Event Types:[/dim]")
-    console.print("[dim]  • F&O Expiry — Last Thursday of every month (high volume/volatility)[/dim]")
-    console.print("[dim]  • RBI Policy — MPC meeting decisions (rate changes)[/dim]")
-    console.print("[dim]  • US Fed Meeting — FOMC decisions (global market impact)[/dim]")
-    console.print("[dim]  • Union Budget — Annual budget presentation (market moving)[/dim]")
+    if all_events:
+        console.print(f"[bold]Upcoming Events (next {days} days)[/bold]")
+        ev_table = Table(box=box.SIMPLE, show_header=True)
+        ev_table.add_column("Date", style="cyan", no_wrap=True)
+        ev_table.add_column("Event")
+        ev_table.add_column("Impact", justify="right")
+        ev_table.add_column("Days Away", justify="right")
+        for event in all_events:
+            impact = event["impact"]
+            impact_display = {"high": "[red]High[/red]", "medium": "[yellow]Medium[/yellow]"}.get(impact, "[dim]Low[/dim]")
+            days_away = event["days_away"]
+            days_display = "[red]TODAY[/red]" if days_away == 0 else ("[yellow]Tomorrow[/yellow]" if days_away == 1 else f"{days_away}d")
+            ev_table.add_row(event["date"].strftime("%Y-%m-%d"), event["event"], impact_display, days_display)
+        console.print(ev_table)
+    else:
+        console.print(f"[dim]No events in the next {days} days.[/dim]")
+
 
 
 @cli.command()
@@ -1177,81 +862,94 @@ def events(days: int):
 @click.option("--period", "-p", default="6mo", help="Historical period: 6mo, 1y, 2y, 3y (min 6mo)")
 @click.option("--holding-days", "-d", default="1", help="Comma separated e.g. 1,3,5 — each value 1-30")
 @click.option("--min-confidence", "-c", default=60, help="Minimum confidence threshold")
-def backtest(index: str, period: str, holding_days: str, min_confidence: int):
+@click.option("--report", "show_report", is_flag=True, help="Show report for latest (or --run-id) run instead of running")
+@click.option("--history", "show_history", is_flag=True, help="Show all past backtest runs")
+@click.option("--run-id", default=None, help="Run ID for --report (default: latest)")
+def backtest(index: str, period: str, holding_days: str, min_confidence: int,
+             show_report: bool, show_history: bool, run_id: str):
     """Run backtesting on historical data.
-    
-    Replays trading days and generates signals to evaluate strategy performance.
-    
+
     Examples:
-      python main.py backtest -i nifty50 -p 1y -d 1,3,5    # Nifty 50, 1 year, multiple holding periods
-      python main.py backtest -i all -p 6mo -d 1           # All indices, 6 months, BTST only
-      python main.py backtest -i niftybank -c 70           # Higher confidence threshold
+      btst backtest -i nifty50 -p 1y -d 1,3,5
+      btst backtest --report
+      btst backtest --report --run-id <uuid>
+      btst backtest --history
     """
     utils.print_banner()
-    
-    # Parse holding days
+
+    # -- Show history mode --
+    if show_history:
+        db = DatabaseManager()
+        runs = db.get_backtest_runs()
+        if not runs:
+            console.print("[yellow]No backtest runs found.[/yellow]")
+            return
+        console.print(f"\n[bold]Backtest History ({len(runs)} runs)[/bold]\n")
+        table = Table(box=box.SIMPLE, show_header=True)
+        table.add_column("Run Date", style="cyan", no_wrap=True)
+        table.add_column("Index")
+        table.add_column("Period", justify="center")
+        table.add_column("Hold Days", justify="center")
+        table.add_column("Signals", justify="right")
+        table.add_column("Win Rate", justify="right")
+        table.add_column("R/R", justify="right")
+        for run in runs:
+            table.add_row(
+                run.run_date.strftime("%Y-%m-%d %H:%M"),
+                run.index_name.upper(),
+                run.period,
+                run.holding_days,
+                str(run.total_signals),
+                f"{run.win_rate:.1f}%" if run.win_rate else "N/A",
+                f"{run.risk_reward_ratio:.2f}" if run.risk_reward_ratio else "N/A",
+            )
+        console.print(table)
+        return
+
+    # -- Show report mode --
+    if show_report:
+        db = DatabaseManager()
+        if not run_id:
+            latest = db.get_latest_backtest_run()
+            if not latest:
+                console.print("[red]No backtest runs found. Run `btst backtest` first.[/red]")
+                return
+            run_id = latest.id
+        _display_backtest_report(run_id)
+        return
+
+    # -- Run backtest mode --
     try:
         holding_days_list = [int(d.strip()) for d in holding_days.split(",")]
     except ValueError:
         console.print("[red]Invalid holding days format. Use comma-separated integers: 1,3,5[/red]")
         return
-    
-    # Validate inputs
+
     valid_periods = ["6mo", "1y", "2y", "3y"]
     if period not in valid_periods:
         console.print(f"[red]Invalid period. Must be one of: {', '.join(valid_periods)}[/red]")
         return
-    
+
     if any(d < 1 or d > 30 for d in holding_days_list):
         console.print("[red]Holding days must be between 1 and 30[/red]")
         return
-    
-    # Validate index
+
     client = StockClient()
     if index != "all" and index not in client.get_available_indices():
         console.print(f"[red]Invalid index: {index}. Use 'all' or one of: {', '.join(client.get_available_indices())}[/red]")
         return
-    
-    # Print confirmation
+
     index_display = index.upper() if index != "all" else "All Indices"
-    console.print(f"\n[bold blue]Starting backtest:[/bold blue] {index_display} | {period} | Holding: {', '.join(map(str, holding_days_list))} days")
+    console.print(f"\n[bold]Starting backtest:[/bold] {index_display} | {period} | Holding: {', '.join(map(str, holding_days_list))} days")
     console.print(f"[dim]Minimum confidence: {min_confidence}[/dim]")
     console.print("[yellow]This may take 3-5 minutes for large indices...[/yellow]\n")
-    
-    # Run backtest
+
     try:
         runner = BacktestRunner(index, period, holding_days_list, min_confidence)
         run = runner.run()
-        
-        # Display report
         _display_backtest_report(run.id)
-        
     except Exception as e:
         console.print(f"[red]Backtest failed: {e}[/red]")
-
-
-@cli.command()
-@click.option("--run-id", default=None, help="Specific run ID, default latest")
-@click.option("--compare-holding-days", is_flag=True, help="Show breakdown by holding period")
-def backtest_report(run_id: str, compare_holding_days: bool):
-    """View detailed backtest report.
-    
-    Examples:
-      python main.py backtest-report                    # Latest run
-      python main.py backtest-report --run-id <uuid>    # Specific run
-      python main.py backtest-report --compare-holding-days
-    """
-    db = DatabaseManager()
-    
-    # Get run ID if not provided
-    if not run_id:
-        run = db.get_latest_backtest_run()
-        if not run:
-            console.print("[red]No backtest runs found. Run 'python main.py backtest' first.[/red]")
-            return
-        run_id = run.id
-    
-    _display_backtest_report(run_id, compare_holding_days)
 
 
 def _display_backtest_report(run_id: str, show_holding_breakdown: bool = False):
@@ -1307,7 +1005,7 @@ def _display_backtest_report(run_id: str, show_holding_breakdown: bool = False):
                 stat.group_name,
                 str(stat.total_signals),
                 f"{stat.win_rate:.1f}%",
-                f"+{stat.avg_return_pct:.2f}%" if stat.avg_return_pct >= 0 else f"{stat.avg_return_pct:.2f}%",
+                f"+{stat.avg_return_pct:.2f}%" if stat.avg_return_pct is not None and stat.avg_return_pct >= 0 else (f"{stat.avg_return_pct:.2f}%" if stat.avg_return_pct is not None else "—"),
                 f"{stat.avg_days:.1f}"
             )
         console.print(et_table)
@@ -1329,8 +1027,8 @@ def _display_backtest_report(run_id: str, show_holding_breakdown: bool = False):
                 stat.group_name,
                 str(stat.total_signals),
                 f"{stat.win_rate:.1f}%",
-                f"+{stat.avg_return_pct:.2f}%" if stat.avg_return_pct >= 0 else f"{stat.avg_return_pct:.2f}%",
-                f"{stat.avg_loss_pct:.2f}%"
+                f"+{stat.avg_return_pct:.2f}%" if stat.avg_return_pct is not None and stat.avg_return_pct >= 0 else (f"{stat.avg_return_pct:.2f}%" if stat.avg_return_pct is not None else "—"),
+                f"{stat.avg_loss_pct:.2f}%" if stat.avg_loss_pct is not None else "—"
             )
         console.print(conf_table)
         console.print()
@@ -1351,8 +1049,8 @@ def _display_backtest_report(run_id: str, show_holding_breakdown: bool = False):
                 stat.group_name,
                 str(stat.total_signals),
                 f"{stat.win_rate:.1f}%",
-                f"+{stat.avg_return_pct:.2f}%" if stat.avg_return_pct >= 0 else f"{stat.avg_return_pct:.2f}%",
-                f"{stat.avg_loss_pct:.2f}%"
+                f"+{stat.avg_return_pct:.2f}%" if stat.avg_return_pct is not None and stat.avg_return_pct >= 0 else (f"{stat.avg_return_pct:.2f}%" if stat.avg_return_pct is not None else "—"),
+                f"{stat.avg_loss_pct:.2f}%" if stat.avg_loss_pct is not None else "—"
             )
         console.print(regime_table)
         console.print()
@@ -1373,8 +1071,8 @@ def _display_backtest_report(run_id: str, show_holding_breakdown: bool = False):
                 stat.group_name,
                 str(stat.total_signals),
                 f"{stat.win_rate:.1f}%",
-                f"+{stat.avg_return_pct:.2f}%" if stat.avg_return_pct >= 0 else f"{stat.avg_return_pct:.2f}%",
-                f"{stat.avg_loss_pct:.2f}%"
+                f"+{stat.avg_return_pct:.2f}%" if stat.avg_return_pct is not None and stat.avg_return_pct >= 0 else (f"{stat.avg_return_pct:.2f}%" if stat.avg_return_pct is not None else "—"),
+                f"{stat.avg_loss_pct:.2f}%" if stat.avg_loss_pct is not None else "—"
             )
         console.print(cap_table)
         console.print()
@@ -1433,50 +1131,6 @@ def _display_backtest_report(run_id: str, show_holding_breakdown: bool = False):
     console.print("[dim]  Live scan results will include delivery % and may differ.[/dim]")
     console.print(f"[dim]{separator}[/dim]\n")
 
-
-@cli.command()
-def backtest_history():
-    """View all past backtest runs.
-    
-    Examples:
-      python main.py backtest-history
-    """
-    db = DatabaseManager()
-    runs = db.get_backtest_runs()
-    
-    if not runs:
-        console.print("[yellow]No backtest runs found.[/yellow]")
-        console.print("\n[dim]Run a backtest with:[/dim]")
-        console.print("[dim]  python main.py backtest[/dim]")
-        return
-    
-    console.print(f"\n[bold]📚 Backtest History ({len(runs)} runs)[/bold]\n")
-    
-    table = Table(box=box.ROUNDED)
-    table.add_column("Run Date", style="cyan", no_wrap=True)
-    table.add_column("Index", style="white")
-    table.add_column("Period", justify="center")
-    table.add_column("Hold Days", justify="center")
-    table.add_column("Signals", justify="right")
-    table.add_column("Win Rate", justify="right")
-    table.add_column("R/R", justify="right")
-    
-    for run in runs:
-        table.add_row(
-            run.run_date.strftime("%Y-%m-%d %H:%M"),
-            run.index_name.upper(),
-            run.period,
-            run.holding_days,
-            str(run.total_signals),
-            f"{run.win_rate:.1f}%" if run.win_rate else "N/A",
-            f"{run.risk_reward_ratio:.2f}" if run.risk_reward_ratio else "N/A"
-        )
-    
-    console.print(table)
-    console.print(f"\n[dim]View detailed report:[/dim]")
-    console.print(f"[dim]  python main.py backtest-report[/dim]")
-    if runs:
-        console.print(f"[dim]  python main.py backtest-report --run-id {runs[0].id[:8]}...[/dim]")
 
 
 @cli.command(hidden=True)
@@ -1824,18 +1478,6 @@ def test_recovery(symbol: str, capital: float):
     console.print(f"[dim]{separator}[/dim]\n")
 
 
-@cli.command()
-@click.option("--capital", "-C", default=None, type=float,
-    help="Total trading capital in INR (e.g. 1000000 for ₹10L). Uses profile value if not provided.")
-def portfolio(capital):
-    """Portfolio summary — alias for positions command with capital."""
-    effective_capital = get_effective_capital(capital)
-    if effective_capital is None:
-        console.print("[red]❌ Capital required. Run 'python main.py setup' or use --capital flag.[/red]")
-        return
-    ctx = click.get_current_context()
-    ctx.invoke(positions, capital=effective_capital)
-
 
 @cli.command()
 @click.option("--capital", "-C", default=None, type=float,
@@ -2080,6 +1722,69 @@ def position_close(symbol: str, exit_price: float, reason: str):
         console.print(f"   Reason:    {reason}")
 
 
+@cli.command("update-stops")
+@click.option("--multiplier", "-m", type=float, default=1.5,
+    help="ATR multiplier for trailing stop (default: 1.5)")
+def update_stops(multiplier: float):
+    """Recalculate ATR-based trailing stops for all open positions.
+
+    Raises each stop if the new ATR-based level is higher (ratchet up only).
+
+    Examples:
+      btst update-stops
+      btst update-stops --multiplier 2.0
+    """
+    from rich.table import Table
+    from rich import box
+
+    tracker = PositionTracker()
+    open_positions = tracker.get_open_positions()
+
+    if not open_positions:
+        console.print("[yellow]No open positions.[/yellow]")
+        return
+
+    console.print(f"\n[bold]Updating trailing stops for {len(open_positions)} position(s)...[/bold]")
+    results = tracker.update_trailing_stops(atr_multiplier=multiplier)
+
+    table = Table(box=box.ROUNDED)
+    table.add_column("Symbol",        style="cyan")
+    table.add_column("Price",         justify="right")
+    table.add_column("ATR",           justify="right")
+    table.add_column("Old Stop",      justify="right")
+    table.add_column("New Stop",      justify="right")
+    table.add_column("Status",        justify="center")
+
+    for r in results:
+        status = r.get("status", "")
+        symbol = r.get("symbol", "").replace(".NS", "")
+
+        if status == "updated":
+            table.add_row(
+                symbol,
+                f"₹{r['current_price']:,.2f}",
+                f"₹{r['atr']:,.2f}",
+                f"₹{r['old_stop']:,.2f}",
+                f"[green]₹{r['new_stop']:,.2f}[/green]",
+                "[green]↑ Raised[/green]",
+            )
+        elif status == "unchanged":
+            table.add_row(
+                symbol,
+                f"₹{r['current_price']:,.2f}",
+                f"₹{r['atr']:,.2f}",
+                f"₹{r['current_stop']:,.2f}",
+                f"₹{r['new_stop']:,.2f}",
+                "[dim]— No change[/dim]",
+            )
+        else:
+            table.add_row(symbol, "—", "—", "—", "—", f"[yellow]{status}[/yellow]")
+
+    console.print(table)
+    raised = sum(1 for r in results if r.get("status") == "updated")
+    console.print(f"\n[bold]{raised}[/bold] stop(s) raised, [bold]{len(results) - raised}[/bold] unchanged.")
+
+
 @cli.command()
 @click.option("--capital", "-C", type=float, default=None,
     help="Total paper trading capital in INR")
@@ -2205,309 +1910,12 @@ def profile():
     console.print(f"[dim]{separator}[/dim]")
 
 
-@cli.command()
-@click.option("--indices", "-i", default=None,
-    help="Comma-separated indices. Uses profile default_indices if not provided.")
-@click.option("--capital", "-C", default=None, type=float,
-    help="Capital in INR. Uses profile value if not provided.")
-@click.option("--holding-days", "-d", default=None, type=int,
-    help="Holding period. Uses profile default if not provided.")
-@click.option("--fresh", is_flag=True, help="Force fresh data fetch — bypasses cache")
-def opportunities(indices, capital, holding_days, fresh):
-    """Scan multiple indices for trading opportunities.
-    
-    Comprehensive opportunity scanner showing BUY, WATCH, and AVOID lists
-    across multiple indices with capital-aware position sizing.
-    
-    Examples:
-      python main.py opportunities                    # Uses profile settings
-      python main.py opportunities -i nifty50,niftybank  # Specific indices
-      python main.py opportunities -C 1000000 -d 30      # Capital & hold period
-    """
-    utils.print_banner()
-    
-    # Load from profile
-    profile = UserProfile()
-    effective_capital = capital or profile.get_capital()
-    effective_indices = (
-        [i.strip() for i in indices.split(",")] 
-        if indices 
-        else profile.get_default_indices()
-    )
-    effective_holding = holding_days or profile.get("default_holding_days", 30)
-    min_confidence = profile.get("min_confidence", config.MIN_CONFIDENCE_THRESHOLD)
-    
-    # Get market context (once — reuse across all indices)
-    regime_detector = RegimeDetector()
-    regime = regime_detector.get_regime()
-    events_calendar = EventsCalendar()
-    upcoming_events = events_calendar.get_upcoming_events(config.EVENTS_LOOKAHEAD_DAYS)
-    
-    # Calculate thresholds
-    # Base threshold is unadjusted, effective includes regime adjustment
-    base_threshold = min_confidence  # e.g., 75
-    effective_threshold = base_threshold + regime.get("confidence_adjustment", 0)  # e.g., 105 in bear
-    
-    # Header
-    separator = "━" * 50
-    now_str = datetime.now().strftime("%d %b %Y %I:%M %p")
-    index_names = " | ".join([i.upper() for i in effective_indices])
-    capital_display = f"₹{effective_capital:,.0f}" if effective_capital else "Not set — run 'python main.py setup'"
-    regime_str = regime.get("regime", "unknown").upper()
-    
-    console.print(f"\n[dim]{separator}[/dim]")
-    console.print(f"[bold]🔍 Opportunity Scanner — {now_str}[/bold]")
-    console.print(f"   Indices: {index_names}")
-    console.print(f"   Capital: {capital_display} | Regime: {regime_str} | Hold: {effective_holding} days")
-    console.print(f"[dim]{separator}[/dim]\n")
-    
-    # Bear market warning
-    if regime.get("regime") == "bear":
-        console.print("[yellow]⚠ Bear Market Active — No BUY signals (threshold: {})[/yellow]".format(effective_threshold))
-        console.print("[dim]  Showing what WOULD be signals in normal market conditions.[/dim]")
-        console.print("[dim]  Use this time to build your watch list for when regime turns.\n[/dim]")
-    
-    # Scan each index
-    all_buy = []
-    all_watch = []
-    all_avoid = []
-    seen_symbols = set()
-    
-    index_fetcher = IndexFetcher()
-    screener = BTSTScreener(holding_days=effective_holding)
-    stock_fetcher = StockDataFetcher()
-    
-    with console.status("[bold green]Scanning indices...[/bold green]"):
-        for index_name in effective_indices:
-            try:
-                symbols = index_fetcher.get_index_symbols(index_name)
-                
-                for symbol in symbols:
-                    if symbol in seen_symbols:
-                        continue
-                    seen_symbols.add(symbol)
-                    
-                    # Fetch data and calculate signal
-                    stock_df = stock_fetcher.fetch_ohlcv([symbol], period="3mo", interval="1d", force_fresh=fresh)
-                    if stock_df is None or stock_df.empty:
-                        continue
-                    signal = screener.calculate_signal_from_df(
-                        symbol=symbol,
-                        df=stock_df,
-                        holding_days=effective_holding
-                    )
-                    if signal is None:
-                        continue
-                    
-                    # Categorize
-                    if signal.confidence >= effective_threshold:
-                        # BUY signal (meets regime-adjusted threshold)
-                        sizing = None
-                        if effective_capital:
-                            sizer = PositionSizer(effective_capital)
-                            sl_pct = 1.5
-                            if signal.suggested_stop_loss and signal.suggested_entry and signal.suggested_entry > 0:
-                                sl_pct = abs((signal.suggested_entry - signal.suggested_stop_loss) / signal.suggested_entry * 100)
-                                sl_pct = max(sl_pct, 0.5)
-                            sizing = sizer.calculate_position(
-                                symbol=signal.symbol,
-                                entry_price=signal.suggested_entry or signal.current_price,
-                                stop_loss_pct=sl_pct,
-                                confidence=signal.confidence,
-                                market_cap_category=signal.market_cap_category
-                            )
-                        all_buy.append((signal, sizing, index_name.upper()[:3]))
-                        
-                    elif signal.confidence >= base_threshold - 10:
-                        # Watch list — within 10 pts of BASE threshold (not regime-adjusted)
-                        # This means in bear market (threshold 105), stocks scoring 65-74 show here
-                        pts_needed = base_threshold - signal.confidence
-                        reason = _explain_gap(signal, pts_needed)
-                        all_watch.append((signal, index_name.upper()[:3], pts_needed, reason))
-                        
-                    elif signal.confidence >= 30:
-                        # Avoid — show with reason
-                        reason = _explain_avoid(signal, regime)
-                        all_avoid.append((signal, index_name.upper()[:3], reason))
-            except Exception as e:
-                console.print(f"[dim]Warning: Could not scan {index_name}: {e}[/dim]")
-    
-    # Sort each list by confidence descending
-    all_buy.sort(key=lambda x: x[0].confidence, reverse=True)
-    all_watch.sort(key=lambda x: x[0].confidence, reverse=True)
-    all_avoid.sort(key=lambda x: x[0].confidence, reverse=True)
-    
-    # Display BUY NOW section
-    if all_buy and regime.get("regime") != "bear":
-        console.print(f"\n[bold green]🟢 BUY NOW ({len(all_buy)} stocks)[/bold green]")
-        
-        buy_table = Table(box=box.ROUNDED)
-        buy_table.add_column("Stock", style="cyan")
-        buy_table.add_column("Index", style="dim")
-        buy_table.add_column("Conf", justify="right")
-        buy_table.add_column("Price", justify="right")
-        
-        if effective_capital:
-            buy_table.add_column("Invest", justify="right")
-            buy_table.add_column("Shares", justify="right")
-            buy_table.add_column("Target", justify="right")
-            buy_table.add_column("Max Loss", justify="right")
-        else:
-            buy_table.add_column("Entry→Target", justify="center")
-            buy_table.add_column("R:R", justify="right")
-        
-        total_deploy = 0
-        total_max_loss = 0
-        
-        for signal, sizing, idx in all_buy[:15]:  # Show top 15
-            if effective_capital and sizing:
-                buy_table.add_row(
-                    signal.symbol.replace(".NS", ""),
-                    idx,
-                    str(signal.confidence),
-                    f"₹{signal.current_price:.0f}",
-                    f"₹{sizing.position_value:,.0f}",
-                    str(sizing.shares),
-                    f"₹{sizing.first_target_price:.0f}(+4%)",
-                    f"₹{sizing.max_loss_amount:.0f}"
-                )
-                total_deploy += sizing.position_value
-                total_max_loss += sizing.max_loss_amount
-            else:
-                rr = f"1:{signal.risk_reward_ratio:.1f}" if signal.risk_reward_ratio else "--"
-                entry_target = f"₹{signal.suggested_entry:.0f}→₹{signal.suggested_target:.0f}" if signal.suggested_entry else "--"
-                buy_table.add_row(
-                    signal.symbol.replace(".NS", ""),
-                    idx,
-                    str(signal.confidence),
-                    f"₹{signal.current_price:.0f}",
-                    entry_target,
-                    rr
-                )
-        
-        console.print(buy_table)
-        
-        if effective_capital:
-            remaining = effective_capital - total_deploy
-            console.print(f"\n[dim]Total to deploy: ₹{total_deploy:,.0f} | Max loss: ₹{total_max_loss:,.0f} | Free after: ₹{remaining:,.0f}[/dim]")
-    elif not all_buy:
-        console.print("\n[yellow]🟡 No BUY signals found.[/yellow]")
-    
-    # Display WATCH LIST section
-    if all_watch:
-        if regime.get("regime") == "bear":
-            console.print(f"\n[bold yellow]👀 WATCH LIST — Would need improvement in normal market[/bold yellow]")
-            console.print(f"[dim]   (Bear regime active — these need regime flip + confidence boost to trigger BUY)[/dim]")
-        else:
-            console.print(f"\n[bold yellow]👀 WATCH LIST — Close to signal (within 10 confidence pts)[/bold yellow]")
-        
-        watch_table = Table(box=box.ROUNDED)
-        watch_table.add_column("Stock", style="cyan")
-        watch_table.add_column("Index", style="dim")
-        watch_table.add_column("Conf", justify="right")
-        watch_table.add_column("Price", justify="right")
-        watch_table.add_column("What's needed", max_width=50)
-        
-        for signal, idx, pts_needed, reason in all_watch[:10]:  # Top 10
-            watch_table.add_row(
-                signal.symbol.replace(".NS", ""),
-                idx,
-                str(signal.confidence),
-                f"₹{signal.current_price:.0f}",
-                reason
-            )
-        
-        console.print(watch_table)
-    
-    # Display AVOID section
-    if all_avoid:
-        console.print(f"\n[bold red]🔴 AVOID — Active signals below threshold[/bold red]")
-        
-        avoid_table = Table(box=box.ROUNDED)
-        avoid_table.add_column("Stock", style="cyan")
-        avoid_table.add_column("Index", style="dim")
-        avoid_table.add_column("Conf", justify="right")
-        avoid_table.add_column("Why Avoid", max_width=50)
-        
-        for signal, idx, reason in all_avoid[:8]:  # Top 8
-            avoid_table.add_row(
-                signal.symbol.replace(".NS", ""),
-                idx,
-                str(signal.confidence),
-                reason
-            )
-        
-        console.print(avoid_table)
-    
-    # Capital summary
-    if effective_capital:
-        console.print(f"\n[bold]💰 Capital Summary[/bold]")
-        console.print(f"   Available:        {profile.format_capital()}")
-        # Get deployed from position tracker
-        from src.trading.position_tracker import PositionTracker
-        tracker = PositionTracker()
-        open_pos = tracker.get_open_positions()
-        already_deployed = sum(p.position_value for p in open_pos) if open_pos else 0
-        
-        to_deploy = sum(s[1].position_value for s in all_buy[:15] if s[1]) if all_buy else 0
-        max_loss = sum(s[1].max_loss_amount for s in all_buy[:15] if s[1]) if all_buy else 0
-        remaining = effective_capital - already_deployed - to_deploy
-        
-        console.print(f"   Already deployed: ₹{already_deployed:,.0f} ({len(open_pos) if open_pos else 0} open positions)")
-        console.print(f"   To deploy today:  ₹{to_deploy:,.0f} ({len(all_buy)} signals)")
-        console.print(f"   Remaining free:   ₹{remaining:,.0f} ({remaining/effective_capital*100:.1f}%)")
-        console.print(f"   Max loss today:   ₹{max_loss:,.0f} ({max_loss/effective_capital*100:.1f}% of capital)")
-    
-    console.print(f"\n[dim]{separator}[/dim]")
-    if regime.get("regime") == "bear":
-        console.print("[dim]Bear market — building watchlist for better times.[/dim]")
-    else:
-        console.print("[dim]Tip: Run 'python main.py setup' to save your preferences.[/dim]")
-    console.print(f"[dim]{separator}[/dim]\n")
-
-
-def _explain_gap(signal: BTSTSignal, pts_needed: int) -> str:
-    """Explain what's needed to trigger a BUY signal."""
-    weakest_component = min(
-        [("volume", signal.volume_score, 30),
-         ("technical", signal.technical_score, 25),
-         ("momentum", signal.momentum_score, 25),
-         ("pattern", signal.pattern_score, 20)],
-        key=lambda x: x[1] / x[2] if x[2] > 0 else 0
-    )
-    component_name = weakest_component[0]
-    explanations = {
-        "volume": "needs volume spike or higher delivery %",
-        "technical": "needs RSI improvement or MACD crossover",
-        "momentum": "needs stronger price momentum",
-        "pattern": "needs close nearer to day high"
-    }
-    return f"{pts_needed} more pts — {explanations.get(component_name, 'needs improvement')}"
-
-
-
-
-def _explain_avoid(signal: BTSTSignal, regime: dict) -> str:
-    """Explain why a stock is in avoid list."""
-    reasons = []
-    if regime.get("regime") == "bear":
-        reasons.append("bear regime")
-    if signal.volume_score < 10:
-        reasons.append("low volume")
-    if signal.technical_score < 10:
-        reasons.append("weak technicals")
-    if signal.momentum_score < 10:
-        reasons.append("negative momentum")
-    if signal.pattern_score < 8:
-        reasons.append("price below moving averages")
-    return " + ".join(reasons[:3]) if reasons else "below confidence threshold"
-
 
 def _get_nifty_snapshot() -> tuple[float, float]:
     """Fetch current Nifty price and day change %."""
     try:
         nifty = yf.Ticker("^NSEI")
-        hist = nifty.history(period="2d")
+        hist = nifty.history(period="5d")
         if len(hist) >= 2:
             current = float(hist['Close'].iloc[-1])
             prev = float(hist['Close'].iloc[-2])
@@ -2518,258 +1926,132 @@ def _get_nifty_snapshot() -> tuple[float, float]:
     return 0.0, 0.0
 
 
-def _get_watchlist_stocks(index_name: str, regime: dict, max_stocks: int = 5) -> list:
-    """Get top N stocks closest to BUY signal — fast version."""
-    from src.data import IndexFetcher, StockDataFetcher
-    from src.core.screener import BTSTScreener
-    from src.core.models import BTSTSignal
-    
-    try:
-        symbols = IndexFetcher().get_index_symbols(index_name)
-        base_threshold = 75
-        effective_threshold = base_threshold + regime.get("confidence_adjustment", 0)
-        signals = []
-        
-        # Only scan first 30 symbols for speed
-        screener = BTSTScreener()
-        stock_fetcher = StockDataFetcher()
-        for symbol in symbols[:30]:
-            # Fetch data and calculate signal
-            stock_df = stock_fetcher.fetch_ohlcv([symbol], period="3mo", interval="1d")
-            if stock_df is None or stock_df.empty:
-                continue
-            signal = screener.calculate_signal_from_df(
-                symbol=symbol,
-                df=stock_df,
-                holding_days=1
-            )
-            if signal and signal.confidence >= 30 and signal.confidence < effective_threshold:
-                # Calculate "what's needed" for dashboard
-                pts_needed = base_threshold - signal.confidence
-                weakest = min(
-                    [("volume", signal.volume_score, 30),
-                     ("technical", signal.technical_score, 25),
-                     ("momentum", signal.momentum_score, 25),
-                     ("pattern", signal.pattern_score, 20)],
-                    key=lambda x: x[1] / x[2] if x[2] > 0 else 0
-                )
-                explanations = {
-                    "volume": "volume spike",
-                    "technical": "RSI/MACD improve",
-                    "momentum": "momentum boost",
-                    "pattern": "close near high"
-                }
-                signal._dashboard_reason = f"{pts_needed} pts — {explanations.get(weakest[0], 'improvement')}"
-                signals.append(signal)
-        
-        signals.sort(key=lambda x: x.confidence, reverse=True)
-        return signals[:max_stocks]
-    except Exception:
-        return []
 
 
-def _generate_next_actions(positions, regime, events, recent_signals) -> list[str]:
-    """Generate human-readable action items."""
-    from src.core.models import Position
-    
+def _generate_next_actions(positions, regime, events) -> list[str]:
+    """Generate action items."""
     actions = []
-    
-    # Position-based actions
+
     for p in positions:
         if hasattr(p, 'action') and p.action:
+            sym = p.symbol.replace('.NS', '')
             if p.action == "EXIT":
-                actions.append(f"🔴 EXIT {p.symbol.replace('.NS','')} — {getattr(p, 'action_reason', 'stop hit')[:50]}")
+                actions.append(f"EXIT {sym} — {getattr(p, 'action_reason', 'stop hit')[:50]}")
             elif p.action == "ADD":
-                actions.append(f"🟢 ADD to {p.symbol.replace('.NS','')} — hit +4% target")
+                actions.append(f"ADD to {sym} — hit +4% target")
             elif p.action == "AVERAGE":
-                actions.append(f"🔵 AVERAGE {p.symbol.replace('.NS','')} — {getattr(p, 'action_reason', 'recovery possible')[:50]}")
-    
-    # Market context actions
+                actions.append(f"AVERAGE {sym} — {getattr(p, 'action_reason', 'recovery possible')[:50]}")
+
     regime_name = regime.get("regime", "unknown")
     if regime_name == "bear":
-        actions.append("⏳ Market in BEAR — wait for regime flip before new trades")
+        actions.append("Bear market — wait for regime flip before new trades")
     elif regime_name == "sideways":
-        actions.append("📊 SIDEWAYS market — scan for selective opportunities")
+        actions.append("Sideways market — be selective, use higher confidence threshold")
     else:
-        actions.append("📈 BULL market — good time to enter high confidence signals")
-    
-    # Event warnings
-    for event in events[:2]:  # Max 2 events
+        actions.append("Bull market — good conditions for high confidence signals")
+
+    for event in events[:2]:
         if event.get("impact") == "high":
-            actions.append(f"⚠ {event.get('warning', 'High impact event')}")
-    
-    # If no positions and bull/sideways
-    if not positions and regime_name in ["bull", "sideways"]:
-        actions.append("🔍 No open positions — run: python main.py opportunities")
-    
-    return actions[:6]  # Max 6 actions
+            actions.append(f"High impact event: {event.get('warning', '')}")
+
+    return actions[:6]
 
 
-def _render_dashboard(capital, nifty_price, nifty_change, deployed, unrealized, 
-                      realized, open_positions, win_rate, wins, losses, regime, 
-                      events, watchlist, actions, profile):
-    """Render the full dashboard."""
-    
+def _render_dashboard(capital, nifty_price, nifty_change, deployed, unrealized,
+                      realized, open_positions, win_rate, wins, losses, regime,
+                      events, actions, profile):
+    """Render the dashboard."""
     now_str = datetime.now().strftime("%d %b %Y")
     nifty_str = f"{nifty_price:,.0f}" if nifty_price > 0 else "N/A"
-    change_str = f"{nifty_change:+.2f}%" if nifty_change != 0 else "0.00%"
     change_color = "green" if nifty_change >= 0 else "red"
-    
-    # Capital formatting
+    regime_name = regime.get("regime", "unknown").upper()
+    regime_color = {"BULL": "green", "BEAR": "red", "SIDEWAYS": "yellow"}.get(regime_name, "dim")
+    threshold = 75 + regime.get("confidence_adjustment", 0)
+
     if capital >= 10000000:
         cap_display = f"₹{capital / 10000000:.2f} Cr"
     elif capital >= 100000:
         cap_display = f"₹{capital / 100000:.2f}L"
     else:
         cap_display = f"₹{capital:,.0f}"
-    
-    # Header box
-    header_box = f"""╔═══════════════════════════════════════════════════════════╗
-║           📊 PAPER TRADING DASHBOARD                      ║
-║           {now_str} | Nifty: {nifty_str} ({nifty_change:+.2f}%)            ║
-╚═══════════════════════════════════════════════════════════╝"""
-    console.print(f"\n[bold]{header_box}[/bold]")
-    
-    separator = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    console.print(f"[dim]{separator}[/dim]")
-    console.print(f"[bold]💰 PORTFOLIO SNAPSHOT[/bold]                    Capital: {cap_display}")
-    console.print(f"[dim]{separator}[/dim]")
-    
-    # Portfolio stats
+
+    # Header
+    console.print(f"\n[bold]Dashboard[/bold]  {now_str}  |  Nifty: {nifty_str} [{change_color}]({nifty_change:+.2f}%)[/{change_color}]  |  [{regime_color}]{regime_name}[/{regime_color}]  threshold: {threshold}\n")
+
+    # Portfolio
     free = capital - deployed
-    unrealized_pct = (unrealized / capital * 100) if capital > 0 else 0
-    realized_pct = (realized / capital * 100) if capital > 0 else 0
     total_pnl = unrealized + realized
     total_pnl_pct = (total_pnl / capital * 100) if capital > 0 else 0
-    
-    console.print(f"Deployed:     ₹{deployed:,.0f} ({deployed/capital*100:.0f}%)    Free: ₹{free:,.0f} ({free/capital*100:.0f}%)")
-    pnl_color = "green" if unrealized >= 0 else "red"
-    console.print(f"Unrealized:   [{pnl_color}]₹{unrealized:+,.0f} ({unrealized_pct:+.2f}%)[/{pnl_color}]   Open positions: {len(open_positions)}")
-    realized_color = "green" if realized >= 0 else "red"
-    console.print(f"Realized P&L: [{realized_color}]₹{realized:+,.0f}[/{realized_color}]            Closed trades: {len(wins) + len(losses)}")
     total_color = "green" if total_pnl >= 0 else "red"
-    console.print(f"Overall P&L:  [{total_color}]₹{total_pnl:+,.0f} ({total_pnl_pct:+.2f}%)[/{total_color}]  Win rate: {win_rate:.1f}%")
-    
-    # Market context
-    console.print(f"\n[dim]{separator}[/dim]")
-    console.print("[bold]📉 MARKET CONTEXT[/bold]")
-    console.print(f"[dim]{separator}[/dim]")
-    
-    regime_name = regime.get("regime", "unknown").upper()
-    regime_color = {"BULL": "green", "BEAR": "red", "SIDEWAYS": "yellow"}.get(regime_name, "white")
-    adx = regime.get("adx", 0)
-    console.print(f"Regime:  [{regime_color}]{regime_name}[/{regime_color}] (ADX: {adx:.1f}) — {'No new trades recommended' if regime_name == 'BEAR' else 'Active trading mode'}")
-    
-    if events:
-        event_warnings = [e.get("warning", "") for e in events[:2]]
-        console.print(f"Events:  {event_warnings[0] if event_warnings else '✅ No major events in next 3 days'}")
+    realized_color = "green" if realized >= 0 else "red"
+    n_closed = len(wins) + len(losses)
+
+    console.print(f"[bold]Portfolio[/bold]  Capital: {cap_display}")
+    console.print(f"  Deployed  ₹{deployed:,.0f} ({deployed/capital*100:.0f}%)   Free  ₹{free:,.0f}   Open: {len(open_positions)}   Closed: {n_closed}")
+    console.print(f"  Realized  [{realized_color}]₹{realized:+,.0f}[/{realized_color}]   Win rate: {win_rate:.0f}%   Overall: [{total_color}]₹{total_pnl:+,.0f} ({total_pnl_pct:+.1f}%)[/{total_color}]")
+
+    # Signal performance from accuracy tracker
+    accuracy_tr = AccuracyTracker()
+    all_resolved = accuracy_tr.get_resolved_signals()
+    recent = [s for s in all_resolved if s.resolution_date and (datetime.now().date() - s.resolution_date).days <= 30]
+    recent_wins = [s for s in recent if s.status == "resolved_win"]
+    recent_losses = [s for s in recent if s.status == "resolved_loss"]
+    pending_count = len([s for s in accuracy_tr.get_pending_signals() if s.signal_date and (datetime.now().date() - s.signal_date).days <= 30])
+
+    console.print(f"\n[bold]Signals (last 30d)[/bold]  {pending_count} pending")
+    if recent:
+        sig_wr = len(recent_wins) / len(recent) * 100
+        avg_win = sum(s.actual_return_pct for s in recent_wins) / len(recent_wins) if recent_wins else 0
+        avg_loss = sum(s.actual_return_pct for s in recent_losses) / len(recent_losses) if recent_losses else 0
+        console.print(f"  Resolved: {len(recent)}   Win rate: {sig_wr:.0f}%   Avg win: +{avg_win:.1f}%   Avg loss: {avg_loss:.1f}%")
+        if recent:
+            best = max(recent, key=lambda x: x.actual_return_pct or -999)
+            worst = min(recent, key=lambda x: x.actual_return_pct or 999)
+            console.print(f"  Best: {best.symbol.replace('.NS','')} {best.actual_return_pct:+.1f}%   Worst: {worst.symbol.replace('.NS','')} {worst.actual_return_pct:+.1f}%")
     else:
-        console.print(f"Events:  ✅ No major events in next 3 days")
-    
-    # Signal count from accuracy tracker
-    accuracy = AccuracyTracker()
-    recent_pending = len([s for s in accuracy.get_pending_signals() if s.signal_date and (datetime.now().date() - s.signal_date).days <= 30])
-    console.print(f"Signal:  {recent_pending} pending signals | Threshold: {75 + regime.get('confidence_adjustment', 0)}")
-    
+        console.print("  [dim]No resolved signals yet.[/dim]")
+
     # Open positions
-    console.print(f"\n[dim]{separator}[/dim]")
-    console.print(f"[bold]📋 OPEN POSITIONS ({len(open_positions)})[/bold]")
-    console.print(f"[dim]{separator}[/dim]")
-    
+    console.print(f"\n[bold]Open Positions ({len(open_positions)})[/bold]")
     if open_positions:
-        pos_table = Table(box=box.ROUNDED, show_header=True, header_style="bold")
+        pos_table = Table(box=box.SIMPLE, show_header=True)
         pos_table.add_column("Stock", style="cyan", no_wrap=True)
         pos_table.add_column("Entry", justify="right")
         pos_table.add_column("Current", justify="right")
-        pos_table.add_column("P&L %", justify="right")
-        pos_table.add_column("Days", justify="center")
+        pos_table.add_column("P&L%", justify="right")
+        pos_table.add_column("Days", justify="right")
         pos_table.add_column("Action", style="bold")
-        
         for p in open_positions:
             pnl_color = "green" if p.current_pnl_pct >= 0 else "red"
-            action_color = {"HOLD": "yellow", "ADD": "green", "AVERAGE": "blue", "EXIT": "red", "WATCH": "dim"}.get(p.action, "white")
-            days_str = f"{p.days_held}d" if hasattr(p, 'days_held') else "--"
-            
+            action_color = {"HOLD": "yellow", "ADD": "green", "AVERAGE": "blue", "EXIT": "red"}.get(p.action, "dim")
             pos_table.add_row(
                 p.symbol.replace(".NS", ""),
                 f"₹{p.entry_price:.0f}",
                 f"₹{p.current_price:.0f}",
                 f"[{pnl_color}]{p.current_pnl_pct:+.1f}%[/{pnl_color}]",
-                days_str,
+                f"{p.days_held}d" if hasattr(p, 'days_held') else "--",
                 f"[{action_color}]{p.action}[/{action_color}]"
             )
         console.print(pos_table)
     else:
-        console.print("[dim]   No open positions yet.[/dim]")
-        console.print("[dim]   Run: python main.py opportunities  to find trades[/dim]")
-    
-    # Signal performance
-    console.print(f"\n[dim]{separator}[/dim]")
-    console.print("[bold]🎯 SIGNAL PERFORMANCE (Last 30 days)[/bold]")
-    console.print(f"[dim]{separator}[/dim]")
-    
-    # Get signal performance from accuracy tracker
-    all_signals = accuracy.get_resolved_signals()
-    recent_signals = [s for s in all_signals if s.resolution_date and (datetime.now().date() - s.resolution_date).days <= 30]
-    recent_wins = [s for s in recent_signals if s.status == "resolved_win"]
-    recent_losses = [s for s in recent_signals if s.status == "resolved_loss"]
-    
-    if recent_signals:
-        recent_win_rate = (len(recent_wins) / len(recent_signals) * 100) if recent_signals else 0
-        avg_win_return = sum([s.actual_return_pct for s in recent_wins]) / len(recent_wins) if recent_wins else 0
-        avg_loss_return = sum([s.actual_return_pct for s in recent_losses]) / len(recent_losses) if recent_losses else 0
-        
-        best_trade = max(recent_signals, key=lambda x: x.actual_return_pct or -999) if recent_signals else None
-        worst_trade = min(recent_signals, key=lambda x: x.actual_return_pct or 999) if recent_signals else None
-        
-        console.print(f"Total signals taken: {len(recent_signals)}    Win rate: {recent_win_rate:.1f}%")
-        console.print(f"Avg return (wins):  +{avg_win_return:.1f}%   Avg loss: {avg_loss_return:.1f}%")
-        
-        if best_trade and worst_trade:
-            best_sym = best_trade.symbol.replace(".NS", "")
-            worst_sym = worst_trade.symbol.replace(".NS", "")
-            console.print(f"Best trade: {best_sym} {best_trade.actual_return_pct:+.1f}%   Worst: {worst_sym} {worst_trade.actual_return_pct:+.1f}%")
+        console.print("  [dim]None[/dim]")
+
+    # Watch list — same compact format as `btst watchlist`
+    console.print(f"\n[bold]Watch List[/bold]")
+    lists = utils.get_lists()
+    if lists:
+        for lst in lists:
+            entries = utils.get_list_entries(lst)
+            symbols_str = ", ".join(e["symbol"].replace(".NS", "").replace(".BO", "") for e in entries)
+            console.print(f"  [cyan]{lst:<14}[/cyan] {symbols_str} [dim]({len(entries)})[/dim]")
     else:
-        console.print("No closed trades yet — paper trading history will appear here")
-        console.print("after your first trade.")
-    
-    # Watch list
-    console.print(f"\n[dim]{separator}[/dim]")
-    console.print("[bold]👀 TOP WATCHLIST STOCKS[/bold]")
-    console.print("[dim](Stocks closest to BUY signal — monitor these)[/dim]")
-    console.print(f"[dim]{separator}[/dim]")
-    
-    if watchlist:
-        watch_table = Table(box=box.ROUNDED, show_header=True, header_style="bold")
-        watch_table.add_column("Stock", style="cyan", no_wrap=True)
-        watch_table.add_column("Conf", justify="right")
-        watch_table.add_column("Price", justify="right")
-        watch_table.add_column("What's needed", max_width=40)
-        
-        for signal in watchlist:
-            watch_table.add_row(
-                signal.symbol.replace(".NS", ""),
-                str(signal.confidence),
-                f"₹{signal.current_price:.0f}",
-                getattr(signal, '_dashboard_reason', 'needs improvement')
-            )
-        console.print(watch_table)
-    else:
-        console.print("[dim]   No watch list stocks found.[/dim]")
-    
+        console.print("  [dim]No stocks in watchlist. Add with: btst add SYMBOL[/dim]")
+
     # Next actions
-    console.print(f"\n[dim]{separator}[/dim]")
-    console.print("[bold]📅 NEXT ACTIONS[/bold]")
-    console.print(f"[dim]{separator}[/dim]")
-    
+    console.print(f"\n[bold]Next Actions[/bold]")
     for action in actions:
         console.print(f"  {action}")
-    
-    # Footer
-    console.print(f"[dim]{separator}[/dim]")
-    console.print(f"[dim]  Dashboard scans only first 30 symbols for speed[/dim]")
-    console.print(f"[dim]  Run full scan: python main.py opportunities[/dim]")
-    console.print(f"[dim]{separator}[/dim]\n")
+    console.print()
 
 
 @cli.command()
@@ -2830,19 +2112,9 @@ def dashboard(capital):
     regime = RegimeDetector().get_regime()
     events = EventsCalendar().get_upcoming_events(days_ahead=3)
     
-    # === SECTION 4: Watch list — top 5 stocks closest to signal ===
-    default_indices = profile.get_default_indices()
-    watchlist_stocks = []
-    if default_indices:
-        watchlist_stocks = _get_watchlist_stocks(
-            default_indices[0],
-            regime,
-            max_stocks=5
-        )
-    
-    # === SECTION 5: Next actions ===
+    # === SECTION 4: Next actions ===
     actions = _generate_next_actions(
-        open_positions, regime, events, []
+        open_positions, regime, events
     )
     
     # === RENDER ALL SECTIONS ===
@@ -2859,311 +2131,11 @@ def dashboard(capital):
         losses=losses,
         regime=regime,
         events=events,
-        watchlist=watchlist_stocks,
         actions=actions,
         profile=profile
     )
 
 
-def _generate_insights(band_stats, wins, losses, all_trades) -> list[str]:
-    insights = []
-    
-    # Best confidence band
-    if band_stats:
-        best_band = max(band_stats, key=lambda x: x["win_rate"])
-        if best_band["win_rate"] >= 70:
-            insights.append(
-                f"✅ Confidence {best_band['band']}: "
-                f"{best_band['win_rate']:.0f}% win rate — prioritize these signals"
-            )
-    
-    # Win rate overall
-    if all_trades:
-        overall_wr = len(wins) / len(all_trades) * 100
-        if overall_wr >= 60:
-            insights.append(f"✅ Strong overall win rate {overall_wr:.0f}% — algo working well")
-        elif overall_wr >= 40:
-            insights.append(f"⚠ Moderate win rate {overall_wr:.0f}% — be selective with entries")
-        else:
-            insights.append(f"🔴 Low win rate {overall_wr:.0f}% — review entry criteria")
-    
-    # Avg hold time insight
-    if wins:
-        avg_days_wins = sum(w.days_held for w in wins if w.days_held) / len(wins)
-        if avg_days_wins > 15:
-            insights.append(f"⏰ Winning trades held avg {avg_days_wins:.0f} days — patience pays off")
-        else:
-            insights.append(f"⚡ Winning trades resolved quickly (avg {avg_days_wins:.0f} days)")
-    
-    # No trades insight
-    if not all_trades:
-        insights.append("📊 No closed trades yet — paper trading history builds over time")
-        insights.append("💡 Start by running: python main.py opportunities")
-    
-    return insights[:5]  # Max 5 insights
-
-
-def _render_report(days, start_date, end_date, capital, realized_pnl, unrealized_pnl,
-                   total_pnl, total_pnl_pct, period_trades, win_rate, avg_return, avg_loss,
-                   rr, band_stats, best_trades, worst_trades, insights):
-    """Render the paper trading report."""
-    
-    # Header box
-    header_box = f"""╔═══════════════════════════════════════════════════════════╗
-║           📈 PAPER TRADING REPORT                         ║
-║           Last {days} days | {start_date.strftime('%d %b %Y')} → {end_date.strftime('%d %b %Y')}       ║
-╚═══════════════════════════════════════════════════════════╝"""
-    console.print(f"\n[bold]{header_box}[/bold]")
-    
-    separator = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    
-    # P&L SUMMARY
-    console.print(f"\n[dim]{separator}[/dim]")
-    console.print("[bold]💰 P&L SUMMARY[/bold]")
-    console.print(f"[dim]{separator}[/dim]")
-    
-    realized_pct = (realized_pnl / capital) * 100 if capital > 0 else 0
-    unrealized_pct = (unrealized_pnl / capital) * 100 if capital > 0 else 0
-    current_value = capital + total_pnl
-    
-    realized_color = "green" if realized_pnl >= 0 else "red"
-    unrealized_color = "green" if unrealized_pnl >= 0 else "red"
-    total_color = "green" if total_pnl >= 0 else "red"
-    
-    console.print(f"Starting capital:  ₹{capital:,.0f}")
-    console.print(f"Realized P&L:      [{realized_color}]{'+' if realized_pnl >= 0 else ''}₹{realized_pnl:,.0f} ({realized_pnl:+.2f}%)[/{realized_color}]")
-    console.print(f"Unrealized P&L:    [{unrealized_color}]{'+' if unrealized_pnl >= 0 else ''}₹{unrealized_pnl:,.0f} ({unrealized_pct:+.2f}%)[/{unrealized_color}]")
-    console.print(f"Total P&L:         [{total_color}]{'+' if total_pnl >= 0 else ''}₹{total_pnl:,.0f} ({total_pnl_pct:+.2f}%)[/{total_color}]")
-    console.print(f"Current value:     ₹{current_value:,.0f}")
-    console.print()
-    
-    # Trade stats
-    wins = [p for p in period_trades if p.final_pnl_pct and p.final_pnl_pct > 0]
-    losses = [p for p in period_trades if p.final_pnl_pct and p.final_pnl_pct <= 0]
-    
-    console.print(f"Trades taken:      {len(period_trades)}")
-    console.print(f"Wins:              {len(wins)}  ({win_rate:.1f}%)")
-    console.print(f"Losses:            {len(losses)}  ({100 - win_rate:.1f}%)")
-    console.print(f"Avg return (wins): {'+' if avg_return >= 0 else ''}{avg_return:.1f}%")
-    console.print(f"Avg loss:          {avg_loss:.1f}%")
-    console.print(f"Risk/Reward:       {rr:.1f}")
-    
-    # WIN RATE BY CONFIDENCE BAND
-    if band_stats:
-        console.print(f"\n[dim]{separator}[/dim]")
-        console.print("[bold]🎯 WIN RATE BY CONFIDENCE BAND[/bold]")
-        console.print(f"[dim]{separator}[/dim]")
-        
-        band_table = Table(box=box.ROUNDED)
-        band_table.add_column("Confidence", style="cyan")
-        band_table.add_column("Trades", justify="right")
-        band_table.add_column("Win Rate", justify="right")
-        band_table.add_column("Avg Return", justify="right")
-        band_table.add_column("Avg Loss", justify="right")
-        
-        for stat in band_stats:
-            band_table.add_row(
-                stat["band"],
-                str(stat["trades"]),
-                f"{stat['win_rate']:.1f}%",
-                f"+{stat['avg_return']:.1f}%" if stat["avg_return"] >= 0 else f"{stat['avg_return']:.1f}%",
-                f"{stat['avg_loss']:.1f}%" if stat["avg_loss"] != 0 else "—"
-            )
-        
-        console.print(band_table)
-        
-        # Best band insight
-        best_band = max(band_stats, key=lambda x: x["win_rate"])
-        if best_band["win_rate"] >= 70:
-            console.print(f"\n💡 Insight: Confidence {best_band['band']} has {best_band['win_rate']:.0f}% win rate — prioritize these")
-    
-    # BEST TRADES
-    if best_trades:
-        console.print(f"\n[dim]{separator}[/dim]")
-        console.print("[bold]🏆 BEST TRADES[/bold]")
-        console.print(f"[dim]{separator}[/dim]")
-        
-        best_table = Table(box=box.ROUNDED)
-        best_table.add_column("Stock", style="cyan", no_wrap=True)
-        best_table.add_column("Date", style="white")
-        best_table.add_column("Conf", justify="right")
-        best_table.add_column("Entry", justify="right")
-        best_table.add_column("Exit", justify="right")
-        best_table.add_column("P&L", justify="right")
-        
-        for p in best_trades:
-            pnl_color = "green" if p.final_pnl_pct > 0 else "red"
-            best_table.add_row(
-                p.symbol.replace(".NS", ""),
-                p.exit_date.strftime("%Y-%m-%d") if p.exit_date else "--",
-                str(p.confidence_score),
-                f"₹{p.entry_price:.0f}",
-                f"₹{p.exit_price:.0f}" if p.exit_price else "--",
-                f"[{pnl_color}]{p.final_pnl_pct:+.1f}%[/{pnl_color}]"
-            )
-        
-        console.print(best_table)
-    
-    # WORST TRADES
-    if worst_trades:
-        console.print(f"\n📉 [bold]WORST TRADES[/bold]")
-        
-        worst_table = Table(box=box.ROUNDED)
-        worst_table.add_column("Stock", style="cyan", no_wrap=True)
-        worst_table.add_column("Date", style="white")
-        worst_table.add_column("Conf", justify="right")
-        worst_table.add_column("Entry", justify="right")
-        worst_table.add_column("Exit", justify="right")
-        worst_table.add_column("P&L", justify="right")
-        
-        for p in worst_trades:
-            pnl_color = "red"
-            worst_table.add_row(
-                p.symbol.replace(".NS", ""),
-                p.exit_date.strftime("%Y-%m-%d") if p.exit_date else "--",
-                str(p.confidence_score),
-                f"₹{p.entry_price:.0f}",
-                f"₹{p.exit_price:.0f}" if p.exit_price else "--",
-                f"[{pnl_color}]{p.final_pnl_pct:+.1f}%[/{pnl_color}]"
-            )
-        
-        console.print(worst_table)
-    
-    # KEY INSIGHTS
-    if insights:
-        console.print(f"\n[dim]{separator}[/dim]")
-        console.print("[bold]💡 KEY INSIGHTS[/bold]")
-        console.print(f"[dim]{separator}[/dim]")
-        for insight in insights:
-            console.print(f"  {insight}")
-    
-    console.print(f"\n[dim]{separator}[/dim]")
-
-
-@cli.command()
-@click.option("--days", "-d", default=30, type=int,
-    help="Number of days to report on (default: 30)")
-@click.option("--capital", "-C", default=None, type=float,
-    help="Capital in INR. Uses profile value if not provided.")
-def report(days, capital):
-    """Paper trading performance report — last 30 days.
-    
-    Shows realized and unrealized P&L, win rate by confidence band,
-    best/worst trades, and key insights.
-    
-    Examples:
-      python main.py report              # Last 30 days, uses profile capital
-      python main.py report -d 60        # Last 60 days
-      python main.py report -C 1000000   # Override capital
-    """
-    utils.print_banner()
-    
-    profile = UserProfile()
-    effective_capital = capital or profile.get_capital()
-    
-    if not effective_capital:
-        console.print("[yellow]⚠ No capital set. Run: python main.py setup[/yellow]")
-        return
-    
-    # Date range
-    end_date = date.today()
-    start_date = end_date - timedelta(days=days)
-    
-    # Get closed positions in date range
-    tracker = PositionTracker()
-    closed = tracker.get_closed_positions()
-    period_trades = [
-        p for p in closed
-        if p.exit_date and start_date <= p.exit_date <= end_date
-    ]
-    
-    # Get open positions for unrealized P&L
-    tracker.refresh()  # Update current prices
-    open_positions = tracker.get_open_positions()
-    
-    # Handle empty report gracefully
-    if not period_trades and not open_positions:
-        console.print(f"\n📈 Paper Trading Report — Last {days} days")
-        console.print(f"   {start_date} → {end_date}")
-        console.print("\n   No trades in this period yet.")
-        console.print("   Your performance history will appear here after your first trade.")
-        console.print("\n   💡 To find opportunities: python main.py opportunities")
-        return
-    
-    # === P&L SUMMARY ===
-    realized_pnl = sum(
-        (p.exit_price - p.entry_price) * p.shares
-        for p in period_trades if p.exit_price
-    )
-    unrealized_pnl = sum(getattr(p, 'current_pnl_amount', 0) for p in open_positions)
-    total_pnl = realized_pnl + unrealized_pnl
-    total_pnl_pct = (total_pnl / effective_capital) * 100 if effective_capital > 0 else 0
-    
-    wins = [p for p in period_trades if p.final_pnl_pct and p.final_pnl_pct > 0]
-    losses = [p for p in period_trades if p.final_pnl_pct and p.final_pnl_pct <= 0]
-    win_rate = (len(wins) / len(period_trades) * 100) if period_trades else 0
-    
-    avg_return = (
-        sum(p.final_pnl_pct for p in wins) / len(wins)
-    ) if wins else 0
-    avg_loss = (
-        sum(p.final_pnl_pct for p in losses) / len(losses)
-    ) if losses else 0
-    rr = abs(avg_return / avg_loss) if avg_loss != 0 else 0
-    
-    # === WIN RATE BY CONFIDENCE BAND ===
-    bands = {
-        "75-80": [p for p in period_trades if 75 <= p.confidence_score < 80],
-        "80-90": [p for p in period_trades if 80 <= p.confidence_score < 90],
-        "90+":   [p for p in period_trades if p.confidence_score >= 90],
-    }
-    
-    band_stats = []
-    for band_name, band_trades in bands.items():
-        if not band_trades:
-            continue
-        band_wins = [t for t in band_trades if t.final_pnl_pct and t.final_pnl_pct > 0]
-        band_losses = [t for t in band_trades if t.final_pnl_pct and t.final_pnl_pct <= 0]
-        band_stats.append({
-            "band": band_name,
-            "trades": len(band_trades),
-            "win_rate": (len(band_wins) / len(band_trades) * 100) if band_trades else 0,
-            "avg_return": (sum(t.final_pnl_pct for t in band_wins) / len(band_wins)) if band_wins else 0,
-            "avg_loss": (sum(t.final_pnl_pct for t in band_losses) / len(band_losses)) if band_losses else 0,
-        })
-    
-    # === BEST AND WORST TRADES ===
-    sorted_trades = sorted(
-        [p for p in period_trades if p.final_pnl_pct is not None],
-        key=lambda x: x.final_pnl_pct,
-        reverse=True
-    )
-    best_trades = sorted_trades[:3]
-    worst_trades = sorted_trades[-3:] if len(sorted_trades) >= 3 else sorted_trades[::-1]
-    
-    # === KEY INSIGHTS ===
-    insights = _generate_insights(band_stats, wins, losses, period_trades)
-    
-    # === RENDER ===
-    _render_report(
-        days=days,
-        start_date=start_date,
-        end_date=end_date,
-        capital=effective_capital,
-        realized_pnl=realized_pnl,
-        unrealized_pnl=unrealized_pnl,
-        total_pnl=total_pnl,
-        total_pnl_pct=total_pnl_pct,
-        period_trades=period_trades,
-        win_rate=win_rate,
-        avg_return=avg_return,
-        avg_loss=avg_loss,
-        rr=rr,
-        band_stats=band_stats,
-        best_trades=best_trades,
-        worst_trades=worst_trades,
-        insights=insights
-    )
 
 
 def main():

@@ -46,3 +46,23 @@ def calculate_volume_spike(volume: pd.Series, period: int = 20) -> pd.Series:
 def calculate_volatility(prices: pd.Series, period: int = 20) -> pd.Series:
     """Calculate price volatility (standard deviation)."""
     return prices.pct_change().rolling(window=period).std() * 100
+
+
+def calculate_vwap(df: pd.DataFrame, period: int = 20) -> pd.Series:
+    """Calculate rolling VWAP (Volume-Weighted Average Price) over N days.
+
+    Uses typical price = (High + Low + Close) / 3 as the price proxy.
+    On a daily chart this gives the volume-weighted cost basis over the period —
+    a key institutional reference level (support when price is above, resistance below).
+
+    Args:
+        df: OHLCV DataFrame with High, Low, Close, Volume columns
+        period: Rolling window in days (default 20 — approx 1 month)
+
+    Returns:
+        Series of VWAP values aligned with df index
+    """
+    typical_price = (df["High"] + df["Low"] + df["Close"]) / 3
+    tp_vol = typical_price * df["Volume"]
+    vwap = tp_vol.rolling(period).sum() / df["Volume"].rolling(period).sum()
+    return vwap

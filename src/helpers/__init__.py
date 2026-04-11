@@ -9,6 +9,9 @@ from src.helpers.watchlist import (
     save_watchlist,
     add_to_watchlist,
     remove_from_watchlist,
+    get_lists,
+    get_list_entries,
+    migrate_txt_to_json,
 )
 
 __all__ = [
@@ -26,4 +29,7 @@ __all__ = [
     "save_watchlist",
     "add_to_watchlist",
     "remove_from_watchlist",
+    "get_lists",
+    "get_list_entries",
+    "migrate_txt_to_json",
 ]
