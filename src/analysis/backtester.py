@@ -30,20 +30,31 @@ class BacktestRunner:
         index_name: str,
         period: str,
         holding_days: List[int],
-        min_confidence: int = config.MIN_CONFIDENCE_THRESHOLD
+        min_confidence: int = config.MIN_CONFIDENCE_THRESHOLD,
+        weight_volume: int = None,
+        weight_momentum: int = None,
+        weight_technical: int = None,
+        weight_pattern: int = None,
     ):
         # Validate inputs
         if period not in self.VALID_PERIODS:
             raise ValueError(f"Period must be one of {self.VALID_PERIODS}")
-        
+
         if any(d < 1 or d > 30 for d in holding_days):
             raise ValueError("Holding days must be between 1 and 30")
-        
+
         self.index_name = index_name
         self.period = period
         self.holding_days = holding_days
         self.min_confidence = min_confidence
-        
+
+        # Scoring weights — default to config values
+        # Note: delivery % is always 0 in backtesting, so volume max = weight // 2
+        self.w_volume    = weight_volume    if weight_volume    is not None else config.VOLUME_WEIGHT
+        self.w_momentum  = weight_momentum  if weight_momentum  is not None else config.MOMENTUM_WEIGHT
+        self.w_technical = weight_technical if weight_technical is not None else config.TECHNICAL_WEIGHT
+        self.w_pattern   = weight_pattern   if weight_pattern   is not None else config.PATTERN_WEIGHT
+
         self.db = DatabaseManager()
         self.all_signals: List[BacktestSignal] = []
         self.all_data: Optional[pd.DataFrame] = None
@@ -319,76 +330,85 @@ class BacktestRunner:
         market_regime: str = "unknown"
     ) -> Optional[BacktestSignal]:
         """Generate signal from historical data."""
-        # Calculate component scores (simplified from screener)
+        # Calculate component scores — proportional to configured weights.
+        # Delivery % is always 0 in backtesting (no historical data), so
+        # volume max = w_volume // 2 (spike-only, same as live screener).
         confidence = 0
-        
-        # Volume score (15 pts for spike, 0 for delivery - no historical data)
+
+        def _pct(frac: float, max_pts: int) -> int:
+            """Return frac * max_pts, rounded down."""
+            return int(frac * max_pts)
+
+        # ── Volume score (spike only; max = w_volume // 2) ──────────────
+        vol_max = self.w_volume // 2
         volume_spike = latest.get('Volume_Spike', 1)
-        volume_score = 0
         if volume_spike > 3.0:
-            volume_score = 15
+            volume_score = _pct(1.00, vol_max)
         elif volume_spike > 2.5:
-            volume_score = 12
+            volume_score = _pct(0.80, vol_max)
         elif volume_spike > 2.0:
-            volume_score = 9
+            volume_score = _pct(0.60, vol_max)
         elif volume_spike > 1.5:
-            volume_score = 6
+            volume_score = _pct(0.40, vol_max)
         elif volume_spike > 1.0:
-            volume_score = 3
+            volume_score = _pct(0.20, vol_max)
+        else:
+            volume_score = 0
         confidence += volume_score
-        
-        # Momentum score (25 pts)
+
+        # ── Momentum score (max = w_momentum) ───────────────────────────
         price_change = ((latest['Close'] - prev['Close']) / prev['Close'] * 100) if prev['Close'] > 0 else 0
-        momentum_score = 0
         if 2 <= price_change <= 5:
-            momentum_score = 25
+            momentum_score = _pct(1.00, self.w_momentum)
         elif 1.5 <= price_change < 2:
-            momentum_score = 20
+            momentum_score = _pct(0.80, self.w_momentum)
         elif 1 <= price_change < 1.5:
-            momentum_score = 15
+            momentum_score = _pct(0.60, self.w_momentum)
         elif 0.5 <= price_change < 1:
-            momentum_score = 10
+            momentum_score = _pct(0.40, self.w_momentum)
         elif 0 <= price_change < 0.5:
-            momentum_score = 5
+            momentum_score = _pct(0.20, self.w_momentum)
+        else:
+            momentum_score = 0
         confidence += momentum_score
-        
-        # Technical score (25 pts)
+
+        # ── Technical score (RSI 54% + MACD 46% of w_technical) ─────────
+        rsi_max  = int(self.w_technical * 0.54)
+        macd_max = self.w_technical - rsi_max
         technical_score = 0
         rsi = latest.get('RSI')
         if rsi:
             if 45 <= rsi <= 55:
-                technical_score = 15
+                technical_score += rsi_max
             elif 40 <= rsi <= 60:
-                technical_score = 10
-        
+                technical_score += _pct(0.67, rsi_max)
         macd = latest.get('MACD')
-        macd_signal = latest.get('MACD_Signal')
-        if macd and macd_signal and macd > macd_signal:
-            technical_score += 10
-        
-        confidence += min(technical_score, 25)
-        
-        # Pattern score (20 pts: 12 close position + 8 trend alignment)
+        macd_signal_val = latest.get('MACD_Signal')
+        if macd and macd_signal_val and macd > macd_signal_val:
+            technical_score += macd_max
+        technical_score = min(technical_score, self.w_technical)
+        confidence += technical_score
+
+        # ── Pattern score (close position 60% + trend 40% of w_pattern) ─
+        close_max = int(self.w_pattern * 0.60)
+        trend_max = self.w_pattern - close_max
         close_pos = calculate_close_position(df)
         if close_pos >= 0.8:
-            close_score = 12
+            close_score = close_max
         elif close_pos >= 0.6:
-            close_score = 8
+            close_score = _pct(0.67, close_max)
         elif close_pos >= 0.4:
-            close_score = 4
+            close_score = _pct(0.33, close_max)
         else:
             close_score = 0
-        
-        # Trend alignment (8 pts)
         trend_score = 0
         sma_20 = latest.get('SMA_20')
         ema_20 = latest.get('EMA_20')
         if sma_20 and latest['Close'] > sma_20:
-            trend_score += 4
+            trend_score += trend_max // 2
         if ema_20 and latest['Close'] > ema_20:
-            trend_score += 4
-        
-        pattern_score = min(close_score + trend_score, 20)
+            trend_score += trend_max - trend_max // 2
+        pattern_score = min(close_score + trend_score, self.w_pattern)
         confidence += pattern_score
         
         # Only return if meets minimum confidence

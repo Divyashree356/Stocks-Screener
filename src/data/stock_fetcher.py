@@ -97,9 +97,13 @@ def check_data_freshness(df: pd.DataFrame, symbol: str) -> dict:
 class StockDataFetcher:
     """Fetch historical OHLCV data using yfinance."""
 
+    # OHLCV history (3mo/6mo daily candles) doesn't change intraday — cache for full session.
+    # Live/intraday fetches (period="5d", interval != "1d") still expire quickly.
+    _HISTORY_TTL = 2 * 3600   # 2 hours — daily OHLCV history
+    _LIVE_TTL    = 300         # 5 minutes — intraday / live price fetches
+
     def __init__(self):
         self.cache = {}
-        self.cache_ttl_seconds = 60
 
     def fetch_ohlcv(
         self,
@@ -110,7 +114,6 @@ class StockDataFetcher:
     ) -> pd.DataFrame:
         """Fetch historical OHLCV data for multiple symbols."""
         if force_fresh:
-            clear_yfinance_cache()
             self.cache = {}
 
         all_data = []
@@ -141,10 +144,11 @@ class StockDataFetcher:
         force_fresh: bool = False,
     ) -> pd.DataFrame:
         cache_key = f"{symbol}_{period}_{interval}"
+        ttl = self._HISTORY_TTL if interval == "1d" else self._LIVE_TTL
 
         if not force_fresh and cache_key in self.cache:
             cached_time, cached_data = self.cache[cache_key]
-            if datetime.now() - cached_time < timedelta(seconds=self.cache_ttl_seconds):
+            if datetime.now() - cached_time < timedelta(seconds=ttl):
                 return cached_data
 
         ticker = yf.Ticker(symbol)
@@ -166,6 +170,71 @@ class StockDataFetcher:
             self.cache[cache_key] = (datetime.now(), df)
 
         return df
+
+    def fetch_ohlcv_bulk(self, symbols: List[str], period: str = "3mo") -> dict:
+        """Fetch OHLCV for many symbols in one yf.download() call.
+
+        Returns dict mapping symbol → DataFrame. Much faster than sequential
+        _fetch_single_ohlcv calls for large watchlists.
+        """
+        if not symbols:
+            return {}
+
+        # Check cache first — return cached entries, only download missing ones
+        result = {}
+        missing = []
+        for sym in symbols:
+            cache_key = f"{sym}_{period}_1d"
+            if cache_key in self.cache:
+                cached_time, cached_df = self.cache[cache_key]
+                if datetime.now() - cached_time < timedelta(seconds=self._HISTORY_TTL):
+                    result[sym] = cached_df
+                    continue
+            missing.append(sym)
+
+        if not missing:
+            return result
+
+        try:
+            data = yf.download(
+                missing,
+                period=period,
+                interval="1d",
+                auto_adjust=True,
+                actions=False,
+                progress=False,
+                group_by="ticker",
+                threads=True,
+            )
+        except Exception as e:
+            logger.warning(f"Bulk OHLCV fetch failed, falling back to sequential: {e}")
+            for sym in missing:
+                df = self._fetch_single_ohlcv(sym, period, "1d")
+                if not df.empty:
+                    result[sym] = df
+            return result
+
+        if data is None or data.empty:
+            return result
+
+        if len(missing) == 1:
+            sym = missing[0]
+            df = data.dropna(how="all")
+            if not df.empty:
+                self.cache[f"{sym}_{period}_1d"] = (datetime.now(), df)
+                result[sym] = df
+            return result
+
+        for sym in missing:
+            try:
+                df = data[sym].dropna(how="all")
+                if not df.empty:
+                    self.cache[f"{sym}_{period}_1d"] = (datetime.now(), df)
+                    result[sym] = df
+            except (KeyError, TypeError):
+                logger.debug(f"No bulk data for {sym}")
+
+        return result
 
     def fetch_single_stock_info(self, symbol: str, force_fresh: bool = False) -> Optional[dict]:
         """Fetch current info for a single stock."""

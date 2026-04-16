@@ -11,6 +11,10 @@ MIN_CONFIDENCE_THRESHOLD = int(os.getenv("MIN_CONFIDENCE_THRESHOLD", "75"))
 # Holding Period Settings (in days)
 DEFAULT_HOLDING_PERIOD = int(os.getenv("DEFAULT_HOLDING_PERIOD", "30"))  # 1 = BTST, 2-30 = short term
 
+# Portfolio lookback — positions older than this are treated as long-term and skipped
+# in portfolio scan and avg-candidates
+PORTFOLIO_LOOKBACK_DAYS = int(os.getenv("PORTFOLIO_LOOKBACK_DAYS", "45"))
+
 # ATR-Based Target Settings (stock-specific, data-driven)
 ATR_TARGET_MULTIPLIER = float(os.getenv("ATR_TARGET_MULTIPLIER", "0.15"))  # More conservative per-day multiplier
 
@@ -51,10 +55,10 @@ ATR_VOLATILITY_HEAVY_LONG  = float(os.getenv("ATR_VOLATILITY_HEAVY_LONG",  "9.0"
 RSI_PERIOD = int(os.getenv("RSI_PERIOD", "14"))
 
 # Scoring Weights (must sum to 100)
-VOLUME_WEIGHT = int(os.getenv("VOLUME_WEIGHT", "25"))
+VOLUME_WEIGHT = int(os.getenv("VOLUME_WEIGHT", "35"))
 MOMENTUM_WEIGHT = int(os.getenv("MOMENTUM_WEIGHT", "25"))
-TECHNICAL_WEIGHT = int(os.getenv("TECHNICAL_WEIGHT", "25"))
-PATTERN_WEIGHT = int(os.getenv("PATTERN_WEIGHT", "25"))
+TECHNICAL_WEIGHT = int(os.getenv("TECHNICAL_WEIGHT", "28"))
+PATTERN_WEIGHT = int(os.getenv("PATTERN_WEIGHT", "12"))
 
 # Validate weights sum to 100
 if VOLUME_WEIGHT + MOMENTUM_WEIGHT + TECHNICAL_WEIGHT + PATTERN_WEIGHT != 100:

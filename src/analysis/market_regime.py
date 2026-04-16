@@ -43,34 +43,43 @@ class RegimeDetector:
         try:
             ticker = yf.Ticker("^NSEI")
             df = ticker.history(period="1y", interval="1d")
-            
+
             if df.empty or len(df) < 200:
                 return self._unknown_regime()
-            
+
             # Calculate indicators
             ema_50 = calculate_ema(df['Close'], 50)
             ema_200 = calculate_ema(df['Close'], 200)
             adx_series = calculate_adx(df, period=14)
-            
+
             current_price = float(df['Close'].iloc[-1])
             ema_50_val = float(ema_50.iloc[-1])
             ema_200_val = float(ema_200.iloc[-1])
             adx_val = float(adx_series.iloc[-1])
-            
+
             # Classify regime
             if current_price > ema_50_val and current_price > ema_200_val and adx_val > 25:
                 regime = "bull"
                 adjustment = 0
                 message = f"Strong uptrend — Nifty above EMA 50 & 200, ADX {adx_val:.1f} confirms trend strength"
-            elif current_price < ema_50_val and current_price < ema_200_val and adx_val > 20:
+            elif current_price < ema_50_val and current_price < ema_200_val and adx_val > 25:
                 regime = "bear"
                 adjustment = config.REGIME_BEAR_ADJUSTMENT
                 message = f"Confirmed downtrend — Nifty below EMA 50 & 200, ADX {adx_val:.1f} confirms trend. Threshold raised by +{adjustment}"
             else:
                 regime = "sideways"
                 adjustment = config.REGIME_SIDEWAYS_ADJUSTMENT
-                message = f"Range-bound market — mixed signals or weak trend (ADX {adx_val:.1f}). Threshold raised by +{adjustment}"
-            
+                if adx_val > 25:
+                    message = f"Transitional market — mixed EMA signals (price between EMA 50 & 200), ADX {adx_val:.1f}. Threshold raised by +{adjustment}"
+                else:
+                    message = f"Range-bound market — weak trend (ADX {adx_val:.1f}). Threshold raised by +{adjustment}"
+
+            # PCR filter — daily cached, adjusts threshold ±5pts
+            from src.market.pcr import fetch_pcr, pcr_threshold_adjustment, pcr_label
+            pcr = fetch_pcr()
+            pcr_adj = pcr_threshold_adjustment(pcr)
+            adjustment += pcr_adj
+
             return {
                 "regime": regime,
                 "nifty_price": round(current_price, 2),
@@ -78,9 +87,12 @@ class RegimeDetector:
                 "ema_200": round(ema_200_val, 2),
                 "adx": round(adx_val, 1),
                 "confidence_adjustment": adjustment,
+                "pcr": pcr,
+                "pcr_adjustment": pcr_adj,
+                "pcr_label": pcr_label(pcr),
                 "message": message,
             }
-        
+
         except Exception:
             return self._unknown_regime()
     
@@ -94,5 +106,8 @@ class RegimeDetector:
             "ema_200": 0.0,
             "adx": 0.0,
             "confidence_adjustment": 0,
+            "pcr": None,
+            "pcr_adjustment": 0,
+            "pcr_label": "unavailable",
             "message": "Market regime unavailable — using default thresholds",
         }

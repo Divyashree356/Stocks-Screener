@@ -20,6 +20,7 @@ class Position(BaseModel):
     confidence_score: int = Field(default=75, description="Signal confidence at entry")
     market_cap_category: str = Field(default="large_cap", description="large_cap, mid_cap, small_cap")
     regime_at_entry: str = Field(default="unknown", description="Market regime at entry")
+    sector: Optional[str] = Field(None, description="Sector (from broker CSV or yfinance)")
 
     # Dynamic fields (updated daily)
     current_price: float = Field(default=0.0, description="Latest market price")
@@ -39,6 +40,16 @@ class Position(BaseModel):
     exit_date: Optional[date] = Field(None, description="Exit date")
     exit_reason: Optional[str] = Field(None, description="target, trailing_stop, hard_stop, time, manual")
     final_pnl_pct: Optional[float] = Field(None, description="Final P&L % at close")
+
+    # Signal component scores at entry (stored when position is opened via screener)
+    volume_score: Optional[int] = Field(None, description="Volume component score at entry (0-35)")
+    momentum_score: Optional[int] = Field(None, description="Momentum component score at entry (0-25)")
+    technical_score: Optional[int] = Field(None, description="Technical component score at entry (0-28)")
+    pattern_score: Optional[int] = Field(None, description="Pattern component score at entry (0-12)")
+
+    # Averaging history
+    avg_count: int = Field(default=0, description="Number of times averaged")
+    avg_history: List[Dict] = Field(default_factory=list, description="List of {date, price, shares}")
 
     # Daily recommendation
     action: str = Field(default="HOLD", description="HOLD, ADD, AVERAGE, EXIT, WATCH")
@@ -123,14 +134,17 @@ class RecoveryAssessment(BaseModel):
 
     symbol: str = Field(..., description="Stock symbol")
     current_loss_pct: float = Field(..., description="Current unrealised loss %")
-    bear_type: str = Field(..., description="sustained, correction, news_driven, mild_dip")
+    bear_type: str = Field(..., description="sustained, correction, news_driven, mild_dip — context only")
     recovery_score: int = Field(..., ge=0, le=100, description="Recovery likelihood 0-100")
-    recommendation: str = Field(..., description="HOLD, AVERAGE, or EXIT")
+    recommendation: str = Field(..., description="HOLD, AVERAGE, WAIT, or EXIT")
     action_reason: str = Field(..., description="Plain English explanation")
     hard_exit_price: float = Field(..., description="Exit everything if price breaks this")
     average_price: Optional[float] = Field(None, description="Suggested averaging price if AVERAGE")
     days_remaining: int = Field(..., description="Days left in holding window")
     score_breakdown: Dict[str, int] = Field(default_factory=dict, description="Per-factor scores for transparency")
+    fundamentals_score: Optional[int] = Field(None, description="Fundamentals quality 0-5")
+    fundamentals_detail: str = Field(default="", description="PE✓ D/E✓ etc.")
+    benchmark_name: str = Field(default="Nifty 50", description="Benchmark used for RS comparison")
 
     def __str__(self) -> str:
         return f"{self.symbol}: {self.recommendation} (score {self.recovery_score}/100, loss {self.current_loss_pct:+.2f}%)"

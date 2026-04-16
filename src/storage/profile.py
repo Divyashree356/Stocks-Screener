@@ -125,3 +125,12 @@ def get_effective_capital(capital_flag: Optional[float]) -> Optional[float]:
     if capital_flag is not None:
         return capital_flag
     return UserProfile().get_capital()
+
+
+def get_lookback_days() -> int:
+    """Portfolio lookback cutoff = profile default_holding_days × 2. Falls back to config."""
+    import config
+    holding_days = UserProfile().get("default_holding_days")
+    if holding_days:
+        return holding_days * 2
+    return config.PORTFOLIO_LOOKBACK_DAYS

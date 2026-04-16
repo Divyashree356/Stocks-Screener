@@ -52,40 +52,55 @@ No automated test suite exists. Validation is done via the CLI commands above (e
 - `models/signals.py` — `BTSTSignal`, `SignalRecord`, `BacktestSignal`, `BacktestRun`
 - `models/positions.py` — `Position`, `Portfolio`, `PositionSizing`, `RecoveryAssessment`
 
-**Signal Engine** (`src/screener.py`):
-- `BTSTScreener` — 4-component scoring: Volume (30%) + Technical (25%) + Momentum (25%) + Pattern (20%)
+**Signal Engine** (`src/core/screener.py` + `src/core/scoring.py`):
+- `BTSTScreener` — 4-component scoring: Volume (35%) + Technical (28%) + Momentum (25%) + Pattern (12%)
 - Applies market regime adjustment: bull (+0%), sideways (−10%), bear (−25%)
 - Dynamic targets/stop-losses calculated from ATR × market-cap-based multipliers
+- Pure scoring functions in `scoring.py` (stateless); orchestration in `screener.py`
 
-**High-Level API** (`src/client.py`):
+**High-Level API** (`src/data/client.py`):
 - `StockClient` — Coordinates IndexFetcher + StockDataFetcher + yfinance; 5-min cache TTL for stocks, 24-hr for index lists
 
-**CLI** (`src/cli.py`):
-- 30+ Click commands with Rich terminal output
-- Entry point: `main.py` → `cli.py`
+**CLI** (`src/cli/` package):
+- Split by domain: `scanning.py`, `positions.py`, `market.py`, `profile.py`, `watchlist.py`, `accuracy.py`, `dashboard.py`
+- Shared setup in `_group.py` (Click group, console, accuracy_tracker); helpers in `_helpers.py`
+- Entry point: `main.py` → `src/cli/__init__.py`
 
-**Position & Risk Management**:
-- `src/position_sizer.py` — Capital-aware sizing with pyramid strategy
-- `src/position_tracker.py` — JSON-backed open positions (`data/positions.json`)
-- `src/recovery_analyzer.py` — HOLD/AVERAGE/EXIT recommendations
+**Position & Risk Management** (`src/trading/`):
+- `position_sizer.py` — Capital-aware sizing with pyramid strategy
+- `position_tracker.py` — JSON-backed open positions (`data/positions.json`); supports multiple portfolios
+- `recovery_analyzer.py` — HOLD/AVERAGE/EXIT recommendations
+- `portfolio_importer.py` — Import broker CSV exports (Zerodha format) into position tracker
 
-**Backtesting & Analytics**:
-- `src/backtester.py` — `BacktestRunner` (6mo–3y historical periods)
-- `src/database.py` — SQLite `DatabaseManager` (`data/backtest.db`)
-- `src/accuracy_tracker.py` — Tracks signal vs. actual outcomes
+**Analysis & Backtesting** (`src/analysis/`):
+- `backtester.py` — `BacktestRunner` (6mo–3y historical periods)
+- `accuracy_tracker.py` — Tracks signal vs. actual outcomes
+- `market_regime.py` — Bull/sideways/bear detection (60-min cache); bull = Nifty above 200d EMA, bear = below 50d EMA
+- `avg_candidates.py` — Signal-based averaging analysis (6 signals, 0–100% sizing recommendation)
+- `fundamentals_fetcher.py` — Screener.in scrape + yfinance fallback; returns 0–5 score (PE, D/E, Rev growth, Margin, ROE)
+- `backtest_report.py` — `BreakdownStats`; `avg_return_pct`/`avg_loss_pct` return None (not 0) when no data
 
-**Market Context**:
-- `src/market_regime.py` — Bull/sideways/bear detection (60-min cache); bull = Nifty above 200d EMA, bear = below 50d EMA
-- `src/events_calendar.py` — F&O expiry, RBI, Fed, Budget dates
-- `src/market_hours.py` — IST market hours validation
+**Market Context** (`src/market/`):
+- `sector_strength.py` — Sector performance relative to Nifty
+- `breadth.py` — Market breadth (advance/decline, % above SMA)
+- `events_calendar.py` — F&O expiry, RBI, Fed, Budget dates
+- `market_hours.py` — IST market hours validation
+
+**Storage** (`src/storage/`):
+- `database.py` — SQLite `DatabaseManager` (`data/backtest.db`)
+- `profile.py` — Read/write user profile (`data/profile.json`); exposes `get_lookback_days()`
+
+**Helpers** (`src/helpers/`):
+- `formatters.py`, `display.py`, `validators.py`, `exporters.py`, `watchlist.py`
 
 **Configuration** (`config.py`):
 - 150+ settings; loads `.env` if present
 - Key thresholds: `MIN_CONFIDENCE_THRESHOLD=75`, `VOLUME_SPIKE_THRESHOLD=1.5`, `ATR_STOP_LOSS_MULTIPLIER=1.5`
+- Scoring weights: `VOLUME_WEIGHT=35`, `TECHNICAL_WEIGHT=28`, `MOMENTUM_WEIGHT=25`, `PATTERN_WEIGHT=12`
 
-### Backward Compatibility
+### Shims (Backward Compatibility)
 
-`src/models.py`, `src/indicators.py`, `src/data_fetcher.py`, `src/delivery_fetcher.py`, and `src/utils.py` are thin re-export shims. The real implementations live in `src/core/` and `src/data/`. The `src/trading/`, `src/storage/`, `src/analysis/`, and `src/market/` directories are currently empty stubs.
+`src/models.py`, `src/indicators.py`, `src/data_fetcher.py`, `src/delivery_fetcher.py`, and `src/utils.py` are thin re-export shims. The real implementations live in `src/core/` and `src/data/`.
 
 ### Data Files
 
@@ -93,7 +108,8 @@ No automated test suite exists. Validation is done via the CLI commands above (e
 |---|---|
 | `data/profile.json` | User capital and preferences |
 | `data/watchlist.txt` | Stock symbols (one per line) |
-| `data/positions.json` | Active trading positions |
+| `data/positions.json` | Active trading positions (default portfolio) |
+| `data/portfolios/` | Per-portfolio position JSON files (e.g. `divyashree-zerodha.json`) |
 | `data/backtest.db` | SQLite backtesting results |
 | `data/indices.json` | NSE index constituents |
 | `data/accuracy/` | Signal performance history |

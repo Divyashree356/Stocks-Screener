@@ -21,14 +21,24 @@ from src.core.indicators import calculate_trailing_stop, calculate_pyramid_signa
 logger = logging.getLogger(__name__)
 
 POSITIONS_FILE = Path("data/positions.json")
+PORTFOLIOS_DIR = Path("data/portfolios")
 MAX_HOLDING_DAYS = 30
 
 
 class PositionTracker:
     """Manage tracked positions with daily refresh and exit logic."""
 
-    def __init__(self, positions_file: Path = POSITIONS_FILE):
-        self.positions_file = positions_file
+    def __init__(self, portfolio: str = "paper", positions_file: Path = None):
+        if positions_file is not None:
+            # explicit path override (used by PortfolioImporter)
+            self.positions_file = positions_file
+            self.portfolio_name = portfolio
+        elif portfolio == "paper":
+            self.positions_file = Path("data/positions.json")
+            self.portfolio_name = "paper"
+        else:
+            self.positions_file = PORTFOLIOS_DIR / f"{portfolio}.json"
+            self.portfolio_name = portfolio
         self.positions_file.parent.mkdir(parents=True, exist_ok=True)
         self.positions: List[Position] = self._load()
 
@@ -61,13 +71,19 @@ class PositionTracker:
         confidence: int = 75,
         market_cap_category: str = "large_cap",
         regime: str = "unknown",
+        entry_date: date = None,
+        sector: str = None,
+        volume_score: int = None,
+        momentum_score: int = None,
+        technical_score: int = None,
+        pattern_score: int = None,
     ) -> Position:
         """Record a new open position."""
         pos = Position(
             id=str(uuid.uuid4()),
             symbol=symbol if symbol.endswith(".NS") else f"{symbol}.NS",
             entry_price=entry_price,
-            entry_date=date.today(),
+            entry_date=entry_date or date.today(),
             shares=shares,
             position_value=round(entry_price * shares, 2),
             hard_stop_price=hard_stop_price,
@@ -76,8 +92,13 @@ class PositionTracker:
             confidence_score=confidence,
             market_cap_category=market_cap_category,
             regime_at_entry=regime,
+            sector=sector,
             current_price=entry_price,
             days_remaining=MAX_HOLDING_DAYS,
+            volume_score=volume_score,
+            momentum_score=momentum_score,
+            technical_score=technical_score,
+            pattern_score=pattern_score,
         )
         self.positions.append(pos)
         self._save()
@@ -124,8 +145,9 @@ class PositionTracker:
         """Update a single position with latest data and set action."""
         import pandas as pd
 
-        # Fetch OHLCV
-        df = fetcher.fetch_ohlcv([pos.symbol], period="30d", interval="1d")
+        # Fetch OHLCV — use 3mo for imported positions (RSI needs history), 30d for BTST
+        period = "3mo" if pos.hard_stop_price == 0 else "30d"
+        df = fetcher.fetch_ohlcv([pos.symbol], period=period, interval="1d")
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.droplevel(1)
         if df.empty:
@@ -139,6 +161,13 @@ class PositionTracker:
         pos.current_pnl_amount = round((current_price - pos.entry_price) * pos.shares, 2)
         pos.days_held = (date.today() - pos.entry_date).days
         pos.days_remaining = max(0, MAX_HOLDING_DAYS - pos.days_held)
+
+        # No stop/target set — imported position, use smart action logic
+        if pos.hard_stop_price == 0:
+            action, reason = self._determine_action_imported(pos, df, current_price)
+            pos.action = action
+            pos.action_reason = reason
+            return
 
         # Trailing stop calculation
         trail = calculate_trailing_stop(df)
@@ -298,6 +327,141 @@ class PositionTracker:
             if p.symbol == sym and p.is_open:
                 return p
         return None
+
+    def _determine_action_imported(self, pos: Position, df, current_price: float) -> tuple:
+        """Determine smart action for imported positions (no hard stop set)."""
+        import pandas as pd
+        from src.core.indicators.momentum import calculate_rsi
+        from src.core.indicators.signals import detect_reversal_signal, get_dynamic_target
+        import config
+
+        pnl_pct = pos.current_pnl_pct
+
+        # ATR-based thresholds — use fixed 10-day window so they stay
+        # sensible (4-8%) regardless of how long the position has been held
+        risk = get_dynamic_target(
+            historical_df=df,
+            holding_days=10,
+            atr_period=14,
+            multiplier_per_day=config.ATR_TARGET_MULTIPLIER,
+            max_target_large_cap=config.MAX_TARGET_LARGE_CAP,
+            max_target_midsmall_cap=config.MAX_TARGET_MIDSMALL_CAP,
+            atr_stop_loss_multiplier=config.ATR_STOP_LOSS_MULTIPLIER,
+            max_stop_loss_large_cap=config.MAX_STOP_LOSS_LARGE_CAP,
+            max_stop_loss_midsmall_cap=config.MAX_STOP_LOSS_MIDSMALL_CAP,
+        )
+        profit_threshold_pct = risk["target_pct"]    # e.g. 4–6% — ATR-based "full move"
+        exit_threshold_pct = -risk["stop_loss_pct"]  # e.g. -2.5% to -4% — negative
+
+        # Unconditional thresholds — extreme moves need no RSI/pattern confirmation
+        unconditional_profit = 2 * profit_threshold_pct   # e.g. ~10-12%
+        unconditional_loss   = 3 * exit_threshold_pct     # e.g. ~-9 to -12% (already negative)
+
+        # ── BOOK PROFIT ──────────────────────────────────────────
+        # Unconditional — 2× ATR target exceeded, no confirmation needed
+        if pnl_pct >= unconditional_profit:
+            return "BOOK PROFIT", f"Up {pnl_pct:+.1f}% — 2× ATR target ({unconditional_profit:.1f}%) exceeded, book now"
+
+        # ATR target reached — book profit unconditionally
+        if pnl_pct >= profit_threshold_pct:
+            return "BOOK PROFIT", f"Up {pnl_pct:+.1f}% — ATR target ({profit_threshold_pct:.1f}%) reached"
+
+        # ── EXIT (loss) ───────────────────────────────────────────
+        # Unconditional — 3× ATR stop breached, no confirmation needed
+        if pnl_pct <= unconditional_loss:
+            return "EXIT", f"Down {pnl_pct:.1f}% — 3× ATR stop ({abs(unconditional_loss):.1f}%) breached, exit to preserve capital"
+
+        # Conditional — past ATR stop AND (RSI falling + new lows)
+        if pnl_pct <= exit_threshold_pct and len(df) >= 10:
+            rsi = calculate_rsi(df["Close"], period=14)
+            if len(rsi) >= 5 and not pd.isna(rsi.iloc[-1]) and not pd.isna(rsi.iloc[-5]):
+                rsi_falling = float(rsi.iloc[-1]) < float(rsi.iloc[-5])
+            else:
+                rsi_falling = False
+
+            recent_lows = df["Low"].iloc[-5:]
+            making_new_lows = float(recent_lows.iloc[-1]) <= float(recent_lows.min()) * 1.001
+
+            if rsi_falling and making_new_lows:
+                return "EXIT", f"Down {pnl_pct:.1f}% — ATR stop {exit_threshold_pct:.1f}% breached, RSI falling + new lows"
+
+        # ── AVG (averaging opportunity) ──────────────────────────
+        if pnl_pct < 0 and pos.avg_count < 2 and len(df) >= 20:
+            signals_met = self._count_avg_signals(df, current_price)
+            if signals_met >= 3:
+                return "AVG", f"Down {pnl_pct:.1f}% — {signals_met}/5 stabilization signals met"
+
+        # ── WAIT (down but not ready) ─────────────────────────────
+        if pnl_pct < 0:
+            if pos.avg_count >= 2:
+                return "WAIT", f"Down {pnl_pct:.1f}% — already averaged {pos.avg_count}× (max reached)"
+            return "WAIT", f"Down {pnl_pct:.1f}% — stabilization signals not strong enough yet"
+
+        # ── HOLD ─────────────────────────────────────────────────
+        return "HOLD", f"{pnl_pct:+.1f}% from avg cost"
+
+    def _count_avg_signals(self, df, current_price: float) -> int:
+        """Count how many averaging stabilization signals are met."""
+        import pandas as pd
+        from src.core.indicators.momentum import calculate_rsi
+        from src.core.indicators.signals import detect_reversal_signal
+        from src.core.indicators.trend import calculate_support_resistance, is_near_support
+
+        count = 0
+
+        # 1. No new lower lows in last 5 candles
+        lows = df["Low"].iloc[-5:]
+        if float(lows.iloc[-1]) > float(lows.min()) * 1.001:
+            count += 1
+
+        # 2. RSI was oversold and turning up
+        rsi = calculate_rsi(df["Close"], period=14)
+        if len(rsi) >= 3 and not pd.isna(rsi.iloc[-1]) and not pd.isna(rsi.iloc[-3]):
+            if float(rsi.iloc[-3]) < 35 and float(rsi.iloc[-1]) > float(rsi.iloc[-3]):
+                count += 1
+
+        # 3. Volume shrinking on red days
+        avg_vol = float(df["Volume"].iloc[-10:].mean())
+        red_days = df[df["Close"] < df["Open"]].iloc[-5:]
+        if red_days.empty or float(red_days["Volume"].mean()) < avg_vol * 0.8:
+            count += 1
+
+        # 4. Near support
+        support, _ = calculate_support_resistance(df, window=20)
+        if is_near_support(current_price, support, tolerance=0.02):
+            count += 1
+
+        # 5. Bullish pattern
+        reversal = detect_reversal_signal(df)
+        if reversal["reversal_detected"] and reversal["reversal_type"] == "bullish":
+            count += 1
+
+        return count
+
+    def record_average(self, symbol: str, price: float, shares: int) -> Optional[Position]:
+        """Record an averaging action — updates entry_price, shares, avg_count, avg_history."""
+        pos = self.get_position_by_symbol(symbol)
+        if not pos:
+            return None
+
+        new_total_shares = pos.shares + shares
+        new_avg_price = round(
+            (pos.shares * pos.entry_price + shares * price) / new_total_shares, 2
+        )
+
+        pos.avg_history.append({
+            "date": date.today().isoformat(),
+            "price": price,
+            "shares": shares,
+        })
+        pos.avg_count += 1
+        pos.entry_price = new_avg_price
+        pos.shares = new_total_shares
+        pos.position_value = round(new_avg_price * new_total_shares, 2)
+
+        self._save()
+        logger.info(f"Averaged {pos.symbol}: {shares} shares @ ₹{price} → new avg ₹{new_avg_price}, total {new_total_shares} shares")
+        return pos
 
     def get_portfolio_summary(self) -> dict:
         """Return portfolio-level stats."""

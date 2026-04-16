@@ -47,12 +47,16 @@ def calculate_period_rsi(close: pd.Series, period: int) -> float:
 # ---------------------------------------------------------------------------
 
 def calculate_volume_spike_score(stock: Stock, indicators_data: pd.Series) -> int:
-    """Calculate volume spike sub-score (0-15 pts, half of VOLUME_WEIGHT)."""
+    """Calculate volume spike sub-score (0-15 pts, half of VOLUME_WEIGHT).
+
+    Volume spike alone is noise — it only signals when price also closes near
+    the session high (top 25% of day's range). Research: Lo & Wang 2000;
+    practitioner backtests consistently show volume+close-near-high is the
+    strongest short-horizon setup signal.
+    """
     max_pts = config.VOLUME_WEIGHT // 2  # 15 pts
     score = 0
-    # Prefer OHLCV-derived spike (from completed candle) over ticker.info volume
-    # which may reflect a partial intraday candle.
-    # Use pd.isna() guard — NaN is truthy so plain `or` would pick NaN over fallback.
+
     _vs = indicators_data.get('Volume_Spike')
     if _vs is not None and not pd.isna(_vs):
         volume_spike = float(_vs)
@@ -69,6 +73,18 @@ def calculate_volume_spike_score(stock: Stock, indicators_data: pd.Series) -> in
         score = int(max_pts * 0.4)
     elif volume_spike > 1.0:
         score = int(max_pts * 0.2)
+
+    # Close-near-high qualifier: scale score by where price closed in day's range
+    # Top 25% = full score, top 50% = 70%, bottom 50% = 40%
+    day_range = stock.day_high - stock.day_low
+    if day_range > 0:
+        close_pos = (stock.current_price - stock.day_low) / day_range
+        if close_pos >= 0.75:
+            pass                            # full score — closed near high
+        elif close_pos >= 0.5:
+            score = int(score * 0.7)        # closed in upper half — partial
+        else:
+            score = int(score * 0.4)        # closed in lower half — volume without price confirmation
 
     return min(score, max_pts)
 
@@ -129,9 +145,9 @@ def calculate_delivery_score(delivery_pct: Optional[float], symbol: str) -> tupl
     if delivery_pct >= config.DELIVERY_HIGH_THRESHOLD:
         return max_pts, True
     elif delivery_pct >= config.DELIVERY_MID_THRESHOLD:
-        return 10, True
+        return int(max_pts * 0.67), True
     elif delivery_pct >= config.DELIVERY_LOW_THRESHOLD:
-        return 5, True
+        return int(max_pts * 0.33), True
     else:
         return 0, True
 
@@ -157,19 +173,51 @@ def calculate_momentum_score(
     change_percent = stock.change_percent
 
     if tier == "short":
-        # Short: ideal BTST momentum is +2% to +5% on the day
-        if 2 <= change_percent <= 5:
-            score = config.MOMENTUM_WEIGHT
-        elif 1.5 <= change_percent < 2:
-            score = int(config.MOMENTUM_WEIGHT * 0.8)
-        elif 1 <= change_percent < 1.5:
-            score = int(config.MOMENTUM_WEIGHT * 0.6)
-        elif 0.5 <= change_percent < 1:
-            score = int(config.MOMENTUM_WEIGHT * 0.4)
-        elif 0 <= change_percent < 0.5:
-            score = int(config.MOMENTUM_WEIGHT * 0.2)
-        elif -1 <= change_percent < 0:
-            score = int(config.MOMENTUM_WEIGHT * 0.08)
+        # Short: score today's move relative to the stock's own ATR (20-day).
+        # A +3% move on a stock that normally moves 0.5%/day is far stronger
+        # than +3% on a stock that moves 3%/day. Fixed brackets can't capture this.
+        #
+        # move_ratio = today's % change / ATR%(20)
+        # Sweet spot: 1–1.5x ATR. Penalise >2x ATR (overextended, gap-fill risk).
+        _atr_val = indicators_data.get('ATR')
+        atr_val = None if (_atr_val is None or pd.isna(_atr_val)) else float(_atr_val)
+        current_price = stock.current_price
+
+        if atr_val and current_price and current_price > 0:
+            atr_pct = (atr_val / current_price) * 100
+            move_ratio = change_percent / atr_pct if atr_pct > 0 else 0
+        else:
+            # Fallback: ATR unavailable — use legacy fixed brackets
+            move_ratio = None
+
+        if move_ratio is not None:
+            if move_ratio >= 2.0:
+                score = int(config.MOMENTUM_WEIGHT * 0.6)   # overextended — gap-fill risk
+            elif move_ratio >= 1.5:
+                score = int(config.MOMENTUM_WEIGHT * 0.9)   # very strong
+            elif move_ratio >= 1.0:
+                score = int(config.MOMENTUM_WEIGHT * 0.7)   # sweet spot
+            elif move_ratio >= 0.5:
+                score = int(config.MOMENTUM_WEIGHT * 0.4)   # moderate
+            elif move_ratio >= 0.0:
+                score = int(config.MOMENTUM_WEIGHT * 0.2)   # weak
+            elif move_ratio >= -0.5:
+                score = int(config.MOMENTUM_WEIGHT * 0.08)  # slight red
+        else:
+            # Legacy fallback (no ATR data)
+            if 2 <= change_percent <= 5:
+                score = config.MOMENTUM_WEIGHT
+            elif 1.5 <= change_percent < 2:
+                score = int(config.MOMENTUM_WEIGHT * 0.8)
+            elif 1 <= change_percent < 1.5:
+                score = int(config.MOMENTUM_WEIGHT * 0.6)
+            elif 0.5 <= change_percent < 1:
+                score = int(config.MOMENTUM_WEIGHT * 0.4)
+            elif 0 <= change_percent < 0.5:
+                score = int(config.MOMENTUM_WEIGHT * 0.2)
+            elif -1 <= change_percent < 0:
+                score = int(config.MOMENTUM_WEIGHT * 0.08)
+
         # Bonus for momentum indicator alignment
         _mom = indicators_data.get('Momentum')
         momentum = None if (_mom is None or pd.isna(_mom)) else float(_mom)
@@ -271,14 +319,16 @@ def calculate_technical_score(
     # --- RSI scoring ---
     if tier == "short":
         if rsi is not None:
-            if 45 <= rsi <= 55:                         # neutral — room to move
+            if 50 <= rsi <= 65:                         # momentum building, not exhausted — ideal BTST
                 score += int(config.TECHNICAL_WEIGHT * 0.5)
-            elif 40 <= rsi < 45 or 55 < rsi <= 65:
+            elif 40 <= rsi < 50:                        # recovering / neutral — some room
                 score += int(config.TECHNICAL_WEIGHT * 0.3)
-            elif rsi > 70:                              # overbought — risky for BTST
+            elif 65 < rsi <= 70:                        # getting extended — caution
+                score += int(config.TECHNICAL_WEIGHT * 0.15)
+            elif rsi > 70:                              # overbought — mean-reversion risk for BTST
                 score -= int(config.TECHNICAL_WEIGHT * 0.2)
             elif rsi < 30:                              # oversold bounce potential
-                score += int(config.TECHNICAL_WEIGHT * 0.15)
+                score += int(config.TECHNICAL_WEIGHT * 0.1)
         sr_tight, sr_wide = 0.02, 0.05
 
     elif tier == "medium":
@@ -303,39 +353,49 @@ def calculate_technical_score(
                 score -= int(config.TECHNICAL_WEIGHT * 0.2)
         sr_tight, sr_wide = 0.05, 0.10
 
-    # --- MACD crossover (trend filter, same across tiers) ---
+    # --- MACD: unified crossover + slope scoring ---
+    # Previously crossover and histogram slope were scored separately, causing
+    # double-counting: a zero-cross fires MACD > Signal (+0.3×TW) AND
+    # histogram-just-turned-positive (+0.12×TW) for the same event.
+    # Fix: single if/elif chain that scores histogram position + slope together.
     _macd_raw = indicators_data.get('MACD')
     _macd_sig_raw = indicators_data.get('MACD_Signal')
     macd = None if (_macd_raw is None or pd.isna(_macd_raw)) else float(_macd_raw)
     macd_signal_val = None if (_macd_sig_raw is None or pd.isna(_macd_sig_raw)) else float(_macd_sig_raw)
     if macd is not None and macd_signal_val is not None:
-        if macd > macd_signal_val:
-            score += int(config.TECHNICAL_WEIGHT * 0.3)   # histogram positive
+        histogram_positive = macd > macd_signal_val
+
+        # Derive slope flags from df if available
+        zero_cross = hist_rising_3 = hist_rising_2 = hist_falling = False
+        if df is not None and 'MACD_Hist' in df.columns:
+            _hist = df['MACD_Hist'].dropna()
+            if len(_hist) >= 3:
+                h0 = float(_hist.iloc[-1])
+                h1 = float(_hist.iloc[-2])
+                h2 = float(_hist.iloc[-3])
+                zero_cross    = h2 < 0 and h1 < 0 and h0 >= 0
+                hist_rising_3 = h0 > h1 > h2
+                hist_rising_2 = h0 > h1
+                hist_falling  = h0 < h1 < h2 and h0 < 0
+
+        if histogram_positive:
+            if zero_cross:
+                score += int(config.TECHNICAL_WEIGHT * 0.38)  # just crossed — peak signal
+            elif hist_rising_3:
+                score += int(config.TECHNICAL_WEIGHT * 0.35)  # positive + building
+            elif hist_rising_2:
+                score += int(config.TECHNICAL_WEIGHT * 0.32)  # positive + slight build
+            else:
+                score += int(config.TECHNICAL_WEIGHT * 0.30)  # positive, flat/declining
         else:
-            score += int(config.TECHNICAL_WEIGHT * 0.05)  # histogram negative
-
-    # --- MACD Histogram slope (early trend-change signal) ---
-    # The histogram turning from negative to positive — or rising for 2+ consecutive
-    # bars — is an earlier signal than the MACD/Signal crossover itself.
-    if df is not None and len(df) >= 3:
-        _hist = df['MACD_Hist'].dropna()
-        if len(_hist) >= 3:
-            h0 = float(_hist.iloc[-1])   # latest
-            h1 = float(_hist.iloc[-2])   # 1 bar ago
-            h2 = float(_hist.iloc[-3])   # 2 bars ago
-
-            if h2 < 0 and h1 < 0 and h0 >= 0:
-                # Zero-cross: histogram just turned positive — strong early signal
-                score += int(config.TECHNICAL_WEIGHT * 0.12)
-            elif h0 > h1 > h2:
-                # 3-bar consecutive rise — sustained momentum building
-                score += int(config.TECHNICAL_WEIGHT * 0.1)
-            elif h0 > h1:
-                # 2-bar rise — early indication
-                score += int(config.TECHNICAL_WEIGHT * 0.05)
-            elif h0 < h1 < h2 and h0 < 0:
-                # Accelerating downward while negative — bearish momentum
-                score -= int(config.TECHNICAL_WEIGHT * 0.08)
+            if hist_rising_3:
+                score += int(config.TECHNICAL_WEIGHT * 0.15)  # negative but improving fast — early signal
+            elif hist_rising_2:
+                score += int(config.TECHNICAL_WEIGHT * 0.08)  # negative but improving
+            elif hist_falling:
+                score -= int(config.TECHNICAL_WEIGHT * 0.08)  # accelerating down — bearish
+            else:
+                score += int(config.TECHNICAL_WEIGHT * 0.05)  # negative, neutral
 
     # --- Support / Resistance proximity (tolerances widen with tier) ---
     if support > 0:
@@ -344,8 +404,8 @@ def calculate_technical_score(
             score += int(config.TECHNICAL_WEIGHT * 0.3)
         elif dist < sr_wide:
             score += int(config.TECHNICAL_WEIGHT * 0.15)
-    if resistance > 0:
-        dist = abs(resistance - current_price) / current_price
+    if resistance > 0 and current_price < resistance:
+        dist = (resistance - current_price) / current_price
         if dist < sr_tight:
             score -= int(config.TECHNICAL_WEIGHT * 0.2)
 
@@ -437,26 +497,16 @@ def calculate_technical_score(
                 if pos < 0.2:                                        # deep lower zone — serious weakness
                     score -= int(config.TECHNICAL_WEIGHT * 0.15)
 
-    # --- ADX: trend-strength multiplier ---
-    # ADX measures whether the current trend (up or down) is strong enough to
-    # trade. A stock can be above SMA50 and in the BB upper zone but completely
-    # choppy (ADX < 20) — in that case the trend-based points above are
-    # unreliable. We scale the score accordingly.
-    #
-    # Thresholds (standard Wilder interpretation):
-    #   ADX < 20  : no meaningful trend — halve the score
-    #   ADX 20-25 : weakening/emerging trend — mild reduction (90%)
-    #   ADX 25-40 : confirmed trend — full score
-    #   ADX > 40  : very strong trend — small bonus
+    # --- ADX: binary trending gate ---
+    # ADX is backward-looking — it confirms that a trend existed, not that one
+    # will continue. Using it as a score multiplier distorts the technical score
+    # based on past momentum, not forward signal quality.
+    # Fix: gate only. ADX < 20 = choppy market, zero the technical score.
+    # ADX >= 20 = trending, score passes through unchanged.
     _adx_raw = indicators_data.get('ADX')
     adx = None if (_adx_raw is None or pd.isna(_adx_raw)) else float(_adx_raw)
-    if adx is not None:
-        if adx < 20:
-            score = int(score * 0.5)       # choppy — trend signals unreliable
-        elif adx < 25:
-            score = int(score * 0.9)       # weak trend — slight reduction
-        elif adx > 40:
-            score += int(config.TECHNICAL_WEIGHT * 0.1)   # very strong trend bonus
+    if adx is not None and adx < 20:
+        return 0   # choppy — trend-based signals are noise
 
     return max(0, min(score, config.TECHNICAL_WEIGHT))
 

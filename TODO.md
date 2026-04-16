@@ -1,68 +1,52 @@
 # BTST Screener — TODO
 
-Last updated: 2026-04-11
+Last updated: 2026-04-16
 
 ---
 
-## Immediate / Housekeeping
+## Bugs to Fix
 
-- [x] **Commit all pending changes** — handled manually by user.
+- [x] **MACD double-counted in technical score** — unified crossover + histogram slope into single if/elif chain. (`scoring.py`)
 
-- [x] **End-to-end smoke test after refactor** — confirmed working via `btst analyze RELIANCE --holding-days 1`.
+- [x] **S/R resistance penalty fires on breakouts** — now only penalizes when `current_price < resistance` and within `sr_tight` band. (`scoring.py`)
 
-- [ ] **Update `PROJECT_KT.md`** — skipped for now, will revisit later.
+- [x] **Delivery mid/low scores hardcoded** — replaced `return 10, True` / `return 5, True` with `int(max_pts * 0.67)` / `int(max_pts * 0.33)`. (`scoring.py`)
 
----
-
-## Signal Quality / Validation
-
-- [x] **Backtest the new scoring changes** — run `btst backtest --index nifty50 --period 6mo`
-  to measure whether ADX, candlestick patterns, ATR filter, volume accumulation, MACD slope,
-  and breakout detection actually improve signal accuracy vs. the pre-refactor baseline.
-
-- [x] **Tune scoring weights based on backtest** — changed to 25/25/25/25. Raised MIN_RISK_REWARD 1.5→1.8. Raised short-tier sideways adj 5→12 (4/5 worst losses were sideways BTST).
-
-- [x] **Earnings filter in signal generation** — earnings within holding window → force HOLD; within +2 days → −10 confidence. Uses yfinance calendar data.
+- [x] **Entry/SL/Target returning ₹nan** — `current_price` NaN (stale data) bypassed ATR fallback; synthetic ATR used stale price, cascading NaN to entry/target/SL. Fixed: early return when `current_price` is NaN/0. Also added ATR NaN guard to `calculate_trailing_stop`. (`src/core/indicators/signals.py`)
 
 ---
 
-## Testing
+## To Discuss Before Changing
 
-- [x] **Unit tests for `scoring.py`** — 39 tests, all passing (`tests/test_scoring.py`). Also caught and fixed NaN bug in `calculate_period_rsi` for flat price series.
+- [x] **Momentum bonuses unreachable for ideal setups** — replaced fixed % brackets with ATR-normalized scoring (`move_ratio = change% / ATR%`). Sweet spot 1–1.5x ATR = 70% of max; >2x ATR penalized (gap-fill risk). Bonuses (20d high, momentum indicator) now reachable across the full range.
 
-- [x] **Regression test for R:R fix** — included in `TestRRVariance::test_btst_rr_not_uniform`.
+- [x] **Regime ADX asymmetric thresholds** — Unified to ADX > 25 for both bull and bear. ADX 25 = standard "confirmed trend" threshold; ADX 20–24 = forming, stays sideways. Bear at ADX > 20 was too loose (weak downtrend falsely confirmed). (`src/analysis/market_regime.py`)
+
+- [x] **RSI implementation — Wilder's confirmed correct** — `ewm(alpha=1/period, adjust=False)` is exact Wilder's smoothing. No change needed.
+
+- [x] **Delivery available flag when score is 0** — `return 0, True` when delivery < LOW_THRESHOLD is correct. `True` = data exists, score just weak. `False` only when `delivery_pct is None`. Working as intended.
 
 ---
 
-## Architecture / Cleanup
+## Scoring Improvements
 
-- [x] **Remove `_generate_signal` legacy wrapper** — confirmed no callers, removed.
+- [x] **ADX — binary gate** — removed score multiplier. ADX < 20 now zeros the technical score (choppy = no signal); ADX ≥ 20 passes through unchanged. No bonus for ADX > 40.
 
-- [ ] **Export scoring functions from `src/core/__init__.py`** — currently `src/core/__init__.py`
-  only has a docstring. If external modules ever need individual scoring functions, add exports.
-  Not urgent — scoring.py is already importable directly.
+- [x] **PCR (Put-Call Ratio) as regime filter** — `src/market/pcr.py`; OI-based PCR from NSE option chain. PCR > 1.2 → -5 threshold (favorable), PCR < 0.8 → +5 threshold (cautious), 0.8–1.2 → neutral. Cached daily to `data/cache/pcr.json`. Shown in scan regime header.
+
+- [x] **Backtest reweighted model** — backtester now uses config weights (proportional tier scaling). `btst backtest --compare-weights` runs new (35/28/25/12) vs old (25/25/25/25) side-by-side and shows delta table.
 
 ---
 
 ## Feature Enhancements
 
-- [x] **Sector strength filter** — `src/market/sector_strength.py`. Weak sector (below SMA20) → −5; strong (above SMA20 & SMA50) → +3. 60-min cache per sector index.
+- [x] **Paper trading feedback loop** — `btst outcomes` command shows closed trades with component breakdown (V/M/T/P scores) and win rate by confidence tier. Component correlation analysis unlocks after 10 scored trades. Positions past their holding window are flagged in `btst positions` — no auto-exit, user always closes manually via `btst position-close`.
 
-- [x] **VWAP as support/resistance** — 20-day rolling VWAP added to `calculate_all_indicators`. Used in `calculate_technical_score`: above → +2pts, at → +1pt, below → −2pts.
+- [ ] 🟢 **Outcome weight retuning** — after 20–30 logged trades with component scores, use `btst outcomes` component correlation to decide if scoring weights (35/28/25/12) need rebalancing.
 
-- [x] **Market breadth gate** — `src/market/breadth.py`. < 40% above SMA20 → −5 confidence; < 25% → −10. Cached 60 min. Wired into BTSTScreener.
+- [x] **Scan rank stability — percentile ranking** — replace raw score sort with percentile rank within the scanned universe. A stock at 90th percentile stays stable even if its raw score moves 2 points.
 
-- [x] **Trailing stop update for open positions** — `update_trailing_stops()` in `PositionTracker`, `btst update-stops` CLI command. Ratchets stops up only, shows table of changes.
-
-- [x] **Code cleanup audit** — removed 4 unused imports from cli.py, 17 orphaned config keys removed from config.py.
-
-- [x] **CLI cleanup — remove redundant commands** — removed `opportunities`, `portfolio`, `report`, `pending`, `fetch`, `test-fetcher`; folded `events` into `regime`; merged `backtest-history`/`backtest-report` as `--history`/`--report` flags on `backtest`.
-
-- [x] **Overhaul `btst dashboard`** — removed emojis/box-drawing, clean layout with Portfolio/Signals/Positions/WatchList/NextActions sections.
-
-- [x] **Enhance `btst accuracy` with breakdown analysis** — breakdowns by holding tier, regime, and confidence band added. Regime stored on SignalRecord at save time.
-
-- [ ] **Paper trading feedback loop** — manual outcome logging (`btst outcome TITAN --entry 4505 --exit 4750`) + auto price-check after holding period expires. Aggregate outcomes to retune scoring weights. Build after 20-30 real forward-test trades.
+- [x] **Scan rank stability — signal persistence** — require a stock to appear in the previous scan's top candidates before confirming it. Store last-run results; only surface if appeared in both current and prior run.
 
 ---
 
@@ -107,3 +91,14 @@ Each item below is a hypothesis. Pick it only if outcome data confirms the patte
 # add stop loss
 # btst scan --index nifty50 --top 3 this command is taking much time then expected   
 # hwo does accuracy tracker works currenlty
+# if we are adding anything to buy, can we also do an fundamental analysis of that stock s
+# do not auto exit any stocks
+# what is postions exactly doing to my portfolio
+# show current p/l as well in scan or psotions
+# add a module to convert short term things to long term 
+# show total invetsment amout in positions as wll
+# are we updating days bought everyday ?
+# how is book profit calculated
+# do we analyze how is nifty going to move in upcoming days 
+# postions should always be manually closed
+# throw a command which can help me compare two stocks 

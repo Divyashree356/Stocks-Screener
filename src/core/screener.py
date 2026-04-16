@@ -81,8 +81,16 @@ class BTSTScreener:
         stock: Stock = None,
         force_fresh: bool = False,
         exact_days: bool = False,
+        delivery_pct: Optional[float] = None,
+        earnings_date=None,
+        _delivery_prefetched: bool = False,
+        _earnings_prefetched: bool = False,
     ) -> Optional[BTSTSignal]:
-        """Generate signal from a pre-fetched DataFrame."""
+        """Generate signal from a pre-fetched DataFrame.
+
+        Pass delivery_pct / earnings_date (with _*_prefetched=True) to skip
+        the per-symbol HTTP calls — used by the bulk scan path.
+        """
         if df is None or df.empty:
             return None
 
@@ -91,8 +99,15 @@ class BTSTScreener:
             if not stock:
                 return None
 
-        delivery_pct = self.delivery_fetcher.get_delivery_percent(symbol)
-        earnings_date = self.client.fetch_earnings_date(symbol)
+        if not _delivery_prefetched:
+            delivery_pct = self.delivery_fetcher.get_delivery_percent(symbol)
+        if not _earnings_prefetched:
+            earnings_date = self.client.fetch_earnings_date(symbol)
+
+        if delivery_pct is None:
+            clean = symbol.replace(".NS", "").replace(".BO", "")
+            if clean not in self.delivery_unavailable_symbols:
+                self.delivery_unavailable_symbols.append(clean)
 
         if exact_days:
             return self._generate_signal_from_df(stock, df, holding_days, delivery_pct, earnings_date)
@@ -352,7 +367,7 @@ class BTSTScreener:
         return BTSTSignal(
             symbol=stock.symbol,
             signal_type=signal_type,
-            confidence=min(confidence, 100),
+            confidence=max(0, min(confidence, 100)),
             volume_score=volume_score,
             momentum_score=momentum_score,
             technical_score=technical_score,
@@ -425,18 +440,68 @@ class BTSTScreener:
         return self.current_regime
 
     def scan_watchlist(self, symbols: Optional[List[str]] = None) -> List[BTSTSignal]:
-        """Scan watchlist and return all signals."""
+        """Scan watchlist and return all signals.
+
+        Uses parallel fetching:
+        1. Bulk OHLCV via yf.download() — one HTTP call for all symbols
+        2. Parallel ticker.info + earnings + delivery via ThreadPoolExecutor
+        3. Sequential scoring (CPU-bound, no IO)
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
         if symbols is None:
             symbols = self.client.get_default_watchlist()
 
         regime = self.get_market_regime()
 
+        # Normalise to .NS suffix
+        ns_symbols = [
+            s if s.endswith((".NS", ".BO")) or s.startswith("^") else f"{s}.NS"
+            for s in symbols
+        ]
+
+        # 1. Bulk OHLCV — single HTTP call for all symbols
+        bulk_history = self.client.stock_fetcher.fetch_ohlcv_bulk(ns_symbols, period="3mo")
+
+        # 2. Parallel fetch: stock info + earnings date + delivery % per symbol
+        def _fetch_metadata(sym):
+            stock = self.client.fetch_stock(sym)
+            earnings = self.client.fetch_earnings_date(sym)
+            delivery = self.delivery_fetcher.get_delivery_percent(sym)
+            return sym, stock, earnings, delivery
+
+        metadata: dict = {}
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            futures = {executor.submit(_fetch_metadata, sym): sym for sym in ns_symbols}
+            for future in as_completed(futures):
+                try:
+                    sym, stock, earnings, delivery = future.result()
+                    metadata[sym] = (stock, earnings, delivery)
+                except Exception as e:
+                    logger.warning(f"Metadata fetch error: {e}")
+
+        # 3. Score each symbol sequentially (pure CPU, no IO)
         signals = []
-        for symbol in symbols:
-            signal = self.scan_stock(symbol)
-            if signal:
-                signal.market_regime = regime
-                signals.append(signal)
+        for sym in ns_symbols:
+            history = bulk_history.get(sym)
+            meta = metadata.get(sym)
+
+            if not meta or history is None or history.empty:
+                continue
+
+            stock, earnings_date, delivery_pct = meta
+            if not stock:
+                continue
+
+            if delivery_pct is None:
+                clean = sym.replace(".NS", "").replace(".BO", "")
+                if clean not in self.delivery_unavailable_symbols:
+                    self.delivery_unavailable_symbols.append(clean)
+
+            sig = self._best_tier_signal(stock, history, delivery_pct, earnings_date, self.holding_days)
+            if sig:
+                sig.market_regime = regime
+                signals.append(sig)
 
         signals.sort(key=lambda x: x.confidence, reverse=True)
         return signals

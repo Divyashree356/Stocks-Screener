@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 CACHE_MINUTES = 60
 
 # Maps yfinance `sector` field → NSE sector index ticker
+# Used as fallback when industry-level mapping is not found
 SECTOR_INDEX_MAP = {
     "Financial Services":       "^NSEBANK",
     "Banking":                  "^NSEBANK",
@@ -32,6 +33,61 @@ SECTOR_INDEX_MAP = {
     "Industrials":              "^CNXINFRA",
 }
 
+# Maps yfinance `industry` field → NSE sector index ticker
+# None = no matching NSE index, fall back to Nifty 50
+# Takes priority over SECTOR_INDEX_MAP when present
+INDUSTRY_INDEX_MAP = {
+    # Financials
+    "Banks - Regional":                     "^NSEBANK",
+    "Banks - Diversified":                  "^NSEBANK",
+    "Insurance - Life":                     "^NSEBANK",
+    "Insurance - Diversified":              "^NSEBANK",
+    # IT
+    "Information Technology Services":      "^CNXIT",
+    "Software - Application":               "^CNXIT",
+    "Software - Infrastructure":            "^CNXIT",
+    # Pharma
+    "Drug Manufacturers - General":         "^CNXPHARMA",
+    "Pharmaceutical Retailers":             "^CNXPHARMA",
+    "Biotechnology":                        "^CNXPHARMA",
+    # Auto
+    "Auto Manufacturers":                   "^CNXAUTO",
+    "Auto Parts":                           "^CNXAUTO",
+    "Recreational Vehicles":                "^CNXAUTO",
+    # FMCG / Consumer
+    "Household & Personal Products":        "^CNXFMCG",
+    "Packaged Foods":                       "^CNXFMCG",
+    "Beverages - Non-Alcoholic":            "^CNXFMCG",
+    "Tobacco":                              "^CNXFMCG",
+    "Discount Stores":                      "^CNXFMCG",
+    # Metals
+    "Steel":                                "^CNXMETAL",
+    "Aluminum":                             "^CNXMETAL",
+    "Copper":                               "^CNXMETAL",
+    "Other Industrial Metals & Mining":     "^CNXMETAL",
+    # Energy
+    "Oil & Gas Refining & Marketing":       "^CNXENERGY",
+    "Oil & Gas Integrated":                 "^CNXENERGY",
+    "Oil & Gas E&P":                        "^CNXENERGY",
+    # Realty
+    "Real Estate - Diversified":            "^CNXREALTY",
+    "Real Estate - Development":            "^CNXREALTY",
+    # Media
+    "Entertainment":                        "^CNXMEDIA",
+    "Broadcasting":                         "^CNXMEDIA",
+    # Infra
+    "Engineering & Construction":           "^CNXINFRA",
+    "Infrastructure Operations":            "^CNXINFRA",
+    # No matching NSE index — fall back to Nifty 50
+    "Specialty Chemicals":                  None,
+    "Internet Retail":                      None,
+    "Airlines":                             None,
+    "Telecom Services":                     None,
+    "Conglomerates":                        None,
+    "Rental & Leasing Services":            None,
+    "Staffing & Employment Services":       None,
+}
+
 # Penalty / bonus values
 PENALTY_WEAK_SECTOR    = 5    # sector below SMA20
 BONUS_STRONG_SECTOR    = 3    # sector > SMA20 and > SMA50
@@ -49,16 +105,21 @@ class SectorStrength:
         # cache: {ticker: (datetime, trend_str)}
         self._cache: dict[str, tuple[datetime, str]] = {}
 
-    def get_adjustment(self, sector: Optional[str]) -> tuple[int, Optional[str]]:
-        """Return (confidence_adjustment, reasoning) for a given yfinance sector string.
+    def get_adjustment(self, sector: Optional[str], industry: Optional[str] = None) -> tuple[int, Optional[str]]:
+        """Return (confidence_adjustment, reasoning) for a given yfinance sector/industry string.
 
         Positive value = bonus, negative = penalty.
         Returns (0, None) if sector unknown or data unavailable.
+        Industry takes priority over sector when present.
         """
-        if not sector:
+        # Industry-level lookup first (more specific); None = no NSE index → no adjustment
+        if industry and industry in INDUSTRY_INDEX_MAP:
+            ticker = INDUSTRY_INDEX_MAP[industry]
+        elif sector:
+            ticker = SECTOR_INDEX_MAP.get(sector)
+        else:
             return 0, None
 
-        ticker = SECTOR_INDEX_MAP.get(sector)
         if not ticker:
             return 0, None
 

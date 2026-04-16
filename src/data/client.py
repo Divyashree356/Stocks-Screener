@@ -67,8 +67,7 @@ class StockClient:
                 ticker = yf.Ticker(symbol)
                 ticker_data = {
                     "info": ticker.info,
-                    "history": ticker.history(period=period),
-                    "fast_info": ticker.fast_info
+                    "fast_info": ticker.fast_info,
                 }
                 self._set_cache(cache_key, ticker_data)
             except Exception as e:

@@ -1,0 +1,210 @@
+"""Shared helper functions for CLI."""
+
+from typing import Optional
+
+from rich.table import Table
+from rich import box
+
+from src.storage.profile import UserProfile
+from ._group import console
+
+
+def check_setup() -> bool:
+    """Check if user has completed setup."""
+    profile = UserProfile()
+    if not profile.is_setup():
+        console.print("\n[yellow]💡 First time? Run setup to configure your capital:[/yellow]")
+        console.print("   python main.py setup\n")
+        return False
+    return True
+
+
+def _print_regime_header(regime: dict, min_confidence: int, upcoming_events: list = None):
+    """Print market regime context header before signals table."""
+    regime_name = regime.get("regime", "unknown").upper()
+    nifty_price = regime.get("nifty_price", 0)
+    adx = regime.get("adx", 0)
+    adjustment = regime.get("confidence_adjustment", 0)
+    effective_threshold = min_confidence + adjustment
+
+    color = {"BULL": "green", "BEAR": "red", "SIDEWAYS": "yellow"}.get(regime_name, "dim")
+    nifty_str = f"{nifty_price:,.2f}" if nifty_price > 0 else "N/A"
+    adx_str = f"{adx:.1f}" if adx > 0 else "N/A"
+
+    threshold_part = f"  threshold: {effective_threshold}" if adjustment != 0 else f"  threshold: {min_confidence}"
+
+    pcr = regime.get("pcr")
+    pcr_adj = regime.get("pcr_adjustment", 0)
+    pcr_part = ""
+    if pcr is not None:
+        pcr_color = "green" if pcr_adj < 0 else "red" if pcr_adj > 0 else "dim"
+        pcr_part = f"  |  PCR: [{pcr_color}]{pcr:.2f}[/{pcr_color}]"
+
+    console.print(f"\n[{color}]Market: {regime_name}[/]  |  Nifty: {nifty_str}  |  ADX: {adx_str}{threshold_part}{pcr_part}")
+
+    if upcoming_events:
+        for event in upcoming_events:
+            console.print(f"[yellow]  {event['warning']}[/yellow]")
+
+    console.print()
+
+
+def _display_signals_table(signals, position_data=None, effective_threshold=None, is_bear_market=False, min_confidence=None):
+    """Display signals in a formatted table."""
+    if signals:
+        holding_days = signals[0].suggested_holding_days or signals[0].holding_period_days
+        if is_bear_market:
+            title = f"Watch List — Bear Market ({holding_days}d)"
+        elif holding_days == 1:
+            title = "BTST Signals"
+        else:
+            title = f"Signals ({holding_days}d)"
+    else:
+        title = "Signals"
+    
+    table = Table(title=title, box=box.ROUNDED)
+    
+    table.add_column("Symbol", style="cyan", no_wrap=True)
+    table.add_column("Signal", style="bold")
+    table.add_column("Conf", justify="right")
+    table.add_column("Price", justify="right")
+    table.add_column("Del%", justify="right")
+    table.add_column("Target%", justify="right")
+    table.add_column("SL%", justify="right")
+    table.add_column("R:R", justify="right")
+    table.add_column("Hold", justify="center")
+    
+    # Add position sizing columns if capital provided
+    if position_data:
+        table.add_column("Position ₹", justify="right")
+        table.add_column("Shares", justify="right")
+        table.add_column("Hard SL", justify="right")
+        table.add_column("Max Loss", justify="right")
+        table.add_column("1st Target", justify="right")
+    
+    for signal in signals:
+        if signal.signal_type == "BUY":
+            display_signal = "[green]BUY[/green]"
+        elif signal.signal_type == "AVOID":
+            display_signal = "[red]AVOID[/red]"
+        else:
+            display_signal = "[dim]HOLD[/dim]"
+        
+        # Delivery % display
+        if signal.delivery_available and signal.delivery_percent is not None:
+            del_pct = f"{signal.delivery_percent:.1f}%"
+            if signal.delivery_percent >= 60:
+                del_display = f"[green]{del_pct}[/green]"
+            elif signal.delivery_percent >= 40:
+                del_display = f"[yellow]{del_pct}[/yellow]"
+            else:
+                del_display = f"[red]{del_pct}[/red]"
+        else:
+            del_display = "[dim]N/A[/dim]"
+        
+        # Risk-reward display
+        rr_display = f"1:{signal.risk_reward_ratio:.1f}" if signal.risk_reward_ratio else "--"
+        
+        if signal.suggested_entry and signal.suggested_target and signal.suggested_entry > 0:
+            target_pct = (signal.suggested_target - signal.suggested_entry) / signal.suggested_entry * 100
+            sl_pct = (signal.suggested_entry - signal.suggested_stop_loss) / signal.suggested_entry * 100 if signal.suggested_stop_loss else 0
+            target_pct_display = f"[green]+{target_pct:.1f}%[/green]"
+            sl_pct_display = f"[red]-{sl_pct:.1f}%[/red]"
+        else:
+            target_pct_display = "--"
+            sl_pct_display = "--"
+
+        display_symbol = signal.symbol.replace(".NS", "").replace(".BO", "")
+        row = [
+            display_symbol,
+            display_signal,
+            f"{signal.confidence}",
+            f"₹{signal.current_price:.2f}",
+            del_display,
+            target_pct_display,
+            sl_pct_display,
+            rr_display,
+            f"{signal.suggested_holding_days or signal.holding_period_days}d"
+        ]
+        
+        # Add position sizing columns
+        if position_data and signal.symbol in position_data:
+            pos = position_data[signal.symbol]
+            row.extend([
+                f"₹{pos.position_value:,.0f}",
+                str(pos.shares),
+                f"₹{pos.hard_stop_price:,.0f}",
+                f"[red]₹{pos.max_loss_amount:,.0f}[/red]",
+                f"[green]₹{pos.first_target_price:,.0f}[/green]"
+            ])
+        elif position_data:
+            row.extend(["--", "--", "--", "--", "--"])
+        
+        table.add_row(*row)
+    
+    console.print(table)
+
+
+def _display_capital_summary(total_capital: float, position_data: dict):
+    """Display capital deployment summary after position-sized scan."""
+    total_deployed = sum(p.position_value for p in position_data.values())
+    total_max_loss = sum(p.max_loss_amount for p in position_data.values())
+    remaining = total_capital - total_deployed
+    deployed_pct = (total_deployed / total_capital) * 100
+    remaining_pct = 100 - deployed_pct
+    
+    # Format capital display
+    if total_capital >= 10000000:
+        cap_display = f"₹{total_capital / 10000000:.2f} Cr"
+    elif total_capital >= 100000:
+        cap_display = f"₹{total_capital / 100000:.2f}L"
+    else:
+        cap_display = f"₹{total_capital:,.0f}"
+    
+    separator = "━" * 41
+    console.print(f"\n[dim]{separator}[/dim]")
+    console.print(f"[bold]💰 Capital Summary ({cap_display} total)[/bold]")
+    console.print(f"   Signals found:     {len(position_data)} BUY")
+    console.print(f"   Total to deploy:   ₹{total_deployed:,.0f} ({deployed_pct:.1f}%)")
+    console.print(f"   Remaining free:    ₹{remaining:,.0f} ({remaining_pct:.1f}%)")
+    console.print(f"   Max loss if all SL hit: [red]₹{total_max_loss:,.0f}[/red]")
+    console.print(f"[dim]{separator}[/dim]")
+
+
+def _display_add_more_table(add_more: list):
+    """Display ADD MORE table for portfolio scan — (signal, position) pairs."""
+    table = Table(box=box.SIMPLE_HEAVY, show_header=True, header_style="bold")
+    table.add_column("Stock", style="bold")
+    table.add_column("Entry", justify="right")
+    table.add_column("Current", justify="right")
+    table.add_column("P&L", justify="right")
+    table.add_column("Confidence", justify="center")
+    table.add_column("Target", justify="right")
+    table.add_column("Stop", justify="right")
+    table.add_column("Holding", justify="center")
+
+    for signal, pos in add_more:
+        pnl_pct = ((signal.current_price - pos.entry_price) / pos.entry_price) * 100
+        pnl_display = f"[green]+{pnl_pct:.1f}%[/green]"
+
+        target = f"₹{signal.suggested_target:.0f}" if signal.suggested_target else "--"
+        stop = f"₹{signal.suggested_stop_loss:.0f}" if signal.suggested_stop_loss else "--"
+
+        conf_color = "green" if signal.confidence >= 80 else "yellow"
+        conf_display = f"[{conf_color}]{signal.confidence}[/{conf_color}]"
+
+        symbol = signal.symbol.replace(".NS", "").replace(".BO", "")
+        holding = f"{signal.holding_period_days}d"
+
+        table.add_row(
+            symbol,
+            f"₹{pos.entry_price:.0f}",
+            f"₹{signal.current_price:.0f}",
+            pnl_display,
+            conf_display,
+            target,
+            stop,
+            holding,
+        )
+
+    console.print(table)

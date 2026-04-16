@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "context7": {
+      "env": {
+        "CONTEXT7_MAX_TOKENS": "5000"
+      }
+    }
+  }
+}

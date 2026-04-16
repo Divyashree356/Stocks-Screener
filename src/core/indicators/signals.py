@@ -59,6 +59,18 @@ def get_dynamic_target(
     atr = atr_series.iloc[-1]
     current_price = historical_df["Close"].iloc[-1]
 
+    if pd.isna(current_price) or current_price == 0:
+        return {
+            "target_pct": 2.0,
+            "stop_loss_pct": 1.5,
+            "entry": 0,
+            "target_price": 0,
+            "stop_loss_price": 0,
+            "atr": 0,
+            "daily_move_pct": 0,
+            "risk_reward": 1.33,
+        }
+
     if atr is None or pd.isna(atr) or atr == 0:
         logger.debug(f"ATR unavailable, using 1.5% fallback")
         daily_move_pct = 1.5
@@ -154,7 +166,10 @@ def calculate_trailing_stop(
         return {"trailing_stop_price": 0, "recent_high": 0, "atr": 0, "distance_pct": 0}
 
     atr_series = calculate_atr(df["High"], df["Low"], df["Close"], period=atr_period)
-    atr = float(atr_series.iloc[-1])
+    atr_raw = atr_series.iloc[-1]
+    if pd.isna(atr_raw) or atr_raw == 0:
+        return {"trailing_stop_price": 0, "recent_high": 0, "atr": 0, "distance_pct": 0}
+    atr = float(atr_raw)
     recent_high = float(df["High"].iloc[-5:].max())
     current_price = float(df["Close"].iloc[-1])
 
