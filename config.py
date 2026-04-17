@@ -7,6 +7,7 @@ load_dotenv()
 
 # Screener Settings
 MIN_CONFIDENCE_THRESHOLD = int(os.getenv("MIN_CONFIDENCE_THRESHOLD", "75"))
+MIN_CONFIDENCE_BULL = int(os.getenv("MIN_CONFIDENCE_BULL", "65"))  # lower threshold in confirmed bull (ADX>25 + above EMA50&200)
 
 # Holding Period Settings (in days)
 DEFAULT_HOLDING_PERIOD = int(os.getenv("DEFAULT_HOLDING_PERIOD", "30"))  # 1 = BTST, 2-30 = short term

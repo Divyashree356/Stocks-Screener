@@ -38,6 +38,8 @@ def get_dynamic_target(
     max_stop_loss_midsmall_cap: float = 5.0,
 ) -> dict:
     """Calculate dynamic target and stop loss based on stock's own ATR."""
+    # Drop NaN rows from tail (e.g. weekend/holiday partial candles from yfinance)
+    historical_df = historical_df.dropna(subset=["Close", "Low", "High"])
     if historical_df.empty or len(historical_df) < atr_period + 1:
         return {
             "target_pct": 2.0,
@@ -115,14 +117,15 @@ def get_dynamic_target(
     #
     # Multi-day: ATR-based SL with a floor of 0.8× ATR so the SL is never
     # tighter than normal daily noise (prevents premature stop-outs).
-    if holding_days <= 1:
+    if holding_days <= 5:
         day_low = float(historical_df["Low"].iloc[-1])
         sl_from_low_pct = max((current_price - day_low) / current_price * 100, 0.0)
-        stop_loss_pct = sl_from_low_pct + 0.3          # 0.3% buffer below day's low
-        stop_loss_pct = max(stop_loss_pct, 0.5)        # floor: never tighter than 0.5%
-        stop_loss_pct = min(stop_loss_pct, 5.0)        # cap: never wider than 5%
-        # Target = SL × desired R:R (1.5) — ensures each stock has a different target
-        target_pct = min(stop_loss_pct * 1.5, max_target)
+        buffer = 0.3 * min(holding_days, 2)            # scales with gap risk: 0.3 (1d) → 0.6 (2d+)
+        stop_loss_pct = sl_from_low_pct + buffer
+        stop_loss_pct = max(stop_loss_pct, 1.0)        # floor: never tighter than 1.0%
+        stop_loss_pct = min(stop_loss_pct, 3.5)        # cap: never wider than 3.5%
+        # Target = SL × 2.0 — R:R = 2.0, clears MIN_RISK_REWARD = 1.8
+        target_pct = min(stop_loss_pct * 2.0, max_target)
     else:
         target_pct = daily_move_pct * holding_days * multiplier_per_day
         target_pct = min(target_pct, max_target)

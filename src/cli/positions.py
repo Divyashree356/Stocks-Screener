@@ -847,6 +847,12 @@ def position_add(symbol: str, entry_price: float, shares: int, sl: float, target
     except Exception:
         pass  # scores remain None — not critical
 
+    try:
+        from src.analysis.market_regime import RegimeDetector
+        regime_at_entry = RegimeDetector().get_regime().get("regime", "unknown")
+    except Exception:
+        regime_at_entry = "unknown"
+
     pos = tracker.open_position(
         symbol=symbol,
         entry_price=entry_price,
@@ -855,6 +861,7 @@ def position_add(symbol: str, entry_price: float, shares: int, sl: float, target
         first_target=t1,
         second_target=t2,
         confidence=confidence,
+        regime=regime_at_entry,
         volume_score=v_score,
         momentum_score=m_score,
         technical_score=t_score,
@@ -1491,4 +1498,86 @@ def portfolio_delete(name: str):
     filepath.unlink()
     console.print(f"[green]Portfolio '{name}' deleted.[/green]")
 
-    console.print(table)
+
+@cli.command(name="backfill-scores")
+@click.option('--portfolio', '-p', default='paper', help='Portfolio name (default: paper)')
+@click.option('--all-positions', is_flag=True, default=False, help='Backfill closed positions too')
+def backfill_scores(portfolio: str, all_positions: bool):
+    """Backfill missing component scores using historical data at entry date.
+
+    Fetches OHLCV data ending on each position's entry date and re-runs
+    the scoring engine to reconstruct volume/momentum/technical/pattern scores.
+
+    Example:
+      btst backfill-scores
+      btst backfill-scores --portfolio divyashree-zerodha
+    """
+    import yfinance as yf
+    from src.core.screener import BTSTScreener
+    from src.core.models import Stock
+
+    tracker = PositionTracker(portfolio=portfolio)
+    positions = tracker.get_open_positions()
+    if all_positions:
+        positions += tracker.get_closed_positions()
+
+    targets = [p for p in positions if p.volume_score is None]
+    if not targets:
+        console.print("[green]All positions already have component scores.[/green]")
+        return
+
+    console.print(f"Backfilling scores for {len(targets)} position(s)...\n")
+    screener = BTSTScreener()
+    updated = 0
+
+    for pos in targets:
+        sym = pos.symbol
+        entry = pos.entry_date
+        end_dt = entry + timedelta(days=1)
+        start_dt = end_dt - timedelta(days=120)
+
+        try:
+            ticker = yf.Ticker(sym)
+            df = ticker.history(start=start_dt.isoformat(), end=end_dt.isoformat(), interval="1d")
+            if df.empty or len(df) < 15:
+                console.print(f"  [yellow]{sym.replace('.NS','')} — not enough history, skip[/yellow]")
+                continue
+
+            stock = screener.client.fetch_stock(sym)
+            if not stock:
+                stock = Stock(
+                    symbol=sym,
+                    name=sym.replace(".NS", ""),
+                    current_price=pos.entry_price,
+                    volume=int(df["Volume"].iloc[-1]),
+                    market_cap=0,
+                )
+
+            sig = screener.calculate_signal_from_df(
+                sym, df, holding_days=5, stock=stock,
+                _delivery_prefetched=True, delivery_pct=None,
+                _earnings_prefetched=True, earnings_date=None,
+            )
+            if not sig:
+                console.print(f"  [yellow]{sym.replace('.NS','')} — no signal generated, skip[/yellow]")
+                continue
+
+            pos.volume_score = sig.volume_score
+            pos.momentum_score = sig.momentum_score
+            pos.technical_score = sig.technical_score
+            pos.pattern_score = sig.pattern_score
+            updated += 1
+            console.print(
+                f"  [green]✓[/green] {sym.replace('.NS',''):12} "
+                f"V:{sig.volume_score:2}/35  M:{sig.momentum_score:2}/25  "
+                f"T:{sig.technical_score:2}/28  P:{sig.pattern_score:2}/12  "
+                f"conf:{sig.confidence}"
+            )
+        except Exception as e:
+            console.print(f"  [red]{sym.replace('.NS','')} — error: {e}[/red]")
+
+    if updated:
+        tracker._save()
+        console.print(f"\n[green]Updated {updated}/{len(targets)} positions.[/green]")
+    else:
+        console.print("\n[yellow]No positions updated.[/yellow]")

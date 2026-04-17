@@ -35,7 +35,8 @@ from ._helpers import _print_regime_header, _display_signals_table, _display_cap
 @click.option('--exact-days', 'exact_days', is_flag=True, help='Use exactly the specified holding days (disables smart-days)')
 @click.option('--top', 'top_n', default=5, type=int, help='Max results to show (default: 5)')
 @click.option('--portfolio', '-p', default=None, help='Scan all open positions in a portfolio (e.g. divyashree-zerodha)')
-def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], file: Optional[str], use_watchlist: bool, list_name: Optional[str], min_confidence: int, holding_days: Optional[int], export: Optional[str], export_format: str, capital: Optional[float], fresh: bool, exact_days: bool, top_n: int, portfolio: Optional[str]):
+@click.option('--mode', '-m', default='btst', type=click.Choice(['btst', 'swing', 'long']), help='Scan mode: btst (1-5d), swing (7-15d), long (20-30d)')
+def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], file: Optional[str], use_watchlist: bool, list_name: Optional[str], min_confidence: int, holding_days: Optional[int], export: Optional[str], export_format: str, capital: Optional[float], fresh: bool, exact_days: bool, top_n: int, portfolio: Optional[str], mode: str):
     utils.print_banner()
 
     # Get effective capital from flag or profile
@@ -151,8 +152,12 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
             strategy = f"Short swing ({holding_days}d)"
         else:
             strategy = f"Hold {holding_days}d"
+    elif mode == "swing":
+        strategy = "Swing (7-15d)"
+    elif mode == "long":
+        strategy = "Long (20-30d)"
     else:
-        strategy = "Smart Days"
+        strategy = "BTST (1-5d)"
     
     # Determine if we're using multiple indices for display
     index_count = 0
@@ -170,7 +175,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     else:
         console.print(f"[blue]{source_label} | {strategy} | {len(symbol_list)} stocks[/blue]\n")
     
-    screener = BTSTScreener(holding_days=holding_days or config.DEFAULT_HOLDING_PERIOD)
+    screener = BTSTScreener(holding_days=holding_days or config.DEFAULT_HOLDING_PERIOD, mode=mode)
 
     # Get market regime for display
     regime = screener.get_market_regime()
@@ -181,6 +186,16 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 
     # Display market regime header with events
     _print_regime_header(regime, min_confidence, upcoming_events)
+
+    # ── Sideways block — momentum signals fail in range-bound markets ─────────
+    if regime.get("regime") == "sideways":
+        console.print(
+            "\n[yellow]Market is sideways — no signals generated.[/yellow]\n"
+            "[dim]Nifty is range-bound (price between EMA50 & EMA200 or ADX < 25).\n"
+            "Momentum signals in sideways markets have 27-33% win rate — worse than random.\n"
+            "Wait for a confirmed trend before scanning.[/dim]\n"
+        )
+        return
 
     # ── Fetch all data in parallel, then score sequentially ──────────────────
     from concurrent.futures import ThreadPoolExecutor, as_completed

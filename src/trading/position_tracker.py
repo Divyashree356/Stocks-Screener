@@ -188,26 +188,40 @@ class PositionTracker:
             pos.pyramid_triggered = True
             pos.pyramid_date = date.today()
 
-        # ── Exit conditions (priority order) ──
-        # 1. Hard stop loss hit
-        if current_price <= pos.hard_stop_price:
-            reason = "breakeven stop" if pos.sl_at_breakeven else "hard stop loss"
-            self.close_position(pos.id, current_price, reason)
-            return
-
-        # 2. Trailing stop hit (if active)
+        # ── Trailing stop hit (clear signal — price gave back all gains) ──
         if pos.trailing_stop_active and current_price <= pos.trailing_stop_price:
-            self.close_position(pos.id, current_price, "trailing_stop")
+            pos.action = "EXIT"
+            pos.action_reason = f"Trailing stop hit ₹{current_price:.2f} — close manually"
             return
 
-        # 3. Second target hit (+8%)
+        # ── Target 2 hit ──
         if current_price >= pos.second_target_price:
-            self.close_position(pos.id, current_price, "second_target")
+            pos.action = "TAKE PROFIT"
+            pos.action_reason = f"Target 2 reached ₹{current_price:.2f} — consider booking profit"
             return
 
-        # 4. Time expiry (30 days)
+        # ── Time expiry ──
         if pos.days_remaining <= 0:
-            self.close_position(pos.id, current_price, "time_expiry")
+            pos.action = "REVIEW"
+            pos.action_reason = f"30-day window expired — reassess or close manually"
+            return
+
+        # ── Price vs stop — buffer-aware ──
+        # Hard stop: 0.5% buffer before EXIT fires (small noise below stop = WATCH not EXIT)
+        # Breakeven stop: 1.0% buffer — SL moved to entry as protection, not as thesis signal
+        buffer_pct = 1.0 if pos.sl_at_breakeven else 0.5
+        stop_exit_price = pos.hard_stop_price * (1 - buffer_pct / 100)
+
+        if current_price <= stop_exit_price:
+            label = "Breakeven SL" if pos.sl_at_breakeven else "Hard SL"
+            pos.action = "EXIT"
+            pos.action_reason = f"{label} clearly broken ₹{current_price:.2f} (stop ₹{pos.hard_stop_price:.0f}) — close manually"
+            return
+
+        if current_price <= pos.hard_stop_price:
+            label = "breakeven" if pos.sl_at_breakeven else "stop zone"
+            pos.action = "WATCH"
+            pos.action_reason = f"Near {label} ₹{pos.hard_stop_price:.0f} — monitor closely"
             return
 
         # ── Still open — set daily action ──
@@ -220,18 +234,17 @@ class PositionTracker:
         elif pos.current_pnl_pct >= 0:
             pos.action = "HOLD"
             pos.action_reason = f"Up {pos.current_pnl_pct:+.1f}% — {'SL at breakeven' if pos.sl_at_breakeven else 'SL at ₹' + f'{pos.hard_stop_price:.0f}'}"
-        elif pos.current_pnl_pct > -2.0:
+        elif pos.current_pnl_pct > -1.5:
             pos.action = "HOLD"
             pos.action_reason = f"Down {pos.current_pnl_pct:.1f}% — within noise, SL at ₹{pos.hard_stop_price:.0f}"
         elif pos.days_remaining >= 15:
-            # Check reversal signals
             reversal = detect_reversal_signal(df)
             if reversal["reversal_detected"] and reversal["reversal_type"] == "bullish":
                 pos.action = "AVERAGE"
                 pos.action_reason = f"Down {pos.current_pnl_pct:.1f}% but bullish reversal signals — consider averaging"
             else:
-                pos.action = "HOLD"
-                pos.action_reason = f"Down {pos.current_pnl_pct:.1f}% — {pos.days_remaining}d remaining, holding for recovery"
+                pos.action = "WATCH"
+                pos.action_reason = f"Down {pos.current_pnl_pct:.1f}% — {pos.days_remaining}d remaining, monitor for reversal"
         else:
             pos.action = "EXIT"
             pos.action_reason = f"Down {pos.current_pnl_pct:.1f}% with only {pos.days_remaining}d left — consider exiting"

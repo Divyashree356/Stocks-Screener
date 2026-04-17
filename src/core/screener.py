@@ -30,10 +30,11 @@ logger = logging.getLogger(__name__)
 class BTSTScreener:
     """Stock screening engine with variable holding periods."""
 
-    def __init__(self, holding_days: int = None, period: str = "15d"):
+    def __init__(self, holding_days: int = None, period: str = "15d", mode: str = "btst"):
         self.client = StockClient()
         self.holding_days = holding_days or config.DEFAULT_HOLDING_PERIOD
         self.period = period
+        self.mode = mode
         self.delivery_fetcher = DeliveryFetcher()
         self.regime_detector = RegimeDetector()
         self.breadth_calculator = MarketBreadth()
@@ -42,6 +43,13 @@ class BTSTScreener:
         self.delivery_unavailable_symbols: list[str] = []
         # Store current market regime
         self.current_regime: dict = None
+        # Mode-specific smart tiers (override class-level default)
+        if mode == "swing":
+            self._smart_tiers = [7, 10, 15]
+        elif mode == "long":
+            self._smart_tiers = [20, 25, 30]
+        else:  # btst (default)
+            self._smart_tiers = [1, 3, 5]
 
     def set_holding_period(self, days: int):
         """Set the target holding period in days."""
@@ -172,8 +180,8 @@ class BTSTScreener:
                 threshold = config.MIN_CONFIDENCE_THRESHOLD + bear_adj
             elif regime_name == "sideways":
                 threshold = config.MIN_CONFIDENCE_THRESHOLD + sideways_adj
-            else:
-                threshold = config.MIN_CONFIDENCE_THRESHOLD
+            else:  # bull
+                threshold = config.MIN_CONFIDENCE_BULL
 
             proximity = sig.confidence / threshold
             rr = sig.risk_reward_ratio or 0
@@ -416,8 +424,8 @@ class BTSTScreener:
             effective_threshold = config.MIN_CONFIDENCE_THRESHOLD + bear_adj
         elif regime_name == "sideways":
             effective_threshold = config.MIN_CONFIDENCE_THRESHOLD + sideways_adj
-        else:
-            effective_threshold = config.MIN_CONFIDENCE_THRESHOLD
+        else:  # bull
+            effective_threshold = config.MIN_CONFIDENCE_BULL
 
         # Delivery normalization: only in bull market.
         # In bear/sideways the regime filter is already the main gate — scaling it down

@@ -1,6 +1,20 @@
 # BTST Screener — TODO
 
-Last updated: 2026-04-16
+Last updated: 2026-04-17
+
+---
+
+## Signal Quality Fixes (backtest-driven, priority order)
+
+Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
+
+- [x] **Block signals in sideways regime** — sideways win rate 27-33% (worse than random). Scan now returns early with clear message in sideways market. `btst analyze` still works (single-stock research). (`src/cli/scanning.py`)
+
+- [ ] 🔴 **Cap holding period at 5 days** — mid-tier (6-15d) win rate 33-44% (below random). Mean reversion kicks in after day 5. Quick exits (1-5d) = 67-70% win rate. Remove mid-tier from smart-days selection. Max holding = 5 days for BTST mode. (`src/core/screener.py`, `config.py`)
+
+- [ ] 🟡 **Lower threshold to 65 in bull regime** — backtest shows 60-70 confidence band works (52-54% win rate), 75 over-filters. Most real setups score 60-70. Only lower in confirmed bull (ADX > 25 + price above EMA50 & EMA200). Sideways stays blocked (task above). (`src/core/screener.py`, `config.py`)
+
+- [ ] 🟡 **R:R improvement** — 54% win rate needs R:R ≥ 1.3 to be net positive. Currently R:R = 0.56-0.86. Investigate: tighter SL placement or wider targets. Do after above 3 are done and re-backtest confirms win rate improvement.
 
 ---
 
@@ -17,6 +31,8 @@ Last updated: 2026-04-16
 ---
 
 ## To Discuss Before Changing
+
+- [x] **Backfill component scores for early positions** — added `btst backfill-scores` command; fetches historical OHLCV at entry date, re-runs scoring engine. All 5 positions (TITAN/HDFCLIFE/WIPRO/LT/PERSISTENT) backfilled. New positions capture scores automatically at `position-add` time.
 
 - [x] **Momentum bonuses unreachable for ideal setups** — replaced fixed % brackets with ATR-normalized scoring (`move_ratio = change% / ATR%`). Sweet spot 1–1.5x ATR = 70% of max; >2x ATR penalized (gap-fill risk). Bonuses (20d high, momentum indicator) now reachable across the full range.
 
@@ -89,7 +105,6 @@ Each item below is a hypothesis. Pick it only if outcome data confirms the patte
 # does todo list go away if we close claude
 # simplify addition of stocks to watchlist
 # add stop loss
-# btst scan --index nifty50 --top 3 this command is taking much time then expected   
 # hwo does accuracy tracker works currenlty
 # if we are adding anything to buy, can we also do an fundamental analysis of that stock s
 # do not auto exit any stocks
