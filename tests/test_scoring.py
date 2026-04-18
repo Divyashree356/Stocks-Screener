@@ -598,6 +598,7 @@ class TestBullThreshold:
         s = BTSTScreener.__new__(BTSTScreener)
         s.current_regime = {"regime": regime_name}
         s.delivery_unavailable_symbols = []
+        s.mode = "btst"
         return s
 
     def test_bull_buys_at_65(self):

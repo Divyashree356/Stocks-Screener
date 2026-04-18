@@ -18,9 +18,9 @@ Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
 
 - [x] **Backtest Phase 1** — ran nifty50 + nifty100 6mo. Signal count ✅ (60/112). R:R ✅ nifty100 (1.35). Bull win rate ❌ 51% vs 55% target.
 
-- [ ] 🔴 **Backtest gap — bull win rate 51% vs 55% target** — scoring doesn't differentiate setups well enough. Bear regime signals (clearing threshold 85+) have 0–13% win rate and drag down 80-90 confidence band. Two sub-issues: (1) scoring weights need tuning so high-confidence = genuinely better setup, not just "everything fired"; (2) consider blocking bear regime entirely in backtest (and live scan) since threshold +25 almost blocks it anyway. Phase 2 may improve this by tightening signal conditions — re-run backtest after Phase 2 to see if gap closes. If still below 55% after Phase 2, needs dedicated scoring research (component correlation via `btst outcomes`, weight retuning).
+- [ ] 🔴 **Backtest gap — BTST bull win rate 51% vs 55% target** — Phase 2 did NOT close this gap (swing is separate mode). BTST-specific: scoring doesn't differentiate setups well enough in 80-90 confidence band. Needs dedicated scoring research via `btst outcomes` component correlation after 20-30 logged trades. *(Revisit after Phase 3 or with outcome data.)*
 
-- [ ] 🟡 **Phase 2 — Swing mode signal logic** — *(after Phase 1 backtest passes)*. New scoring weights: Technical 40%, Momentum 25%, Volume 20%, Pattern 15%. Entry: EMA20 pullback within EMA50 uptrend, MACD histogram positive, RSI 40-50. Threshold 65 in bull. New file: `src/core/scoring_swing.py`, routed by mode in `screener.py`.
+- [x] **Phase 2 — Swing mode signal logic** — Backtest passed: 61.4% win rate (target >55%) ✅, R:R 1.23 ✅, 57 signals ✅. Weights: T=40%, M=25%, V=20%, P=15%. Threshold `MIN_CONFIDENCE_SWING=70` (backtest-confirmed). Entry: EMA20 pullback within EMA50 uptrend, MACD histogram positive, RSI21 40-50. `src/core/scoring_swing.py` + routed in `screener.py` + `backtester.py`. (`btst scan/analyze/backtest --mode swing`)
 
 - [ ] 🟡 **Phase 3 — Long mode signal logic** — *(after Phase 2 backtest)*. New scoring weights: Technical 35%, Fundamentals 30%, Momentum 20%, Volume 15%. Entry: breakout above SMA200 or 52w high, ADX >30, RSI 50-70. Threshold 70 in bull only. New file: `src/core/scoring_long.py`.
 
