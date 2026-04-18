@@ -31,6 +31,9 @@ import config
 # = 17 + 10 + 25 + 28 + 12 = 92  (live max = 100 with delivery)
 _BACKTEST_MAX_SCORE = (config.VOLUME_WEIGHT // 2) + 10 + config.MOMENTUM_WEIGHT + config.TECHNICAL_WEIGHT + config.PATTERN_WEIGHT
 
+# Long mode: fundamentals unavailable historically → max = V + M + T only (no fundamentals 30pts)
+_LONG_BACKTEST_MAX_SCORE = config.LONG_VOLUME_WEIGHT + config.LONG_MOMENTUM_WEIGHT + config.LONG_TECHNICAL_WEIGHT
+
 # Nifty 50 ticker for regime detection from historical data
 NIFTY_TICKER = "^NSEI"
 
@@ -387,7 +390,6 @@ class BacktestRunner:
                 calculate_swing_technical_score,
                 calculate_swing_pattern_score,
             )
-            # Swing: delivery always None in backtest; max=100 (spike 10 + accum 10 = 20 = SWING_VOLUME_WEIGHT)
             volume_score, _, _ = calculate_swing_volume_score(stock, latest, df, delivery_pct=None)
             momentum_score = calculate_swing_momentum_score(stock, latest, df)
             technical_score = calculate_swing_technical_score(latest, support, resistance, period_rsi, df=df)
@@ -397,6 +399,19 @@ class BacktestRunner:
             raw_confidence = volume_score + momentum_score + technical_score + pattern_score
             # No normalisation — swing max = 100 even without delivery
             confidence = min(raw_confidence, 100)
+        elif self.mode == "long":
+            from src.core.scoring_long import (
+                calculate_long_volume_score,
+                calculate_long_momentum_score,
+                calculate_long_technical_score,
+            )
+            volume_score = calculate_long_volume_score(stock, latest, df)
+            momentum_score = calculate_long_momentum_score(stock, latest, df, period_rsi)
+            technical_score = calculate_long_technical_score(latest, df)
+            pattern_score = 0
+            raw_confidence = volume_score + momentum_score + technical_score
+            # Normalize to 0-100: fundamentals unavailable in backtest, max = V+M+T = 70
+            confidence = min(round(raw_confidence * 100 / _LONG_BACKTEST_MAX_SCORE), 100) if _LONG_BACKTEST_MAX_SCORE > 0 else 0
         else:
             # === 1. Volume (spike + accumulation; delivery always 0 in backtest) ===
             vol_spike_score = calculate_volume_spike_score(stock, latest)
@@ -569,11 +584,14 @@ class BacktestRunner:
                 recent_high = day_close
             
             # === EXIT CONDITION 1: Stop loss check ===
-            # Breathing period (swing/long only): first N days use 2× SL to avoid
-            # shakeouts. BTST signals skip breathing — their R:R-calibrated SL is
-            # active from day 1.
-            if use_breathing and i < config.BACKTEST_MIN_HOLD_DAYS:
-                breathing_sl = entry_price * (1 - (config.MAX_STOP_LOSS_LARGE_CAP * 2) / 100)
+            # Breathing period scales with holding period:
+            #   long (>15d): 10 days — 30d holds need more time to breathe
+            #   swing/short (<=15d): 5 days
+            # Scale breathing to half the holding period: 20d→10d, 25d→12d, 30d→15d
+            breathing_days = signal.holding_days // 2 if signal.holding_days > 15 else config.BACKTEST_MIN_HOLD_DAYS
+            _sl_cap = config.MAX_STOP_LOSS_LARGE_CAP_LONG if signal.holding_days > 15 else config.MAX_STOP_LOSS_LARGE_CAP
+            if use_breathing and i < breathing_days:
+                breathing_sl = entry_price * (1 - (_sl_cap * 1.5) / 100)
                 if day_low <= breathing_sl:
                     actual_exit = min(day_open, breathing_sl) if day_open < breathing_sl else breathing_sl
                     signal.outcome = "loss"

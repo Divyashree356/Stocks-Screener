@@ -118,6 +118,12 @@ def backtest(index: str, period: str, holding_days: str, min_confidence: int,
         return
 
     # -- Run backtest mode --
+    # Apply mode-aware defaults when user didn't explicitly set holding days
+    if holding_days == "1":
+        if mode == "swing":
+            holding_days = "7,10,15"
+        elif mode == "long":
+            holding_days = "20,25,30"
     try:
         holding_days_list = [int(d.strip()) for d in holding_days.split(",")]
     except ValueError:

@@ -68,14 +68,21 @@ class BTSTScreener:
         if not stock:
             return None
 
-        # Always fetch 3mo for accurate indicators — "15d" is too short for RSI warmup
-        history = self.client.fetch_history(symbol, period="3mo")
+        # Long mode needs SMA200 — requires 1y of data (200+ candles)
+        fetch_period = "1y" if self.mode == "long" else "3mo"
+        history = self.client.fetch_history(symbol, period=fetch_period)
         if history.empty:
             return None
 
         delivery_pct = self.delivery_fetcher.get_delivery_percent(symbol)
         earnings_date = self.client.fetch_earnings_date(symbol)
-        return self._generate_signal_from_df(stock, history, self.holding_days, delivery_pct, earnings_date)
+
+        fundamentals_result = None
+        if self.mode == "long":
+            from src.analysis.fundamentals_fetcher import fetch_fundamentals
+            fundamentals_result = fetch_fundamentals(symbol)
+
+        return self._generate_signal_from_df(stock, history, self.holding_days, delivery_pct, earnings_date, fundamentals_result)
 
     # Tier representatives for smart-days evaluation
     _SMART_TIERS = [5, 15, 25]
@@ -91,13 +98,15 @@ class BTSTScreener:
         exact_days: bool = False,
         delivery_pct: Optional[float] = None,
         earnings_date=None,
+        fundamentals_result=None,
         _delivery_prefetched: bool = False,
         _earnings_prefetched: bool = False,
+        _fundamentals_prefetched: bool = False,
     ) -> Optional[BTSTSignal]:
         """Generate signal from a pre-fetched DataFrame.
 
-        Pass delivery_pct / earnings_date (with _*_prefetched=True) to skip
-        the per-symbol HTTP calls — used by the bulk scan path.
+        Pass delivery_pct / earnings_date / fundamentals_result (with _*_prefetched=True)
+        to skip per-symbol HTTP calls — used by the bulk scan path.
         """
         if df is None or df.empty:
             return None
@@ -111,6 +120,9 @@ class BTSTScreener:
             delivery_pct = self.delivery_fetcher.get_delivery_percent(symbol)
         if not _earnings_prefetched:
             earnings_date = self.client.fetch_earnings_date(symbol)
+        if self.mode == "long" and not _fundamentals_prefetched:
+            from src.analysis.fundamentals_fetcher import fetch_fundamentals
+            fundamentals_result = fetch_fundamentals(symbol)
 
         if delivery_pct is None:
             clean = symbol.replace(".NS", "").replace(".BO", "")
@@ -118,9 +130,9 @@ class BTSTScreener:
                 self.delivery_unavailable_symbols.append(clean)
 
         if exact_days:
-            return self._generate_signal_from_df(stock, df, holding_days, delivery_pct, earnings_date)
+            return self._generate_signal_from_df(stock, df, holding_days, delivery_pct, earnings_date, fundamentals_result)
 
-        return self._best_tier_signal(stock, df, delivery_pct, earnings_date, holding_days)
+        return self._best_tier_signal(stock, df, delivery_pct, earnings_date, holding_days, fundamentals_result)
 
     def _best_tier_signal(
         self,
@@ -129,6 +141,7 @@ class BTSTScreener:
         delivery_pct: Optional[float],
         earnings_date,
         requested_days: int,
+        fundamentals_result=None,
     ) -> BTSTSignal:
         """Score tier representatives, return the best viable signal.
 
@@ -151,7 +164,7 @@ class BTSTScreener:
 
         candidates = []
         for days in allowed_tiers:
-            sig = self._generate_signal_from_df(stock, df, days, delivery_pct, earnings_date)
+            sig = self._generate_signal_from_df(stock, df, days, delivery_pct, earnings_date, fundamentals_result)
             if sig is None:
                 continue
             # Filter: skip tiers where target is too small to be worth the trade
@@ -161,8 +174,7 @@ class BTSTScreener:
             candidates.append((sig, target_pct))
 
         if not candidates:
-            # Fallback: nothing passed filter, return requested days as-is
-            return self._generate_signal_from_df(stock, df, requested_days, delivery_pct, earnings_date)
+            return self._generate_signal_from_df(stock, df, requested_days, delivery_pct, earnings_date, fundamentals_result)
 
         def _score(item):
             sig, _ = item
@@ -183,6 +195,8 @@ class BTSTScreener:
             else:  # bull
                 if self.mode == "swing":
                     threshold = config.MIN_CONFIDENCE_SWING
+                elif self.mode == "long":
+                    threshold = config.MIN_CONFIDENCE_LONG
                 else:
                     threshold = config.MIN_CONFIDENCE_BULL
 
@@ -201,6 +215,7 @@ class BTSTScreener:
         holding_days: int = 1,
         delivery_pct: Optional[float] = None,
         earnings_date: Optional[date] = None,
+        fundamentals_result=None,
     ) -> BTSTSignal:
         """Generate trading signal from a single DataFrame.
 
@@ -228,6 +243,7 @@ class BTSTScreener:
 
         confidence = 0
         reasoning = []
+        fundamentals_score = None
 
         avg_vol = df['Volume'].rolling(20).mean().iloc[-1]
         is_partial_candle = latest['Volume'] < avg_vol * 0.3 and len(df) > 1
@@ -262,8 +278,32 @@ class BTSTScreener:
                 stock, completed_row, support, resistance, df=completed_df
             )
             confidence += pattern_score
+        elif self.mode == "long":
+            from src.core.scoring_long import (
+                calculate_long_volume_score,
+                calculate_long_momentum_score,
+                calculate_long_technical_score,
+                calculate_long_fundamentals_score,
+            )
+            delivery_available = delivery_pct is not None
+            delivery_score = 0
+            accumulation_score = 0   # included inside calculate_long_volume_score
+            close_pos = 0.0
+            detected_pattern = None
+
+            if not delivery_available:
+                clean = stock.symbol.replace('.NS', '').replace('.BO', '')
+                if clean not in self.delivery_unavailable_symbols:
+                    self.delivery_unavailable_symbols.append(clean)
+
+            volume_score = calculate_long_volume_score(stock, completed_row, df)
+            momentum_score = calculate_long_momentum_score(stock, latest, df, period_rsi)
+            technical_score = calculate_long_technical_score(latest, df)
+            fundamentals_score = calculate_long_fundamentals_score(fundamentals_result)
+            pattern_score = 0   # replaced by fundamentals in long mode
+            confidence += volume_score + momentum_score + technical_score + fundamentals_score
         else:
-            # BTST / long mode: use standard scoring functions
+            # BTST mode: use standard scoring functions
             # 1. Volume Analysis (0-VOLUME_WEIGHT points, split: spike 15 + delivery 15)
             # Use last completed candle for volume and pattern scoring.
             # If the most recent candle has abnormally low volume (< 30% of 20-day avg)
@@ -295,7 +335,10 @@ class BTSTScreener:
             )
             confidence += pattern_score
 
-        # Calculate risk metrics using the SAME df — no re-fetch
+        # Long mode uses wider SL caps — 2.5% is noise-level for 30d holds
+        _sl_large = config.MAX_STOP_LOSS_LARGE_CAP_LONG if self.mode == "long" else config.MAX_STOP_LOSS_LARGE_CAP
+        _sl_midsmall = config.MAX_STOP_LOSS_MIDSMALL_CAP_LONG if self.mode == "long" else config.MAX_STOP_LOSS_MIDSMALL_CAP
+
         risk_metrics = indicators.get_dynamic_target(
             historical_df=df,
             holding_days=holding_days,
@@ -304,8 +347,8 @@ class BTSTScreener:
             max_target_large_cap=config.MAX_TARGET_LARGE_CAP,
             max_target_midsmall_cap=config.MAX_TARGET_MIDSMALL_CAP,
             atr_stop_loss_multiplier=config.ATR_STOP_LOSS_MULTIPLIER,
-            max_stop_loss_large_cap=config.MAX_STOP_LOSS_LARGE_CAP,
-            max_stop_loss_midsmall_cap=config.MAX_STOP_LOSS_MIDSMALL_CAP,
+            max_stop_loss_large_cap=_sl_large,
+            max_stop_loss_midsmall_cap=_sl_midsmall,
         )
 
         entry = risk_metrics["entry"] or stock.current_price
@@ -413,6 +456,7 @@ class BTSTScreener:
             momentum_score=momentum_score,
             technical_score=technical_score,
             pattern_score=pattern_score,
+            fundamentals_score=fundamentals_score,
             reasoning=reasoning,
             current_price=stock.current_price,
             suggested_entry=entry,
@@ -460,12 +504,14 @@ class BTSTScreener:
         else:  # bull
             if self.mode == "swing":
                 effective_threshold = config.MIN_CONFIDENCE_SWING
+            elif self.mode == "long":
+                effective_threshold = config.MIN_CONFIDENCE_LONG
             else:
                 effective_threshold = config.MIN_CONFIDENCE_BULL
 
         # Delivery normalization: only in bull market, BTST mode only.
-        # Swing scoring max=100 even without delivery (accum fills the gap), no adjustment needed.
-        if not delivery_available and regime_name == "bull" and self.mode != "swing":
+        # Swing/long scoring max=100 even without delivery — no adjustment needed.
+        if not delivery_available and regime_name == "bull" and self.mode == "btst":
             max_achievable = 100 - config.VOLUME_WEIGHT // 2
             effective_threshold = int(effective_threshold * max_achievable / 100)
 

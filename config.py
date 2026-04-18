@@ -34,9 +34,12 @@ MAX_TARGET_MIDSMALL_CAP_MID = float(os.getenv("MAX_TARGET_MIDSMALL_CAP_MID", "12
 MAX_TARGET_MIDSMALL_CAP_LONG = float(os.getenv("MAX_TARGET_MIDSMALL_CAP_LONG", "20.0"))
 
 # ATR Stop Loss (replaces fixed STOP_LOSS_PERCENT in screener)
-ATR_STOP_LOSS_MULTIPLIER = float(os.getenv("ATR_STOP_LOSS_MULTIPLIER", "1.5"))  # Wider SL for normal volatility
-MAX_STOP_LOSS_LARGE_CAP = float(os.getenv("MAX_STOP_LOSS_LARGE_CAP", "2.5"))   # Wider SL for normal volatility
-MAX_STOP_LOSS_MIDSMALL_CAP = float(os.getenv("MAX_STOP_LOSS_MIDSMALL_CAP", "4.0"))  # Wider SL for normal volatility
+ATR_STOP_LOSS_MULTIPLIER = float(os.getenv("ATR_STOP_LOSS_MULTIPLIER", "1.5"))
+MAX_STOP_LOSS_LARGE_CAP = float(os.getenv("MAX_STOP_LOSS_LARGE_CAP", "2.5"))        # BTST/swing (1-15d)
+MAX_STOP_LOSS_MIDSMALL_CAP = float(os.getenv("MAX_STOP_LOSS_MIDSMALL_CAP", "4.0"))  # BTST/swing (1-15d)
+# Wider caps for long mode (20-30d) — 2.5% is hit by normal noise over 30 days
+MAX_STOP_LOSS_LARGE_CAP_LONG = float(os.getenv("MAX_STOP_LOSS_LARGE_CAP_LONG", "5.0"))
+MAX_STOP_LOSS_MIDSMALL_CAP_LONG = float(os.getenv("MAX_STOP_LOSS_MIDSMALL_CAP_LONG", "7.0"))
 
 # Minimum Risk:Reward ratio — BUY signals below this are downgraded to HOLD
 MIN_RISK_REWARD = float(os.getenv("MIN_RISK_REWARD", "1.8"))
@@ -76,6 +79,18 @@ SWING_PATTERN_WEIGHT   = int(os.getenv("SWING_PATTERN_WEIGHT",   "15"))
 if SWING_VOLUME_WEIGHT + SWING_MOMENTUM_WEIGHT + SWING_TECHNICAL_WEIGHT + SWING_PATTERN_WEIGHT != 100:
     raise ValueError("Swing scoring weights must sum to 100")
 
+MIN_CONFIDENCE_LONG = int(os.getenv("MIN_CONFIDENCE_LONG", "70"))  # bull only, 20-30d positional holds
+
+# Long mode scoring weights (must sum to 100)
+# Fundamentals matter for 20-30d holds; institutional accumulation > single-day spikes
+LONG_TECHNICAL_WEIGHT    = int(os.getenv("LONG_TECHNICAL_WEIGHT",    "35"))
+LONG_FUNDAMENTALS_WEIGHT = int(os.getenv("LONG_FUNDAMENTALS_WEIGHT", "30"))
+LONG_MOMENTUM_WEIGHT     = int(os.getenv("LONG_MOMENTUM_WEIGHT",     "20"))
+LONG_VOLUME_WEIGHT       = int(os.getenv("LONG_VOLUME_WEIGHT",       "15"))
+
+if LONG_TECHNICAL_WEIGHT + LONG_FUNDAMENTALS_WEIGHT + LONG_MOMENTUM_WEIGHT + LONG_VOLUME_WEIGHT != 100:
+    raise ValueError("Long mode scoring weights must sum to 100")
+
 # Market Regime Settings
 REGIME_SIDEWAYS_ADJUSTMENT = int(os.getenv("REGIME_SIDEWAYS_ADJUSTMENT", "10"))
 REGIME_BEAR_ADJUSTMENT = int(os.getenv("REGIME_BEAR_ADJUSTMENT", "25"))  # Effectively filters bear market signals
@@ -85,7 +100,8 @@ REGIME_CACHE_MINUTES = int(os.getenv("REGIME_CACHE_MINUTES", "60"))
 EVENTS_LOOKAHEAD_DAYS = int(os.getenv("EVENTS_LOOKAHEAD_DAYS", "3"))
 
 # Backtesting Settings
-BACKTEST_MIN_HOLD_DAYS = int(os.getenv("BACKTEST_MIN_HOLD_DAYS", "5"))  # Time-based stop filter — don't check SL for first N days
+BACKTEST_MIN_HOLD_DAYS = int(os.getenv("BACKTEST_MIN_HOLD_DAYS", "5"))        # Breathing period for swing (6-15d holds)
+BACKTEST_MIN_HOLD_DAYS_LONG = int(os.getenv("BACKTEST_MIN_HOLD_DAYS_LONG", "10"))  # Breathing period for long (20-30d holds)
 
 # Delivery % Thresholds (for volume sub-score, max 15 pts)
 DELIVERY_HIGH_THRESHOLD = int(os.getenv("DELIVERY_HIGH_THRESHOLD", "60"))    # 15 pts

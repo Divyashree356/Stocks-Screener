@@ -12,11 +12,12 @@ class BTSTSignal(BaseModel):
     signal_type: str = Field(..., description="Signal type: BUY, SELL, HOLD")
     confidence: int = Field(..., ge=0, le=100, description="Confidence score 0-100")
 
-    # Signal component scores (35/25/28/12)
-    volume_score: int = Field(default=0, ge=0, le=35)
-    momentum_score: int = Field(default=0, ge=0, le=25)
-    technical_score: int = Field(default=0, ge=0, le=28)
-    pattern_score: int = Field(default=0, ge=0, le=12)
+    # Signal component scores (upper bounds vary by mode — le=100 covers all modes)
+    volume_score: int = Field(default=0, ge=0, le=100)
+    momentum_score: int = Field(default=0, ge=0, le=100)
+    technical_score: int = Field(default=0, ge=0, le=100)
+    pattern_score: int = Field(default=0, ge=0, le=100)
+    fundamentals_score: Optional[int] = Field(default=None, ge=0, le=100)
 
     # Reasoning
     reasoning: List[str] = Field(default_factory=list, description="Why this signal")

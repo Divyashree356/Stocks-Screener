@@ -44,7 +44,12 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 
     # Apply mode-appropriate default threshold when user didn't explicitly set one
     if min_confidence is None:
-        min_confidence = config.MIN_CONFIDENCE_SWING if mode == "swing" else config.MIN_CONFIDENCE_THRESHOLD
+        if mode == "swing":
+            min_confidence = config.MIN_CONFIDENCE_SWING
+        elif mode == "long":
+            min_confidence = config.MIN_CONFIDENCE_LONG
+        else:
+            min_confidence = config.MIN_CONFIDENCE_THRESHOLD
 
     # holding_days default
     if holding_days is None:
@@ -216,7 +221,9 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     # 1. Bulk OHLCV — one HTTP call for all symbols
     if fresh:
         fetcher.cache = {}
-    bulk_history = fetcher.fetch_ohlcv_bulk(ns_symbols, period="3mo")
+    # Long mode needs 1y data for SMA200 (200+ candles)
+    bulk_period = "1y" if mode == "long" else "3mo"
+    bulk_history = fetcher.fetch_ohlcv_bulk(ns_symbols, period=bulk_period)
 
     # 2. Parallel: stock info + earnings + delivery per symbol
     client = screener.client
@@ -226,15 +233,19 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         stock = client.fetch_stock(sym)
         earnings = client.fetch_earnings_date(sym)
         delivery = delivery_fetcher.get_delivery_percent(sym)
-        return sym, stock, earnings, delivery
+        fundamentals = None
+        if mode == "long":
+            from src.analysis.fundamentals_fetcher import fetch_fundamentals
+            fundamentals = fetch_fundamentals(sym)
+        return sym, stock, earnings, delivery, fundamentals
 
     metadata = {}
     with ThreadPoolExecutor(max_workers=10) as executor:
         futures = {executor.submit(_fetch_meta, sym): sym for sym in ns_symbols}
         for future in as_completed(futures):
             try:
-                sym, stock, earnings, delivery = future.result()
-                metadata[sym] = (stock, earnings, delivery)
+                sym, stock, earnings, delivery, fundamentals = future.result()
+                metadata[sym] = (stock, earnings, delivery, fundamentals)
             except Exception:
                 pass
 
@@ -245,7 +256,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         meta = metadata.get(ns_sym)
         if not meta or history is None or history.empty:
             continue
-        stock, earnings_date, delivery_pct = meta
+        stock, earnings_date, delivery_pct, fundamentals_result = meta
         if not stock:
             continue
         sym_days = symbol_days.get(orig_sym, holding_days or config.DEFAULT_HOLDING_PERIOD)
@@ -257,8 +268,10 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
             exact_days=exact_days,
             delivery_pct=delivery_pct,
             earnings_date=earnings_date,
+            fundamentals_result=fundamentals_result,
             _delivery_prefetched=True,
             _earnings_prefetched=True,
+            _fundamentals_prefetched=True,
         )
         if signal:
             signals.append(signal)
@@ -544,12 +557,18 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
         
         if mode == "swing":
             v_max, m_max, t_max, p_max = config.SWING_VOLUME_WEIGHT, config.SWING_MOMENTUM_WEIGHT, config.SWING_TECHNICAL_WEIGHT, config.SWING_PATTERN_WEIGHT
+        elif mode == "long":
+            v_max, m_max, t_max, p_max = config.LONG_VOLUME_WEIGHT, config.LONG_MOMENTUM_WEIGHT, config.LONG_TECHNICAL_WEIGHT, config.LONG_FUNDAMENTALS_WEIGHT
         else:
             v_max, m_max, t_max, p_max = config.VOLUME_WEIGHT, config.MOMENTUM_WEIGHT, config.TECHNICAL_WEIGHT, config.PATTERN_WEIGHT
         score_table.add_row("Volume Score", f"{signal.volume_score}/{v_max}")
         score_table.add_row("Momentum Score", f"{signal.momentum_score}/{m_max}")
         score_table.add_row("Technical Score", f"{signal.technical_score}/{t_max}")
-        score_table.add_row("Pattern Score", f"{signal.pattern_score}/{p_max}")
+        if mode == "long":
+            fund_score = signal.fundamentals_score if signal.fundamentals_score is not None else 0
+            score_table.add_row("Fundamentals Score", f"{fund_score}/{p_max}")
+        else:
+            score_table.add_row("Pattern Score", f"{signal.pattern_score}/{p_max}")
         
         console.print(score_table)
         
