@@ -140,26 +140,8 @@ def backtest(index: str, period: str, holding_days: str, min_confidence: int,
 
     # ── Compare weights mode ──────────────────────────────────────────────────
     if compare_weights:
-        console.print(f"\n[bold]Weight comparison:[/bold] {index_display} | {period} | Holding: {', '.join(map(str, holding_days_list))} days")
-        console.print("[dim]Run 1 of 2: current weights (35/28/25/12)...[/dim]")
-        try:
-            new_runner = BacktestRunner(index, period, holding_days_list, min_confidence)
-            new_run = new_runner.run()
-        except Exception as e:
-            console.print(f"[red]Backtest (new weights) failed: {e}[/red]")
-            return
-
-        console.print("[dim]Run 2 of 2: old weights (25/25/25/25)...[/dim]")
-        try:
-            old_runner = BacktestRunner(index, period, holding_days_list, min_confidence,
-                                        weight_volume=25, weight_momentum=25,
-                                        weight_technical=25, weight_pattern=25)
-            old_run = old_runner.run()
-        except Exception as e:
-            console.print(f"[red]Backtest (old weights) failed: {e}[/red]")
-            return
-
-        _display_weight_comparison(new_run, old_run)
+        console.print("[yellow]--compare-weights is not supported with the current scoring model.[/yellow]")
+        console.print("[dim]Scoring now uses live scoring.py functions (config weights only). Per-run weight overrides were removed.[/dim]")
         return
 
     # ── Normal run ────────────────────────────────────────────────────────────

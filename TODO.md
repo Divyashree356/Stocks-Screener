@@ -1,6 +1,6 @@
 # BTST Screener — TODO
 
-Last updated: 2026-04-17
+Last updated: 2026-04-18
 
 ---
 
@@ -10,11 +10,21 @@ Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
 
 - [x] **Block signals in sideways regime** — sideways win rate 27-33% (worse than random). Scan now returns early with clear message in sideways market. `btst analyze` still works (single-stock research). (`src/cli/scanning.py`)
 
-- [ ] 🔴 **Cap holding period at 5 days** — mid-tier (6-15d) win rate 33-44% (below random). Mean reversion kicks in after day 5. Quick exits (1-5d) = 67-70% win rate. Remove mid-tier from smart-days selection. Max holding = 5 days for BTST mode. (`src/core/screener.py`, `config.py`)
+- [x] **Cap holding period at 5 days (BTST mode)** — BTST smart tiers changed to [1, 3, 5]. `--mode btst|swing|long` flag added. Swing = [7,10,15], Long = [20,25,30]. (`src/core/screener.py`, `src/cli/scanning.py`)
 
-- [ ] 🟡 **Lower threshold to 65 in bull regime** — backtest shows 60-70 confidence band works (52-54% win rate), 75 over-filters. Most real setups score 60-70. Only lower in confirmed bull (ADX > 25 + price above EMA50 & EMA200). Sideways stays blocked (task above). (`src/core/screener.py`, `config.py`)
+- [x] **Lower threshold to 65 in bull regime** — `MIN_CONFIDENCE_BULL = 65` added to config. `_determine_signal_type()` uses it for bull regime. Sideways/bear thresholds unchanged. (`src/core/screener.py`, `config.py`)
 
-- [ ] 🟡 **R:R improvement** — 54% win rate needs R:R ≥ 1.3 to be net positive. Currently R:R = 0.56-0.86. Investigate: tighter SL placement or wider targets. Do after above 3 are done and re-backtest confirms win rate improvement.
+- [x] **R:R improvement** — BTST branch extended to `holding_days <= 5`. SL floor 1.0%, cap 3.5%, target multiplier 2.0×. R:R now 2.0 — clears `MIN_RISK_REWARD = 1.8`. Also fixed: NaN row drop at top of `get_dynamic_target` (weekend/holiday partial candles). (`src/core/indicators/signals.py`)
+
+- [x] **Backtest Phase 1** — ran nifty50 + nifty100 6mo. Signal count ✅ (60/112). R:R ✅ nifty100 (1.35). Bull win rate ❌ 51% vs 55% target.
+
+- [ ] 🔴 **Backtest gap — bull win rate 51% vs 55% target** — scoring doesn't differentiate setups well enough. Bear regime signals (clearing threshold 85+) have 0–13% win rate and drag down 80-90 confidence band. Two sub-issues: (1) scoring weights need tuning so high-confidence = genuinely better setup, not just "everything fired"; (2) consider blocking bear regime entirely in backtest (and live scan) since threshold +25 almost blocks it anyway. Phase 2 may improve this by tightening signal conditions — re-run backtest after Phase 2 to see if gap closes. If still below 55% after Phase 2, needs dedicated scoring research (component correlation via `btst outcomes`, weight retuning).
+
+- [ ] 🟡 **Phase 2 — Swing mode signal logic** — *(after Phase 1 backtest passes)*. New scoring weights: Technical 40%, Momentum 25%, Volume 20%, Pattern 15%. Entry: EMA20 pullback within EMA50 uptrend, MACD histogram positive, RSI 40-50. Threshold 65 in bull. New file: `src/core/scoring_swing.py`, routed by mode in `screener.py`.
+
+- [ ] 🟡 **Phase 3 — Long mode signal logic** — *(after Phase 2 backtest)*. New scoring weights: Technical 35%, Fundamentals 30%, Momentum 20%, Volume 15%. Entry: breakout above SMA200 or 52w high, ADX >30, RSI 50-70. Threshold 70 in bull only. New file: `src/core/scoring_long.py`.
+
+- [ ] 🟢 **Phase 4 — ATR-based position thresholds** — *(after Phase 3 backtest)*. Replace hardcoded % in `position_tracker.py` with ATR multiples: breakeven SL ≥ 1.0×ATR, trailing stop ≥ 1.5×ATR, pyramid ≥ 2.0×ATR, noise floor > -0.8×ATR.
 
 ---
 
@@ -117,3 +127,4 @@ Each item below is a hypothesis. Pick it only if outcome data confirms the patte
 # do we analyze how is nifty going to move in upcoming days 
 # postions should always be manually closed
 # throw a command which can help me compare two stocks 
+# can we add a testing module where i will give me agent some amount and give me a profit from thet in some span of timeyes

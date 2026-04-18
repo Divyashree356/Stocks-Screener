@@ -1,7 +1,7 @@
 """Backtesting engine for BTST Stock Screener."""
 
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import List, Optional
 from statistics import mean
 
@@ -9,12 +9,27 @@ import yfinance as yf
 import pandas as pd
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 
-from src.core.models import BacktestRun, BacktestSignal
+from src.core.models import BacktestRun, BacktestSignal, Stock
 from src.data import IndexFetcher
 from src.storage.database import DatabaseManager
 from src.core import indicators
-from src.core.indicators import calculate_adx, calculate_close_position
+from src.core.indicators import calculate_adx
+from src.core.scoring import (
+    holding_tier,
+    calculate_period_rsi,
+    calculate_volume_spike_score,
+    calculate_volume_accumulation_score,
+    calculate_delivery_score,
+    calculate_momentum_score,
+    calculate_technical_score,
+    calculate_pattern_score,
+)
 import config
+
+# Theoretical max confidence in backtest — delivery always 0 so volume max = spike+accum only.
+# spike(VOLUME_WEIGHT//2) + accum(10) + momentum(MOMENTUM_WEIGHT) + technical(TECHNICAL_WEIGHT) + pattern(PATTERN_WEIGHT)
+# = 17 + 10 + 25 + 28 + 12 = 92  (live max = 100 with delivery)
+_BACKTEST_MAX_SCORE = (config.VOLUME_WEIGHT // 2) + 10 + config.MOMENTUM_WEIGHT + config.TECHNICAL_WEIGHT + config.PATTERN_WEIGHT
 
 # Nifty 50 ticker for regime detection from historical data
 NIFTY_TICKER = "^NSEI"
@@ -31,10 +46,6 @@ class BacktestRunner:
         period: str,
         holding_days: List[int],
         min_confidence: int = config.MIN_CONFIDENCE_THRESHOLD,
-        weight_volume: int = None,
-        weight_momentum: int = None,
-        weight_technical: int = None,
-        weight_pattern: int = None,
     ):
         # Validate inputs
         if period not in self.VALID_PERIODS:
@@ -47,13 +58,6 @@ class BacktestRunner:
         self.period = period
         self.holding_days = holding_days
         self.min_confidence = min_confidence
-
-        # Scoring weights — default to config values
-        # Note: delivery % is always 0 in backtesting, so volume max = weight // 2
-        self.w_volume    = weight_volume    if weight_volume    is not None else config.VOLUME_WEIGHT
-        self.w_momentum  = weight_momentum  if weight_momentum  is not None else config.MOMENTUM_WEIGHT
-        self.w_technical = weight_technical if weight_technical is not None else config.TECHNICAL_WEIGHT
-        self.w_pattern   = weight_pattern   if weight_pattern   is not None else config.PATTERN_WEIGHT
 
         self.db = DatabaseManager()
         self.all_signals: List[BacktestSignal] = []
@@ -266,14 +270,17 @@ class BacktestRunner:
             
             # Apply regime-based confidence adjustment (same logic as live screener)
             # Filter both bear and unknown regimes (insufficient history)
+            # Mirror live screener regime rules:
+            # sideways → block entirely (live scan returns early with no signals)
+            # bear/unknown → raise threshold (effectively filters most signals)
+            if nifty_regime == "sideways":
+                continue
             effective_threshold = self.min_confidence
             if nifty_regime in ["bear", "unknown"]:
                 effective_threshold = self.min_confidence + config.REGIME_BEAR_ADJUSTMENT
                 if nifty_regime == "unknown":
                     logger.debug(f"Day {day}: insufficient history for regime — treating as bear")
-            elif nifty_regime == "sideways":
-                effective_threshold = self.min_confidence + config.REGIME_SIDEWAYS_ADJUSTMENT
-            
+
             if signal and signal.confidence_score >= effective_threshold:
                 # Record signal for each holding period
                 for hd in self.holding_days:
@@ -329,96 +336,77 @@ class BacktestRunner:
         df: pd.DataFrame,
         market_regime: str = "unknown"
     ) -> Optional[BacktestSignal]:
-        """Generate signal from historical data."""
-        # Calculate component scores — proportional to configured weights.
-        # Delivery % is always 0 in backtesting (no historical data), so
-        # volume max = w_volume // 2 (spike-only, same as live screener).
-        confidence = 0
+        """Generate signal from historical data using the same scoring functions as the live screener.
 
-        def _pct(frac: float, max_pts: int) -> int:
-            """Return frac * max_pts, rounded down."""
-            return int(frac * max_pts)
+        Delivery % is always None in backtesting (no historical NSE data), so the raw
+        confidence sum peaks at _BACKTEST_MAX_SCORE (92) instead of 100. We normalise
+        to 0-100 so the threshold comparison is on the same scale as the live screener.
+        """
+        primary_hd = max(self.holding_days)
+        tier = holding_tier(primary_hd)
 
-        # ── Volume score (spike only; max = w_volume // 2) ──────────────
-        vol_max = self.w_volume // 2
-        volume_spike = latest.get('Volume_Spike', 1)
-        if volume_spike > 3.0:
-            volume_score = _pct(1.00, vol_max)
-        elif volume_spike > 2.5:
-            volume_score = _pct(0.80, vol_max)
-        elif volume_spike > 2.0:
-            volume_score = _pct(0.60, vol_max)
-        elif volume_spike > 1.5:
-            volume_score = _pct(0.40, vol_max)
-        elif volume_spike > 1.0:
-            volume_score = _pct(0.20, vol_max)
-        else:
-            volume_score = 0
-        confidence += volume_score
+        prev_close = float(prev['Close'])
+        current_price = float(latest['Close'])
+        price_change = ((current_price - prev_close) / prev_close * 100) if prev_close > 0 else 0
 
-        # ── Momentum score (max = w_momentum) ───────────────────────────
-        price_change = ((latest['Close'] - prev['Close']) / prev['Close'] * 100) if prev['Close'] > 0 else 0
-        if 2 <= price_change <= 5:
-            momentum_score = _pct(1.00, self.w_momentum)
-        elif 1.5 <= price_change < 2:
-            momentum_score = _pct(0.80, self.w_momentum)
-        elif 1 <= price_change < 1.5:
-            momentum_score = _pct(0.60, self.w_momentum)
-        elif 0.5 <= price_change < 1:
-            momentum_score = _pct(0.40, self.w_momentum)
-        elif 0 <= price_change < 0.5:
-            momentum_score = _pct(0.20, self.w_momentum)
-        else:
-            momentum_score = 0
-        confidence += momentum_score
+        # Guard: skip rows with missing OHLCV
+        vol_raw = latest.get('Volume')
+        if vol_raw is None or pd.isna(vol_raw):
+            return None
 
-        # ── Technical score (RSI 54% + MACD 46% of w_technical) ─────────
-        rsi_max  = int(self.w_technical * 0.54)
-        macd_max = self.w_technical - rsi_max
-        technical_score = 0
-        rsi = latest.get('RSI')
-        if rsi:
-            if 45 <= rsi <= 55:
-                technical_score += rsi_max
-            elif 40 <= rsi <= 60:
-                technical_score += _pct(0.67, rsi_max)
-        macd = latest.get('MACD')
-        macd_signal_val = latest.get('MACD_Signal')
-        if macd and macd_signal_val and macd > macd_signal_val:
-            technical_score += macd_max
-        technical_score = min(technical_score, self.w_technical)
-        confidence += technical_score
+        # Build a minimal Stock object so live scoring functions can be reused directly
+        avg_vol_raw = df['Volume'].rolling(20).mean().iloc[-1] if len(df) >= 20 else None
+        vol_spike_raw = latest.get('Volume_Spike')
+        stock = Stock(
+            symbol=symbol,
+            company_name=symbol,
+            current_price=current_price,
+            previous_close=prev_close,
+            open_price=float(latest['Open']),
+            day_high=float(latest['High']),
+            day_low=float(latest['Low']),
+            change=current_price - prev_close,
+            change_percent=price_change,
+            volume=int(vol_raw),
+            avg_volume_20d=int(avg_vol_raw) if avg_vol_raw is not None and not pd.isna(avg_vol_raw) else None,
+            volume_spike=float(vol_spike_raw) if vol_spike_raw is not None and not pd.isna(vol_spike_raw) else None,
+        )
 
-        # ── Pattern score (close position 60% + trend 40% of w_pattern) ─
-        close_max = int(self.w_pattern * 0.60)
-        trend_max = self.w_pattern - close_max
-        close_pos = calculate_close_position(df)
-        if close_pos >= 0.8:
-            close_score = close_max
-        elif close_pos >= 0.6:
-            close_score = _pct(0.67, close_max)
-        elif close_pos >= 0.4:
-            close_score = _pct(0.33, close_max)
-        else:
-            close_score = 0
-        trend_score = 0
-        sma_20 = latest.get('SMA_20')
-        ema_20 = latest.get('EMA_20')
-        if sma_20 and latest['Close'] > sma_20:
-            trend_score += trend_max // 2
-        if ema_20 and latest['Close'] > ema_20:
-            trend_score += trend_max - trend_max // 2
-        pattern_score = min(close_score + trend_score, self.w_pattern)
-        confidence += pattern_score
-        
-        # Only return if meets minimum confidence
+        support, resistance = indicators.calculate_support_resistance(df)
+
+        rsi_period = 14 if tier == "short" else (21 if tier == "medium" else 28)
+        close = df['Close']
+        period_rsi = calculate_period_rsi(close, rsi_period) if len(close) >= rsi_period + 5 else None
+
+        # === 1. Volume (spike + accumulation; delivery always 0 in backtest) ===
+        vol_spike_score = calculate_volume_spike_score(stock, latest)
+        accum_score = calculate_volume_accumulation_score(df, tier)
+        delivery_score, _ = calculate_delivery_score(None, symbol)
+        volume_score = min(vol_spike_score + accum_score + delivery_score, config.VOLUME_WEIGHT)
+
+        # === 2. Momentum (ATR-normalised, same as live screener) ===
+        momentum_score = calculate_momentum_score(stock, latest, df, tier)
+
+        # === 3. Technical (RSI, MACD, BB, S/R, VWAP, ADX gate) ===
+        technical_score = calculate_technical_score(latest, support, resistance, tier, period_rsi, df=df)
+
+        # === 4. Pattern (close position + trend alignment + candlestick bonus) ===
+        pattern_score, _close_pos, _pattern = calculate_pattern_score(
+            stock, latest, support, resistance, df=df, tier=tier
+        )
+
+        raw_confidence = volume_score + momentum_score + technical_score + pattern_score
+
+        # Normalise to 0-100 so threshold comparison matches live screener scale
+        confidence = min(round(raw_confidence * 100 / _BACKTEST_MAX_SCORE), 100)
+
         if confidence < self.min_confidence:
             return None
-        
+
         # Calculate risk metrics
         risk_metrics = indicators.get_dynamic_target(
             historical_df=df,
-            holding_days=max(self.holding_days),
+            holding_days=primary_hd,
             atr_period=config.RSI_PERIOD,
             multiplier_per_day=config.ATR_TARGET_MULTIPLIER,
             max_target_large_cap=config.MAX_TARGET_LARGE_CAP,
@@ -427,31 +415,26 @@ class BacktestRunner:
             max_stop_loss_large_cap=config.MAX_STOP_LOSS_LARGE_CAP,
             max_stop_loss_midsmall_cap=config.MAX_STOP_LOSS_MIDSMALL_CAP,
         )
-        
-        entry = float(latest['Close'])
-        
-        # Safely extract target/stop-loss — handle None and NaN
+
+        entry = current_price
         raw_target = risk_metrics.get('target_price')
         raw_sl = risk_metrics.get('stop_loss_price')
         target = float(raw_target) if raw_target is not None and pd.notna(raw_target) else entry * 1.04
         stop_loss = float(raw_sl) if raw_sl is not None and pd.notna(raw_sl) else entry * 0.98
-        
-        # Determine market cap category (simplified)
-        market_cap = "large_cap"  # Default for backtesting
-        
+
         return BacktestSignal(
             id=str(uuid.uuid4()),
-            run_id="",  # Will be set later
+            run_id="",
             symbol=symbol,
             signal_date=signal_date,
-            holding_days=max(self.holding_days),
-            confidence_score=min(confidence, 100),
+            holding_days=primary_hd,
+            confidence_score=confidence,
             volume_score=volume_score,
             technical_score=technical_score,
             momentum_score=momentum_score,
             pattern_score=pattern_score,
             market_regime=market_regime,
-            market_cap_category=market_cap,
+            market_cap_category="large_cap",
             entry_price=entry,
             target_price=target,
             stop_loss=stop_loss
@@ -485,7 +468,7 @@ class BacktestRunner:
         """
         Simulate daily exit decisions for each signal.
         Checks 6 exit conditions in priority order.
-        Max hold: 30 days regardless of holding_days param.
+        Max hold = signal.holding_days (capped at 30).
         """
         # Get Nifty data for reversal checks
         nifty_data = None
@@ -506,11 +489,22 @@ class BacktestRunner:
         logger = logging.getLogger(__name__)
         
         entry_price = signal.entry_price
-        hard_stop = entry_price * (1 - config.MAX_STOP_LOSS_LARGE_CAP / 100)
-        first_target = entry_price * 1.04      # +4% pyramid trigger
-        second_target = entry_price * 1.08     # +8% aggressive trail
-        max_hold_days = 30
-        
+        # Use signal's own stop_loss (R:R-calibrated) as the hard stop.
+        # Fallback to global config only if signal SL is missing/invalid.
+        signal_sl = signal.stop_loss
+        if signal_sl and signal_sl < entry_price:
+            hard_stop = signal_sl
+        else:
+            hard_stop = entry_price * (1 - config.MAX_STOP_LOSS_LARGE_CAP / 100)
+        first_target = signal.target_price if signal.target_price and signal.target_price > entry_price else entry_price * 1.04
+        second_target = entry_price * (1 + (first_target / entry_price - 1) * 2)   # 2× the first target move
+        # Time stop = signal's intended holding period (BTST=1d, swing=5d, long=20d+).
+        # Capped at 30 days absolute max.
+        max_hold_days = min(signal.holding_days, 30)
+        # Breathing period: only for swing/long (holding_days > 5).
+        # BTST signals use their SL from day 1 — breathing would override R:R fix.
+        use_breathing = signal.holding_days > 5
+
         # State tracking
         sl_moved_to_breakeven = False
         pyramid_triggered = False
@@ -555,14 +549,12 @@ class BacktestRunner:
                 recent_high = day_close
             
             # === EXIT CONDITION 1: Stop loss check ===
-            # During breathing period (first N days), use a wider SL (2× normal)
-            # to give positions room while still protecting against large drops.
-            # After breathing period, use normal hard stop.
-            if i < config.BACKTEST_MIN_HOLD_DAYS:
-                # Wider SL during breathing period: 2× normal SL
+            # Breathing period (swing/long only): first N days use 2× SL to avoid
+            # shakeouts. BTST signals skip breathing — their R:R-calibrated SL is
+            # active from day 1.
+            if use_breathing and i < config.BACKTEST_MIN_HOLD_DAYS:
                 breathing_sl = entry_price * (1 - (config.MAX_STOP_LOSS_LARGE_CAP * 2) / 100)
                 if day_low <= breathing_sl:
-                    # Exit at the worse of open or breathing SL (realistic fill)
                     actual_exit = min(day_open, breathing_sl) if day_open < breathing_sl else breathing_sl
                     signal.outcome = "loss"
                     signal.exit_price = actual_exit
@@ -570,11 +562,11 @@ class BacktestRunner:
                     signal.actual_return_pct = ((actual_exit - entry_price) / entry_price) * 100
                     signal.days_to_exit = i + 1
                     return
-                continue_sl_check = False
+                do_sl_check = False
             else:
-                continue_sl_check = True
-            
-            if continue_sl_check:
+                do_sl_check = True
+
+            if do_sl_check:
                 current_sl = trailing_stop_price if trailing_stop_active else (
                     entry_price if sl_moved_to_breakeven else hard_stop
                 )

@@ -239,8 +239,8 @@ class DatabaseManager:
             total_signals=row['total_signals'],
             win_rate=row['win_rate'],
             avg_return_pct=row['avg_return_pct'],
-            avg_loss_pct=row['avg_loss_pct'],
-            risk_reward_ratio=row['risk_reward_ratio'],
+            avg_loss_pct=row['avg_loss_pct'] or 0.0,
+            risk_reward_ratio=row['risk_reward_ratio'] or 0.0,
             best_holding_days=row['best_holding_days'],
             notes=row['notes']
         )

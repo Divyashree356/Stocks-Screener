@@ -147,7 +147,7 @@ class BTSTScreener:
         else:
             max_days = 30
 
-        allowed_tiers = [d for d in self._SMART_TIERS if d <= max_days]
+        allowed_tiers = [d for d in self._smart_tiers if d <= max_days]
 
         candidates = []
         for days in allowed_tiers:

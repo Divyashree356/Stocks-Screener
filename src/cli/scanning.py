@@ -393,11 +393,12 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 @cli.command()
 @click.argument('symbol')
 @click.option('--holding-days', '-d', default=None, type=int, help='Holding period in days (1-30)')
+@click.option('--mode', '-m', default='btst', type=click.Choice(['btst', 'swing', 'long']), help='Mode: btst (1-5d), swing (7-15d), long (20-30d)')
 @click.option('--debug-rsi', is_flag=True, help='Show RSI calculation debug info')
 @click.option('--fresh', is_flag=True, help='Force fresh data fetch — bypasses cache')
 @click.option('--exact-days', 'exact_days', is_flag=True, help='Use exactly the specified holding days (disables smart-days)')
 @click.option('--portfolio', '-p', default=None, help='Show portfolio context for this symbol (bought date, days held)')
-def analyze(symbol: str, holding_days: int, debug_rsi: bool, fresh: bool, exact_days: bool, portfolio: str):
+def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: bool, exact_days: bool, portfolio: str):
     """Deep analysis of a single stock.
 
     Examples:
@@ -464,7 +465,7 @@ def analyze(symbol: str, holding_days: int, debug_rsi: bool, fresh: bool, exact_
             console.print(f"\n[dim]Note: RSI uses Wilder's smoothing (alpha=1/14)[/dim]")
             return
     
-    screener = BTSTScreener(holding_days=holding_days)
+    screener = BTSTScreener(holding_days=holding_days, mode=mode)
     analysis = screener.analyze_stock(symbol, force_fresh=fresh, exact_days=exact_days)
     
     if "error" in analysis:
