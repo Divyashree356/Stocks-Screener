@@ -46,6 +46,7 @@ class BacktestRunner:
         period: str,
         holding_days: List[int],
         min_confidence: int = config.MIN_CONFIDENCE_THRESHOLD,
+        mode: str = "btst",
     ):
         # Validate inputs
         if period not in self.VALID_PERIODS:
@@ -58,6 +59,7 @@ class BacktestRunner:
         self.period = period
         self.holding_days = holding_days
         self.min_confidence = min_confidence
+        self.mode = mode
 
         self.db = DatabaseManager()
         self.all_signals: List[BacktestSignal] = []
@@ -378,27 +380,45 @@ class BacktestRunner:
         close = df['Close']
         period_rsi = calculate_period_rsi(close, rsi_period) if len(close) >= rsi_period + 5 else None
 
-        # === 1. Volume (spike + accumulation; delivery always 0 in backtest) ===
-        vol_spike_score = calculate_volume_spike_score(stock, latest)
-        accum_score = calculate_volume_accumulation_score(df, tier)
-        delivery_score, _ = calculate_delivery_score(None, symbol)
-        volume_score = min(vol_spike_score + accum_score + delivery_score, config.VOLUME_WEIGHT)
+        if self.mode == "swing":
+            from src.core.scoring_swing import (
+                calculate_swing_volume_score,
+                calculate_swing_momentum_score,
+                calculate_swing_technical_score,
+                calculate_swing_pattern_score,
+            )
+            # Swing: delivery always None in backtest; max=100 (spike 10 + accum 10 = 20 = SWING_VOLUME_WEIGHT)
+            volume_score, _, _ = calculate_swing_volume_score(stock, latest, df, delivery_pct=None)
+            momentum_score = calculate_swing_momentum_score(stock, latest, df)
+            technical_score = calculate_swing_technical_score(latest, support, resistance, period_rsi, df=df)
+            pattern_score, _close_pos, _pattern = calculate_swing_pattern_score(
+                stock, latest, support, resistance, df=df
+            )
+            raw_confidence = volume_score + momentum_score + technical_score + pattern_score
+            # No normalisation — swing max = 100 even without delivery
+            confidence = min(raw_confidence, 100)
+        else:
+            # === 1. Volume (spike + accumulation; delivery always 0 in backtest) ===
+            vol_spike_score = calculate_volume_spike_score(stock, latest)
+            accum_score = calculate_volume_accumulation_score(df, tier)
+            delivery_score, _ = calculate_delivery_score(None, symbol)
+            volume_score = min(vol_spike_score + accum_score + delivery_score, config.VOLUME_WEIGHT)
 
-        # === 2. Momentum (ATR-normalised, same as live screener) ===
-        momentum_score = calculate_momentum_score(stock, latest, df, tier)
+            # === 2. Momentum (ATR-normalised, same as live screener) ===
+            momentum_score = calculate_momentum_score(stock, latest, df, tier)
 
-        # === 3. Technical (RSI, MACD, BB, S/R, VWAP, ADX gate) ===
-        technical_score = calculate_technical_score(latest, support, resistance, tier, period_rsi, df=df)
+            # === 3. Technical (RSI, MACD, BB, S/R, VWAP, ADX gate) ===
+            technical_score = calculate_technical_score(latest, support, resistance, tier, period_rsi, df=df)
 
-        # === 4. Pattern (close position + trend alignment + candlestick bonus) ===
-        pattern_score, _close_pos, _pattern = calculate_pattern_score(
-            stock, latest, support, resistance, df=df, tier=tier
-        )
+            # === 4. Pattern (close position + trend alignment + candlestick bonus) ===
+            pattern_score, _close_pos, _pattern = calculate_pattern_score(
+                stock, latest, support, resistance, df=df, tier=tier
+            )
 
-        raw_confidence = volume_score + momentum_score + technical_score + pattern_score
+            raw_confidence = volume_score + momentum_score + technical_score + pattern_score
 
-        # Normalise to 0-100 so threshold comparison matches live screener scale
-        confidence = min(round(raw_confidence * 100 / _BACKTEST_MAX_SCORE), 100)
+            # Normalise to 0-100 so threshold comparison matches live screener scale
+            confidence = min(round(raw_confidence * 100 / _BACKTEST_MAX_SCORE), 100)
 
         if confidence < self.min_confidence:
             return None

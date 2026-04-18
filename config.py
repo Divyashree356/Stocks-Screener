@@ -8,6 +8,7 @@ load_dotenv()
 # Screener Settings
 MIN_CONFIDENCE_THRESHOLD = int(os.getenv("MIN_CONFIDENCE_THRESHOLD", "75"))
 MIN_CONFIDENCE_BULL = int(os.getenv("MIN_CONFIDENCE_BULL", "65"))  # lower threshold in confirmed bull (ADX>25 + above EMA50&200)
+MIN_CONFIDENCE_SWING = int(os.getenv("MIN_CONFIDENCE_SWING", "70"))  # swing mode threshold (backtest confirmed: 70 → 61.4% win rate)
 
 # Holding Period Settings (in days)
 DEFAULT_HOLDING_PERIOD = int(os.getenv("DEFAULT_HOLDING_PERIOD", "30"))  # 1 = BTST, 2-30 = short term
@@ -55,15 +56,25 @@ ATR_VOLATILITY_HEAVY_LONG  = float(os.getenv("ATR_VOLATILITY_HEAVY_LONG",  "9.0"
 # RSI Settings
 RSI_PERIOD = int(os.getenv("RSI_PERIOD", "14"))
 
-# Scoring Weights (must sum to 100)
+# BTST scoring weights (must sum to 100)
 VOLUME_WEIGHT = int(os.getenv("VOLUME_WEIGHT", "35"))
 MOMENTUM_WEIGHT = int(os.getenv("MOMENTUM_WEIGHT", "25"))
 TECHNICAL_WEIGHT = int(os.getenv("TECHNICAL_WEIGHT", "28"))
 PATTERN_WEIGHT = int(os.getenv("PATTERN_WEIGHT", "12"))
 
-# Validate weights sum to 100
+# Validate BTST weights sum to 100
 if VOLUME_WEIGHT + MOMENTUM_WEIGHT + TECHNICAL_WEIGHT + PATTERN_WEIGHT != 100:
     raise ValueError("Scoring weights must sum to 100")
+
+# Swing mode scoring weights (must sum to 100)
+# Technical is primary for 7-15d holds; volume matters less than accumulation pattern
+SWING_VOLUME_WEIGHT    = int(os.getenv("SWING_VOLUME_WEIGHT",    "20"))
+SWING_MOMENTUM_WEIGHT  = int(os.getenv("SWING_MOMENTUM_WEIGHT",  "25"))
+SWING_TECHNICAL_WEIGHT = int(os.getenv("SWING_TECHNICAL_WEIGHT", "40"))
+SWING_PATTERN_WEIGHT   = int(os.getenv("SWING_PATTERN_WEIGHT",   "15"))
+
+if SWING_VOLUME_WEIGHT + SWING_MOMENTUM_WEIGHT + SWING_TECHNICAL_WEIGHT + SWING_PATTERN_WEIGHT != 100:
+    raise ValueError("Swing scoring weights must sum to 100")
 
 # Market Regime Settings
 REGIME_SIDEWAYS_ADJUSTMENT = int(os.getenv("REGIME_SIDEWAYS_ADJUSTMENT", "10"))

@@ -181,7 +181,10 @@ class BTSTScreener:
             elif regime_name == "sideways":
                 threshold = config.MIN_CONFIDENCE_THRESHOLD + sideways_adj
             else:  # bull
-                threshold = config.MIN_CONFIDENCE_BULL
+                if self.mode == "swing":
+                    threshold = config.MIN_CONFIDENCE_SWING
+                else:
+                    threshold = config.MIN_CONFIDENCE_BULL
 
             proximity = sig.confidence / threshold
             rr = sig.risk_reward_ratio or 0
@@ -226,41 +229,71 @@ class BTSTScreener:
         confidence = 0
         reasoning = []
 
-        # 1. Volume Analysis (0-VOLUME_WEIGHT points, split: spike 15 + delivery 15)
-        # Use last completed candle for volume and pattern scoring.
-        # If the most recent candle has abnormally low volume (< 30% of 20-day avg)
-        # it's likely a partial/intraday candle — fall back to the previous completed candle.
         avg_vol = df['Volume'].rolling(20).mean().iloc[-1]
         is_partial_candle = latest['Volume'] < avg_vol * 0.3 and len(df) > 1
         completed_row = df.iloc[-2] if is_partial_candle else latest
-        volume_spike_score = calculate_volume_spike_score(stock, completed_row)
-        delivery_score, delivery_available = calculate_delivery_score(delivery_pct, stock.symbol)
-
-        # Track symbols where delivery % is unavailable for CLI warnings
-        if not delivery_available:
-            clean = stock.symbol.replace('.NS', '').replace('.BO', '')
-            if clean not in self.delivery_unavailable_symbols:
-                self.delivery_unavailable_symbols.append(clean)
-
-        accumulation_score = calculate_volume_accumulation_score(df, tier)
-        volume_score = min(volume_spike_score + delivery_score + accumulation_score, config.VOLUME_WEIGHT)
-        confidence += volume_score
-
-        # 2. Price Momentum (0-MOMENTUM_WEIGHT points)
-        momentum_score = calculate_momentum_score(stock, latest, df, tier)
-        confidence += momentum_score
-
-        # 3. Technical Indicators (0-TECHNICAL_WEIGHT points)
-        technical_score = calculate_technical_score(latest, support, resistance, tier, period_rsi, df=df)
-        confidence += technical_score
-
-        # 4. Pattern/Setup Score (0-PATTERN_WEIGHT points)
-        # Use completed_row df slice so close position reflects last completed candle
         completed_df = df.iloc[:-1] if is_partial_candle else df
-        pattern_score, close_pos, detected_pattern = calculate_pattern_score(
-            stock, completed_row, support, resistance, df=completed_df, tier=tier
-        )
-        confidence += pattern_score
+
+        if self.mode == "swing":
+            from src.core.scoring_swing import (
+                calculate_swing_volume_score,
+                calculate_swing_momentum_score,
+                calculate_swing_technical_score,
+                calculate_swing_pattern_score,
+            )
+            volume_score, delivery_available, delivery_score = calculate_swing_volume_score(
+                stock, completed_row, df, delivery_pct
+            )
+            if not delivery_available:
+                clean = stock.symbol.replace('.NS', '').replace('.BO', '')
+                if clean not in self.delivery_unavailable_symbols:
+                    self.delivery_unavailable_symbols.append(clean)
+            # Compute separately for reasoning line below (swing volume fn uses same internally)
+            accumulation_score = calculate_volume_accumulation_score(df, tier)
+            confidence += volume_score
+
+            momentum_score = calculate_swing_momentum_score(stock, latest, df)
+            confidence += momentum_score
+
+            technical_score = calculate_swing_technical_score(latest, support, resistance, period_rsi, df=df)
+            confidence += technical_score
+
+            pattern_score, close_pos, detected_pattern = calculate_swing_pattern_score(
+                stock, completed_row, support, resistance, df=completed_df
+            )
+            confidence += pattern_score
+        else:
+            # BTST / long mode: use standard scoring functions
+            # 1. Volume Analysis (0-VOLUME_WEIGHT points, split: spike 15 + delivery 15)
+            # Use last completed candle for volume and pattern scoring.
+            # If the most recent candle has abnormally low volume (< 30% of 20-day avg)
+            # it's likely a partial/intraday candle — fall back to the previous completed candle.
+            volume_spike_score = calculate_volume_spike_score(stock, completed_row)
+            delivery_score, delivery_available = calculate_delivery_score(delivery_pct, stock.symbol)
+
+            # Track symbols where delivery % is unavailable for CLI warnings
+            if not delivery_available:
+                clean = stock.symbol.replace('.NS', '').replace('.BO', '')
+                if clean not in self.delivery_unavailable_symbols:
+                    self.delivery_unavailable_symbols.append(clean)
+
+            accumulation_score = calculate_volume_accumulation_score(df, tier)
+            volume_score = min(volume_spike_score + delivery_score + accumulation_score, config.VOLUME_WEIGHT)
+            confidence += volume_score
+
+            # 2. Price Momentum (0-MOMENTUM_WEIGHT points)
+            momentum_score = calculate_momentum_score(stock, latest, df, tier)
+            confidence += momentum_score
+
+            # 3. Technical Indicators (0-TECHNICAL_WEIGHT points)
+            technical_score = calculate_technical_score(latest, support, resistance, tier, period_rsi, df=df)
+            confidence += technical_score
+
+            # 4. Pattern/Setup Score (0-PATTERN_WEIGHT points)
+            pattern_score, close_pos, detected_pattern = calculate_pattern_score(
+                stock, completed_row, support, resistance, df=completed_df, tier=tier
+            )
+            confidence += pattern_score
 
         # Calculate risk metrics using the SAME df — no re-fetch
         risk_metrics = indicators.get_dynamic_target(
@@ -425,12 +458,14 @@ class BTSTScreener:
         elif regime_name == "sideways":
             effective_threshold = config.MIN_CONFIDENCE_THRESHOLD + sideways_adj
         else:  # bull
-            effective_threshold = config.MIN_CONFIDENCE_BULL
+            if self.mode == "swing":
+                effective_threshold = config.MIN_CONFIDENCE_SWING
+            else:
+                effective_threshold = config.MIN_CONFIDENCE_BULL
 
-        # Delivery normalization: only in bull market.
-        # In bear/sideways the regime filter is already the main gate — scaling it down
-        # would let too many signals through and undermine the risk controls.
-        if not delivery_available and regime_name == "bull":
+        # Delivery normalization: only in bull market, BTST mode only.
+        # Swing scoring max=100 even without delivery (accum fills the gap), no adjustment needed.
+        if not delivery_available and regime_name == "bull" and self.mode != "swing":
             max_achievable = 100 - config.VOLUME_WEIGHT // 2
             effective_threshold = int(effective_threshold * max_achievable / 100)
 

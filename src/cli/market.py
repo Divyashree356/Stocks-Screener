@@ -61,8 +61,10 @@ def regime(days: int):
 @click.option("--run-id", default=None, help="Run ID for --report (default: latest)")
 @click.option("--compare-weights", "compare_weights", is_flag=True,
               help="Run twice — current weights (35/28/25/12) vs old (25/25/25/25) — and show side-by-side comparison.")
+@click.option("--mode", "-m", default="btst", type=click.Choice(["btst", "swing", "long"]),
+              help="Scoring mode: btst (1-5d), swing (7-15d), long (20-30d). Default: btst")
 def backtest(index: str, period: str, holding_days: str, min_confidence: int,
-             show_report: bool, show_history: bool, run_id: str, compare_weights: bool):
+             show_report: bool, show_history: bool, run_id: str, compare_weights: bool, mode: str):
     """Run backtesting on historical data.
 
     Examples:
@@ -145,12 +147,12 @@ def backtest(index: str, period: str, holding_days: str, min_confidence: int,
         return
 
     # ── Normal run ────────────────────────────────────────────────────────────
-    console.print(f"\n[bold]Starting backtest:[/bold] {index_display} | {period} | Holding: {', '.join(map(str, holding_days_list))} days")
+    console.print(f"\n[bold]Starting backtest:[/bold] {index_display} | {period} | Mode: {mode} | Holding: {', '.join(map(str, holding_days_list))} days")
     console.print(f"[dim]Minimum confidence: {min_confidence}[/dim]")
     console.print("[yellow]This may take 3-5 minutes for large indices...[/yellow]\n")
 
     try:
-        runner = BacktestRunner(index, period, holding_days_list, min_confidence)
+        runner = BacktestRunner(index, period, holding_days_list, min_confidence, mode=mode)
         run = runner.run()
         _display_backtest_report(run.id)
     except Exception as e:

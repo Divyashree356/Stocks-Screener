@@ -26,7 +26,7 @@ from ._helpers import _print_regime_header, _display_signals_table, _display_cap
 @click.option('--file', '-f', type=click.Path(), help='File with stock symbols')
 @click.option('--watchlist', '-w', 'use_watchlist', is_flag=True, help='Scan from watchlist (uses per-symbol holding days)')
 @click.option('--list', 'list_name', default=None, help='Watchlist list name to scan (use with --watchlist)')
-@click.option('--min-confidence', '-c', default=config.MIN_CONFIDENCE_THRESHOLD, help='Minimum confidence threshold')
+@click.option('--min-confidence', '-c', default=None, type=int, help='Minimum confidence threshold (default: 70 for swing, 75 for btst/long)')
 @click.option('--holding-days', '-d', default=None, type=int, help='Override holding period for all stocks (1-30)')
 @click.option('--export', '-e', type=click.Path(), help='Export results to file')
 @click.option('--format', 'export_format', type=click.Choice(['csv', 'json']), default='csv', help='Export format')
@@ -36,11 +36,15 @@ from ._helpers import _print_regime_header, _display_signals_table, _display_cap
 @click.option('--top', 'top_n', default=5, type=int, help='Max results to show (default: 5)')
 @click.option('--portfolio', '-p', default=None, help='Scan all open positions in a portfolio (e.g. divyashree-zerodha)')
 @click.option('--mode', '-m', default='btst', type=click.Choice(['btst', 'swing', 'long']), help='Scan mode: btst (1-5d), swing (7-15d), long (20-30d)')
-def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], file: Optional[str], use_watchlist: bool, list_name: Optional[str], min_confidence: int, holding_days: Optional[int], export: Optional[str], export_format: str, capital: Optional[float], fresh: bool, exact_days: bool, top_n: int, portfolio: Optional[str], mode: str):
+def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], file: Optional[str], use_watchlist: bool, list_name: Optional[str], min_confidence: Optional[int], holding_days: Optional[int], export: Optional[str], export_format: str, capital: Optional[float], fresh: bool, exact_days: bool, top_n: int, portfolio: Optional[str], mode: str):
     utils.print_banner()
 
     # Get effective capital from flag or profile
     effective_capital = get_effective_capital(capital)
+
+    # Apply mode-appropriate default threshold when user didn't explicitly set one
+    if min_confidence is None:
+        min_confidence = config.MIN_CONFIDENCE_SWING if mode == "swing" else config.MIN_CONFIDENCE_THRESHOLD
 
     # holding_days default
     if holding_days is None:
@@ -538,10 +542,14 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
         score_table.add_column("Component", style="cyan")
         score_table.add_column("Score", style="green")
         
-        score_table.add_row("Volume Score", f"{signal.volume_score}/35")
-        score_table.add_row("Momentum Score", f"{signal.momentum_score}/25")
-        score_table.add_row("Technical Score", f"{signal.technical_score}/28")
-        score_table.add_row("Pattern Score", f"{signal.pattern_score}/12")
+        if mode == "swing":
+            v_max, m_max, t_max, p_max = config.SWING_VOLUME_WEIGHT, config.SWING_MOMENTUM_WEIGHT, config.SWING_TECHNICAL_WEIGHT, config.SWING_PATTERN_WEIGHT
+        else:
+            v_max, m_max, t_max, p_max = config.VOLUME_WEIGHT, config.MOMENTUM_WEIGHT, config.TECHNICAL_WEIGHT, config.PATTERN_WEIGHT
+        score_table.add_row("Volume Score", f"{signal.volume_score}/{v_max}")
+        score_table.add_row("Momentum Score", f"{signal.momentum_score}/{m_max}")
+        score_table.add_row("Technical Score", f"{signal.technical_score}/{t_max}")
+        score_table.add_row("Pattern Score", f"{signal.pattern_score}/{p_max}")
         
         console.print(score_table)
         

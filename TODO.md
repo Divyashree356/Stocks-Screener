@@ -124,7 +124,7 @@ Each item below is a hypothesis. Pick it only if outcome data confirms the patte
 # show total invetsment amout in positions as wll
 # are we updating days bought everyday ?
 # how is book profit calculated
-# do we analyze how is nifty going to move in upcoming days 
+# do we analyze/predict how is nifty going to move in upcoming days 
 # postions should always be manually closed
 # throw a command which can help me compare two stocks 
 # can we add a testing module where i will give me agent some amount and give me a profit from thet in some span of timeyes
