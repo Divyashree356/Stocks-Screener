@@ -14,7 +14,7 @@ Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
 
 - [x] **Phase 3 backlog — mid-hold stop-outs** — scaled breathing to `holding_days // 2` (30d→15d, 25d→12d, 20d→10d). Win rate improved 66.7% → 71.1%, mid-hold stops reduced 12→8. Remaining 8 stop-outs are genuine losses (TECHM -7.5% genuine drop). Fundamentals=0 in backtest is unfixable (no historical data) — by design.
 
-- [ ] 🟢 **Phase 4 — ATR-based position thresholds** — *(after Phase 3 backtest)*. Replace hardcoded % in `position_tracker.py` with ATR multiples: breakeven SL ≥ 1.0×ATR, trailing stop ≥ 1.5×ATR, pyramid ≥ 2.0×ATR, noise floor > -0.8×ATR.
+- [x] **Phase 4 — ATR-based position thresholds** — replaced hardcoded % in `position_tracker.py:_refresh_single`. Breakeven 1.0×ATR (floor 1.5%), trailing 1.5×ATR (floor 3%), pyramid 2.0×ATR (floor 3%), noise floor -0.8×ATR. Fallback to hardcoded defaults when ATR unavailable.
 
 ---
 

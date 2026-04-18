@@ -708,3 +708,495 @@ class TestRRFix:
         r1 = get_dynamic_target(df, holding_days=1)
         r3 = get_dynamic_target(df, holding_days=3)
         assert r3["stop_loss_pct"] >= r1["stop_loss_pct"]
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 — Long mode scoring (scoring_long.py)
+# ---------------------------------------------------------------------------
+
+class TestLongFundamentalsScore:
+    def _fund(self, score):
+        f = MagicMock()
+        f.score = score
+        return f
+
+    def test_none_result_returns_zero(self):
+        from src.core.scoring_long import calculate_long_fundamentals_score
+        assert calculate_long_fundamentals_score(None) == 0
+
+    def test_none_score_returns_zero(self):
+        from src.core.scoring_long import calculate_long_fundamentals_score
+        assert calculate_long_fundamentals_score(self._fund(None)) == 0
+
+    def test_perfect_score_maps_to_weight(self):
+        from src.core.scoring_long import calculate_long_fundamentals_score
+        assert calculate_long_fundamentals_score(self._fund(5)) == config.LONG_FUNDAMENTALS_WEIGHT
+
+    def test_zero_score_maps_to_zero(self):
+        from src.core.scoring_long import calculate_long_fundamentals_score
+        assert calculate_long_fundamentals_score(self._fund(0)) == 0
+
+    def test_partial_score_linear(self):
+        from src.core.scoring_long import calculate_long_fundamentals_score
+        result = calculate_long_fundamentals_score(self._fund(3))
+        assert result == int(3 / 5 * config.LONG_FUNDAMENTALS_WEIGHT)
+
+
+class TestLongVolumeScore:
+    def test_bounds_strong_accum_spike(self):
+        from src.core.scoring_long import calculate_long_volume_score
+        stock = make_stock(volume_spike=3.0)
+        df = make_df(
+            [101, 99, 101, 99, 101, 99, 101, 99, 101, 99],
+            opens=[100] * 10,
+            volumes=[2_000_000, 500_000] * 5,
+        )
+        ind = make_indicators({"Volume_Spike": 3.0})
+        score = calculate_long_volume_score(stock, ind, df)
+        assert 0 <= score <= config.LONG_VOLUME_WEIGHT
+
+    def test_max_score_strong_accum_and_spike(self):
+        from src.core.scoring_long import calculate_long_volume_score
+        stock = make_stock(volume_spike=3.0)
+        closes = [101, 99] * 15
+        opens  = [100] * 30
+        vols   = [2_000_000 if c > o else 500_000 for c, o in zip(closes, opens)]
+        df = make_df(closes, opens=opens, volumes=vols)
+        ind = make_indicators({"Volume_Spike": 3.0})
+        score = calculate_long_volume_score(stock, ind, df)
+        assert score == config.LONG_VOLUME_WEIGHT
+
+    def test_no_spike_no_accum_zero(self):
+        from src.core.scoring_long import calculate_long_volume_score
+        stock = make_stock(volume_spike=0.5)
+        df = make_df(
+            [99, 101] * 5,
+            opens=[100] * 10,
+            volumes=[2_000_000, 500_000] * 5,  # down days have higher vol → distribution
+        )
+        ind = make_indicators({"Volume_Spike": 0.5})
+        score = calculate_long_volume_score(stock, ind, df)
+        assert score == 0
+
+    def test_nan_spike_falls_back_to_one(self):
+        from src.core.scoring_long import calculate_long_volume_score
+        stock = make_stock()
+        df = make_df([100.0] * 10)
+        ind = make_indicators({"Volume_Spike": float("nan")})
+        score = calculate_long_volume_score(stock, ind, df)
+        assert 0 <= score <= config.LONG_VOLUME_WEIGHT
+
+
+class TestLongMomentumScore:
+    def _ind(self, rsi=55.0):
+        return make_indicators({"RSI": rsi})
+
+    def test_ideal_rsi_zone_scores_highest(self):
+        from src.core.scoring_long import calculate_long_momentum_score
+        stock = make_stock()
+        df = make_df([100 + i for i in range(30)])
+        s_ideal    = calculate_long_momentum_score(stock, self._ind(55), df)
+        s_overbought = calculate_long_momentum_score(stock, self._ind(80), df)
+        assert s_ideal > s_overbought
+
+    def test_rsi_below_40_applies_penalty(self):
+        from src.core.scoring_long import calculate_long_momentum_score
+        stock = make_stock()
+        df_flat = make_df([100.0] * 30)
+        # with no 20d trend bonus, RSI < 40 should score 0 (penalty zeroes it)
+        score = calculate_long_momentum_score(stock, self._ind(35), df_flat)
+        assert score == 0
+
+    def test_bounds(self):
+        from src.core.scoring_long import calculate_long_momentum_score
+        stock = make_stock()
+        df = make_df([100 + i * 0.5 for i in range(250)])
+        score = calculate_long_momentum_score(stock, self._ind(60), df)
+        assert 0 <= score <= config.LONG_MOMENTUM_WEIGHT
+
+    def test_no_df_no_rsi_returns_zero(self):
+        from src.core.scoring_long import calculate_long_momentum_score
+        stock = make_stock()
+        ind = make_indicators({"RSI": float("nan")})
+        assert calculate_long_momentum_score(stock, ind, df=None, period_rsi=None) == 0
+
+    def test_52w_proximity_bonus_applied(self):
+        from src.core.scoring_long import calculate_long_momentum_score
+        stock = make_stock(price=100.0)
+        # df: 200 rows where close is at all-time high (near 52w high)
+        df_at_high  = make_df([100.0] * 200, highs=[100.0] * 200)
+        df_far_high = make_df([90.0]  * 200, highs=[100.0] * 200)
+        s_near = calculate_long_momentum_score(stock, self._ind(55), df_at_high)
+        stock2 = make_stock(price=90.0)
+        s_far  = calculate_long_momentum_score(stock2, self._ind(55), df_far_high)
+        assert s_near >= s_far
+
+
+class TestLongTechnicalScore:
+    def _ind(self, adx=35.0, sma_50=95.0):
+        return make_indicators({"ADX": adx, "SMA_50": sma_50})
+
+    def _df_with_sma200(self, price, sma200_level, n=210):
+        closes = [sma200_level] * (n - 1) + [price]
+        return make_df(closes)
+
+    def test_adx_below_20_returns_zero(self):
+        from src.core.scoring_long import calculate_long_technical_score
+        ind = self._ind(adx=15.0)
+        df = self._df_with_sma200(price=110, sma200_level=100)
+        assert calculate_long_technical_score(ind, df) == 0
+
+    def test_adx_20_to_30_applies_50pct_penalty(self):
+        from src.core.scoring_long import calculate_long_technical_score
+        df = self._df_with_sma200(price=110, sma200_level=100)
+        s_full    = calculate_long_technical_score(self._ind(adx=35), df)
+        s_forming = calculate_long_technical_score(self._ind(adx=25), df)
+        assert s_forming <= s_full // 2 + 1  # roughly half, allow rounding
+
+    def test_above_sma200_scores_higher_than_below(self):
+        from src.core.scoring_long import calculate_long_technical_score
+        df_above = self._df_with_sma200(price=110, sma200_level=100)
+        df_below = self._df_with_sma200(price=90,  sma200_level=100)
+        # Pass Close matching df last row so SMA200 comparison is valid
+        ind_above = make_indicators({"ADX": 35.0, "SMA_50": 95.0, "Close": 110.0})
+        ind_below = make_indicators({"ADX": 35.0, "SMA_50": 95.0, "Close": 90.0})
+        s_above = calculate_long_technical_score(ind_above, df_above)
+        s_below = calculate_long_technical_score(ind_below, df_below)
+        assert s_above > s_below
+
+    def test_bounds(self):
+        from src.core.scoring_long import calculate_long_technical_score
+        df = self._df_with_sma200(price=115, sma200_level=100)
+        score = calculate_long_technical_score(self._ind(adx=40), df)
+        assert 0 <= score <= config.LONG_TECHNICAL_WEIGHT
+
+    def test_short_df_skips_sma200(self):
+        from src.core.scoring_long import calculate_long_technical_score
+        df = make_df([100.0] * 50)  # < 200 rows
+        ind = self._ind(adx=35, sma_50=95.0)
+        score = calculate_long_technical_score(ind, df)
+        assert 0 <= score <= config.LONG_TECHNICAL_WEIGHT
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 — Swing mode scoring (scoring_swing.py)
+# ---------------------------------------------------------------------------
+
+class TestSwingVolumeScore:
+    def _ind(self, vol_spike=2.0):
+        return make_indicators({"Volume_Spike": vol_spike})
+
+    def test_returns_tuple(self):
+        from src.core.scoring_swing import calculate_swing_volume_score
+        stock = make_stock()
+        df = make_df([100.0] * 10)
+        result = calculate_swing_volume_score(stock, self._ind(), df)
+        assert isinstance(result, tuple) and len(result) == 3
+
+    def test_bounds(self):
+        from src.core.scoring_swing import calculate_swing_volume_score
+        stock = make_stock(volume_spike=3.0)
+        df = make_df([100.0] * 20)
+        total, _, _ = calculate_swing_volume_score(stock, self._ind(3.0), df, delivery_pct=65.0)
+        assert 0 <= total <= config.SWING_VOLUME_WEIGHT
+
+    def test_no_delivery_available_false(self):
+        from src.core.scoring_swing import calculate_swing_volume_score
+        stock = make_stock()
+        df = make_df([100.0] * 10)
+        _, available, delivery_score = calculate_swing_volume_score(stock, self._ind(), df, delivery_pct=None)
+        assert available is False
+        assert delivery_score == 0
+
+    def test_high_delivery_scores_delivery_max(self):
+        from src.core.scoring_swing import calculate_swing_volume_score
+        stock = make_stock()
+        df = make_df([100.0] * 10)
+        _, available, delivery_score = calculate_swing_volume_score(
+            stock, self._ind(), df, delivery_pct=config.DELIVERY_HIGH_THRESHOLD
+        )
+        assert available is True
+        assert delivery_score == config.SWING_VOLUME_WEIGHT // 2
+
+    def test_no_spike_no_accum_no_delivery_zero(self):
+        from src.core.scoring_swing import calculate_swing_volume_score
+        stock = make_stock(volume_spike=0.5, day_high=101.0, day_low=100.0, price=100.2)
+        # closes=[99,101,...]: index 0 close=99 < open=100 → down day. volumes[0]=2M so down days dominate
+        df = make_df(
+            [99, 101] * 5,
+            opens=[100] * 10,
+            volumes=[2_000_000, 500_000] * 5,  # down days get 2M, up days get 500K → distribution
+        )
+        ind = make_indicators({"Volume_Spike": 0.5})
+        total, _, _ = calculate_swing_volume_score(stock, ind, df, delivery_pct=None)
+        assert total == 0
+
+
+class TestSwingMomentumScore:
+    def test_bounds(self):
+        from src.core.scoring_swing import calculate_swing_momentum_score
+        stock = make_stock(change_pct=2.0)
+        df = make_df([100 + i * 0.5 for i in range(70)])
+        ind = make_indicators({"ATR": 2.0})
+        score = calculate_swing_momentum_score(stock, ind, df)
+        assert 0 <= score <= config.SWING_MOMENTUM_WEIGHT
+
+    def test_strong_5d_trend_scores_higher(self):
+        from src.core.scoring_swing import calculate_swing_momentum_score
+        stock = make_stock(change_pct=1.5)
+        ind = make_indicators({"ATR": 2.0})
+        # Uptrend: last 6 closes rising >3%
+        df_up   = make_df([100, 101, 102, 103, 104, 105])
+        df_flat = make_df([100, 100, 100, 100, 100, 100])
+        s_up   = calculate_swing_momentum_score(stock, ind, df_up)
+        s_flat = calculate_swing_momentum_score(stock, ind, df_flat)
+        assert s_up > s_flat
+
+    def test_no_df_no_crash(self):
+        from src.core.scoring_swing import calculate_swing_momentum_score
+        stock = make_stock(change_pct=2.0)
+        ind = make_indicators({"ATR": float("nan")})
+        score = calculate_swing_momentum_score(stock, ind, df=None)
+        assert 0 <= score <= config.SWING_MOMENTUM_WEIGHT
+
+    def test_negative_5d_trend_penalised(self):
+        from src.core.scoring_swing import calculate_swing_momentum_score
+        stock = make_stock(change_pct=0.5)
+        ind = make_indicators({"ATR": 2.0})
+        df_down = make_df([105, 104, 103, 102, 101, 100])
+        df_up   = make_df([100, 101, 102, 103, 104, 105])
+        s_down = calculate_swing_momentum_score(stock, ind, df_down)
+        s_up   = calculate_swing_momentum_score(stock, ind, df_up)
+        assert s_down < s_up
+
+
+class TestSwingTechnicalScore:
+    def _ind(self, rsi=45.0, adx=25.0, macd=1.0, macd_sig=0.5,
+             ema_20=99.0, sma_50=95.0):
+        return make_indicators({
+            "RSI": rsi, "ADX": adx,
+            "MACD": macd, "MACD_Signal": macd_sig,
+            "EMA_20": ema_20, "SMA_50": sma_50,
+        })
+
+    def test_adx_below_20_returns_zero(self):
+        from src.core.scoring_swing import calculate_swing_technical_score
+        ind = self._ind(adx=15.0)
+        assert calculate_swing_technical_score(ind, 90.0, 110.0) == 0
+
+    def test_ideal_rsi_zone_scores_highest(self):
+        from src.core.scoring_swing import calculate_swing_technical_score
+        s_ideal   = calculate_swing_technical_score(self._ind(rsi=45), 90.0, 110.0)
+        s_high    = calculate_swing_technical_score(self._ind(rsi=75), 90.0, 110.0)
+        assert s_ideal > s_high
+
+    def test_bounds(self):
+        from src.core.scoring_swing import calculate_swing_technical_score
+        score = calculate_swing_technical_score(self._ind(), 90.0, 110.0)
+        assert 0 <= score <= config.SWING_TECHNICAL_WEIGHT
+
+    def test_nan_adx_no_gate(self):
+        from src.core.scoring_swing import calculate_swing_technical_score
+        ind = self._ind(adx=float("nan"))
+        score = calculate_swing_technical_score(ind, 90.0, 110.0)
+        assert 0 <= score <= config.SWING_TECHNICAL_WEIGHT
+
+    def test_ema20_pullback_setup_scores_higher(self):
+        from src.core.scoring_swing import calculate_swing_technical_score
+        # price AT ema_20 + above sma_50 = textbook setup
+        ind_pullback = self._ind(rsi=45, ema_20=100.0, sma_50=95.0)   # price=100 = ema20
+        ind_above    = self._ind(rsi=45, ema_20=90.0, sma_50=95.0)    # price far above ema20
+        df = make_df([100.0] * 60)
+        s_pullback = calculate_swing_technical_score(ind_pullback, 90.0, 110.0, df=df)
+        s_above    = calculate_swing_technical_score(ind_above,    90.0, 110.0, df=df)
+        assert s_pullback >= s_above
+
+
+class TestSwingPatternScore:
+    def test_returns_tuple(self):
+        from src.core.scoring_swing import calculate_swing_pattern_score
+        stock = make_stock()
+        ind = make_indicators()
+        df = make_df([100.0] * 5)
+        result = calculate_swing_pattern_score(stock, ind, 95.0, 110.0, df=df)
+        assert isinstance(result, tuple) and len(result) == 3
+
+    def test_bounds(self):
+        from src.core.scoring_swing import calculate_swing_pattern_score
+        stock = make_stock(price=102.0, day_high=103.0, day_low=98.0)
+        ind = make_indicators({"EMA_20": 99.0, "SMA_50": 95.0})
+        df = make_df([100.0] * 10)
+        score, _, _ = calculate_swing_pattern_score(stock, ind, 95.0, 110.0, df=df)
+        assert 0 <= score <= config.SWING_PATTERN_WEIGHT
+
+    def test_inside_bar_detected(self):
+        from src.core.scoring_swing import calculate_swing_pattern_score
+        stock = make_stock(price=100.0)
+        ind = make_indicators()
+        # c1: wide bar; c0: inside c1
+        df = make_df(
+            [100.0, 100.0, 100.0],
+            opens=[100.0, 99.0,  100.0],
+            highs=[101.0, 102.0, 101.5],
+            lows= [99.0,  98.0,  98.5],
+        )
+        _, _, pattern = calculate_swing_pattern_score(stock, ind, 95.0, 110.0, df=df)
+        assert pattern == "Inside bar"
+
+    def test_below_sma50_penalises_trend_score(self):
+        from src.core.scoring_swing import calculate_swing_pattern_score
+        stock_above = make_stock(price=102.0)
+        stock_below = make_stock(price=92.0)
+        ind_above = make_indicators({"EMA_20": 99.0, "SMA_50": 95.0})  # price > sma50
+        ind_below = make_indicators({"EMA_20": 95.0, "SMA_50": 95.0})  # price < sma50
+        df = make_df([100.0] * 5)
+        s_above, _, _ = calculate_swing_pattern_score(stock_above, ind_above, 90.0, 110.0, df=df)
+        s_below, _, _ = calculate_swing_pattern_score(stock_below, ind_below, 90.0, 110.0, df=df)
+        assert s_above > s_below
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 — ATR-based position thresholds (_refresh_single)
+# ---------------------------------------------------------------------------
+
+class TestATRPositionThresholds:
+    """ATR multiples replace hardcoded % triggers in _refresh_single.
+
+    Test setup: entry=100, ATR=4 (4% of price).
+      breakeven_trigger = max(1.0×4, 1.5) = 4.0%
+      trailing_trigger  = max(1.5×4, 3.0) = 6.0%
+      pyramid_trigger   = max(2.0×4, 3.0) = 8.0%
+      noise_floor       = -0.8×4          = -3.2%
+    """
+
+    ENTRY = 100.0
+    ATR   = 4.0   # 4% of price
+
+    def _make_pos(self, hard_stop=95.0, sl_at_breakeven=False, days_remaining=20):
+        from src.core.models.positions import Position
+        from datetime import timedelta
+        return Position(
+            id="atr-test",
+            symbol="TEST.NS",
+            entry_price=self.ENTRY,
+            entry_date=date.today() - timedelta(days=30 - days_remaining),
+            shares=10,
+            position_value=self.ENTRY * 10,
+            hard_stop_price=hard_stop,
+            first_target_price=self.ENTRY * 1.10,
+            second_target_price=self.ENTRY * 1.20,
+            confidence_score=75,
+            market_cap_category="large_cap",
+            sl_at_breakeven=sl_at_breakeven,
+        )
+
+    def _refresh(self, pos, pnl_pct, atr=None):
+        """Run _refresh_single with patched ATR and price derived from pnl_pct."""
+        from src.trading.position_tracker import PositionTracker
+        from unittest.mock import MagicMock, patch
+
+        atr = atr if atr is not None else self.ATR
+        current_price = self.ENTRY * (1 + pnl_pct / 100)
+        df = make_df([current_price] * 30)
+        mock_fetcher = MagicMock()
+        mock_fetcher.fetch_ohlcv.return_value = df
+
+        trail_result = {
+            "trailing_stop_price": current_price - atr * 2,
+            "recent_high": current_price,
+            "atr": atr,
+            "distance_pct": atr / current_price * 100,
+        }
+
+        tracker = PositionTracker.__new__(PositionTracker)
+        tracker.positions = []
+
+        with patch("src.trading.position_tracker.calculate_trailing_stop", return_value=trail_result):
+            tracker._refresh_single(pos, mock_fetcher)
+        return pos
+
+    # ── Breakeven SL: fires at 1.0×ATR (= 4.0%) ──────────────────
+
+    def test_breakeven_triggers_at_1x_atr(self):
+        pos = self._make_pos()
+        self._refresh(pos, pnl_pct=4.5)   # 4.5% > 4.0% trigger
+        assert pos.sl_at_breakeven is True
+        assert pos.hard_stop_price == self.ENTRY
+
+    def test_breakeven_does_not_trigger_below_1x_atr(self):
+        pos = self._make_pos()
+        self._refresh(pos, pnl_pct=3.5)   # 3.5% < 4.0% trigger
+        assert pos.sl_at_breakeven is False
+
+    # ── Trailing stop: activates at 1.5×ATR (= 6.0%) ─────────────
+
+    def test_trailing_activates_at_1_5x_atr(self):
+        pos = self._make_pos()
+        self._refresh(pos, pnl_pct=6.5)   # 6.5% > 6.0% trigger
+        assert pos.trailing_stop_active is True
+
+    def test_trailing_does_not_activate_below_1_5x_atr(self):
+        pos = self._make_pos()
+        self._refresh(pos, pnl_pct=5.5)   # 5.5% < 6.0% trigger
+        assert pos.trailing_stop_active is False
+
+    # ── Pyramid: fires at 2.0×ATR (= 8.0%) ───────────────────────
+
+    def test_pyramid_triggers_at_2x_atr(self):
+        pos = self._make_pos()
+        self._refresh(pos, pnl_pct=8.5)   # 8.5% > 8.0% trigger
+        assert pos.pyramid_triggered is True
+
+    def test_pyramid_does_not_trigger_below_2x_atr(self):
+        pos = self._make_pos()
+        # atr_pct = ATR/current_price (not entry): at pnl=6%, price=106, atr_pct≈3.77%,
+        # pyramid_trigger≈7.55% — 6.0 clearly below
+        self._refresh(pos, pnl_pct=6.0)
+        assert pos.pyramid_triggered is False
+
+    # ── Noise floor: -0.8×ATR (= -3.2%) ──────────────────────────
+
+    def test_small_loss_within_noise_floor_is_hold(self):
+        pos = self._make_pos(hard_stop=80.0)   # stop far away
+        self._refresh(pos, pnl_pct=-2.5)        # -2.5% > -3.2% floor → HOLD
+        assert pos.action == "HOLD"
+
+    def test_loss_beyond_noise_floor_is_not_hold(self):
+        pos = self._make_pos(hard_stop=80.0)
+        self._refresh(pos, pnl_pct=-4.0)        # -4.0% < -3.2% floor → WATCH/AVERAGE/EXIT
+        assert pos.action != "HOLD"
+
+    # ── Fallback when ATR unavailable (atr=0) ─────────────────────
+
+    def test_fallback_breakeven_at_2pct_when_atr_zero(self):
+        pos = self._make_pos()
+        self._refresh(pos, pnl_pct=2.5, atr=0)   # 2.5% > fallback 2.0%
+        assert pos.sl_at_breakeven is True
+
+    def test_fallback_breakeven_not_at_1_5pct_when_atr_zero(self):
+        pos = self._make_pos()
+        self._refresh(pos, pnl_pct=1.5, atr=0)   # 1.5% < fallback 2.0%
+        assert pos.sl_at_breakeven is False
+
+    def test_fallback_trailing_at_3pct_when_atr_zero(self):
+        pos = self._make_pos()
+        self._refresh(pos, pnl_pct=3.5, atr=0)   # 3.5% > fallback 3.0%
+        assert pos.trailing_stop_active is True
+
+    def test_fallback_trailing_not_at_2_5pct_when_atr_zero(self):
+        pos = self._make_pos()
+        self._refresh(pos, pnl_pct=2.5, atr=0)   # 2.5% < fallback 3.0%
+        assert pos.trailing_stop_active is False
+
+    # ── Floor prevents premature triggers on low-vol stocks ───────
+
+    def test_floor_prevents_trailing_before_3pct_low_atr(self):
+        # ATR=1% → 1.5×ATR=1.5%, but floor=3.0% applies
+        pos = self._make_pos()
+        self._refresh(pos, pnl_pct=2.0, atr=1.0)   # 2.0% < floor 3.0%
+        assert pos.trailing_stop_active is False
+
+    def test_floor_triggers_trailing_above_3pct_low_atr(self):
+        pos = self._make_pos()
+        self._refresh(pos, pnl_pct=3.5, atr=1.0)   # 3.5% > floor 3.0%
+        assert pos.trailing_stop_active is True
