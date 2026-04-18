@@ -174,17 +174,32 @@ class PositionTracker:
         if trail["trailing_stop_price"] > 0:
             pos.trailing_stop_price = trail["trailing_stop_price"]
 
-        # Activate trailing stop once gain >= 3%
-        if pos.current_pnl_pct >= 3.0:
+        # ATR-based thresholds — stock-specific volatility determines trigger points.
+        # Multipliers from plan: breakeven 1.0×, trailing 1.5×, pyramid 2.0×, noise -0.8×.
+        # Floors prevent premature triggers on unusually low-ATR days.
+        atr_pct = (trail["atr"] / current_price * 100) if trail["atr"] > 0 and current_price > 0 else 0
+        if atr_pct > 0:
+            trailing_trigger  = max(1.5 * atr_pct, 3.0)
+            breakeven_trigger = max(1.0 * atr_pct, 1.5)
+            pyramid_trigger   = max(2.0 * atr_pct, 3.0)
+            noise_floor       = -0.8 * atr_pct
+        else:
+            trailing_trigger  = 3.0
+            breakeven_trigger = 2.0
+            pyramid_trigger   = 4.0
+            noise_floor       = -1.5
+
+        # Activate trailing stop once gain >= 1.5×ATR (floor 3%)
+        if pos.current_pnl_pct >= trailing_trigger:
             pos.trailing_stop_active = True
 
-        # Move SL to breakeven once gain >= 2%
-        if pos.current_pnl_pct >= 2.0 and not pos.sl_at_breakeven:
+        # Move SL to breakeven once gain >= 1.0×ATR (floor 1.5%)
+        if pos.current_pnl_pct >= breakeven_trigger and not pos.sl_at_breakeven:
             pos.sl_at_breakeven = True
             pos.hard_stop_price = pos.entry_price  # SL now at entry
 
-        # Pyramid check
-        if not pos.pyramid_triggered and pos.current_pnl_pct >= 4.0:
+        # Pyramid check — once gain >= 2.0×ATR (floor 3%)
+        if not pos.pyramid_triggered and pos.current_pnl_pct >= pyramid_trigger:
             pos.pyramid_triggered = True
             pos.pyramid_date = date.today()
 
@@ -228,13 +243,13 @@ class PositionTracker:
         if pos.pyramid_triggered and not pos.sl_at_breakeven:
             pos.action = "ADD"
             pos.action_reason = f"Up {pos.current_pnl_pct:+.1f}% — pyramid opportunity, move SL to breakeven"
-        elif pos.current_pnl_pct >= 4.0:
+        elif pos.current_pnl_pct >= pyramid_trigger:
             pos.action = "HOLD"
             pos.action_reason = f"Up {pos.current_pnl_pct:+.1f}% — trailing stop active at ₹{pos.trailing_stop_price:.0f}"
         elif pos.current_pnl_pct >= 0:
             pos.action = "HOLD"
             pos.action_reason = f"Up {pos.current_pnl_pct:+.1f}% — {'SL at breakeven' if pos.sl_at_breakeven else 'SL at ₹' + f'{pos.hard_stop_price:.0f}'}"
-        elif pos.current_pnl_pct > -1.5:
+        elif pos.current_pnl_pct > noise_floor:
             pos.action = "HOLD"
             pos.action_reason = f"Down {pos.current_pnl_pct:.1f}% — within noise, SL at ₹{pos.hard_stop_price:.0f}"
         elif pos.days_remaining >= 15:

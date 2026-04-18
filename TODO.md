@@ -32,6 +32,8 @@ Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
 
 ## Feature Enhancements
 
+- [ ] 🟢 **Unit tests for scoring functions** — no test suite exists; validation is CLI-only. Add pytest unit tests for `scoring_long.py`, `scoring_swing.py`, `scoring.py` core functions. Cover: edge cases (empty df, missing indicators), weight sum invariants, score bounds (0 ≤ score ≤ max_weight).
+
 - [ ] 🟢 **Outcome weight retuning** — after 20–30 logged trades with component scores, use `btst outcomes` component correlation to decide if scoring weights (35/28/25/12) need rebalancing.
 
 ---
