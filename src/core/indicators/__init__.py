@@ -13,6 +13,7 @@ from src.core.indicators.trend import (
     calculate_ema,
     calculate_adx,
     calculate_support_resistance,
+    calculate_swing_support_resistance,
     is_near_support,
     is_near_resistance,
 )
@@ -21,6 +22,7 @@ from src.core.indicators.volatility import (
     calculate_bollinger_bands,
     calculate_volume_spike,
     calculate_volatility,
+    detect_consolidation_breakout,
 )
 from src.core.indicators.signals import (
     calculate_close_position,
@@ -39,10 +41,12 @@ __all__ = [
     "get_rsi_signal", "get_macd_signal",
     # Trend
     "calculate_sma", "calculate_ema", "calculate_adx",
-    "calculate_support_resistance", "is_near_support", "is_near_resistance",
+    "calculate_support_resistance", "calculate_swing_support_resistance",
+    "is_near_support", "is_near_resistance",
     # Volatility
     "calculate_atr", "calculate_bollinger_bands",
     "calculate_volume_spike", "calculate_volatility",
+    "detect_consolidation_breakout",
     # Signals
     "calculate_close_position", "get_dynamic_target",
     "calculate_trailing_stop", "calculate_pyramid_signal",

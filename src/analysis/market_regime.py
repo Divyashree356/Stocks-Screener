@@ -91,6 +91,7 @@ class RegimeDetector:
                 "pcr_adjustment": pcr_adj,
                 "pcr_label": pcr_label(pcr),
                 "message": message,
+                "nifty_history": df[["Close"]].tail(15).tz_localize(None) if df.index.tz is not None else df[["Close"]].tail(15),
             }
 
         except Exception:
@@ -110,4 +111,5 @@ class RegimeDetector:
             "pcr_adjustment": 0,
             "pcr_label": "unavailable",
             "message": "Market regime unavailable — using default thresholds",
+            "nifty_history": pd.DataFrame(),
         }

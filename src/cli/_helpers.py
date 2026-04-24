@@ -31,7 +31,10 @@ def _print_regime_header(regime: dict, min_confidence: int, upcoming_events: lis
     nifty_str = f"{nifty_price:,.2f}" if nifty_price > 0 else "N/A"
     adx_str = f"{adx:.1f}" if adx > 0 else "N/A"
 
-    threshold_part = f"  threshold: {effective_threshold}" if adjustment != 0 else f"  threshold: {min_confidence}"
+    if regime_name in ("SIDEWAYS", "BEAR", "UNKNOWN"):
+        threshold_part = f"  RS gate active (>+2%→BUY, >0%→WATCH) | base confidence: {min_confidence}"
+    else:
+        threshold_part = f"  threshold: {effective_threshold}" if adjustment != 0 else f"  threshold: {min_confidence}"
 
     pcr = regime.get("pcr")
     pcr_adj = regime.get("pcr_adjustment", 0)
@@ -67,6 +70,7 @@ def _display_signals_table(signals, position_data=None, effective_threshold=None
     table.add_column("Symbol", style="cyan", no_wrap=True)
     table.add_column("Signal", style="bold")
     table.add_column("Conf", justify="right")
+    table.add_column("RS", justify="right")
     table.add_column("Price", justify="right")
     table.add_column("Del%", justify="right")
     table.add_column("Target%", justify="right")
@@ -85,6 +89,8 @@ def _display_signals_table(signals, position_data=None, effective_threshold=None
     for signal in signals:
         if signal.signal_type == "BUY":
             display_signal = "[green]BUY[/green]"
+        elif signal.signal_type == "WATCH":
+            display_signal = "[yellow]WATCH[/yellow]"
         elif signal.signal_type == "AVOID":
             display_signal = "[red]AVOID[/red]"
         else:
@@ -114,11 +120,20 @@ def _display_signals_table(signals, position_data=None, effective_threshold=None
             target_pct_display = "--"
             sl_pct_display = "--"
 
+        # RS display
+        rs = getattr(signal, "rs_value", None)
+        if rs is not None:
+            rs_color = "green" if rs >= 2.0 else "yellow" if rs >= 0 else "red"
+            rs_display = f"[{rs_color}]{rs:+.1f}%[/{rs_color}]"
+        else:
+            rs_display = "[dim]--[/dim]"
+
         display_symbol = signal.symbol.replace(".NS", "").replace(".BO", "")
         row = [
             display_symbol,
             display_signal,
             f"{signal.confidence}",
+            rs_display,
             f"₹{signal.current_price:.2f}",
             del_display,
             target_pct_display,

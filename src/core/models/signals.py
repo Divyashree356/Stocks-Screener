@@ -39,7 +39,7 @@ class BTSTSignal(BaseModel):
 
     # Delivery % data
     delivery_percent: Optional[float] = Field(None, description="Raw delivery % value")
-    delivery_score: int = Field(default=0, ge=0, le=15, description="Delivery % score (0-15 pts)")
+    delivery_score: int = Field(default=0, ge=0, le=17, description="Delivery % score (0 to VOLUME_WEIGHT//2 pts)")
     delivery_available: bool = Field(default=False, description="Whether delivery data was fetched successfully")
 
     # Close position in day's range
@@ -50,6 +50,16 @@ class BTSTSignal(BaseModel):
 
     # Smart-days: optimal holding period detected by algo (may differ from holding_period_days)
     suggested_holding_days: Optional[int] = Field(None, description="Algo-recommended holding period (smart-days mode)")
+
+    # Relative Strength vs Nifty
+    rs_value: Optional[float] = Field(None, description="RS outperformance vs Nifty (%): stock_return - nifty_return")
+    rs_lookback_days: Optional[int] = Field(None, description="Lookback window used for RS calculation")
+
+    # Delivery z-score (Phase 6)
+    delivery_zscore: Optional[float] = Field(None, description="Z-score of delivery % vs per-stock 60d rolling baseline")
+
+    # Futures premium — BTST only (Phase 9)
+    futures_premium: Optional[float] = Field(None, description="Front-month futures premium over spot (%), BTST mode only")
 
     # Market regime at signal time
     market_regime: Optional[Dict] = Field(default=None, description="Market regime dict with regime, confidence_adjustment, etc.")

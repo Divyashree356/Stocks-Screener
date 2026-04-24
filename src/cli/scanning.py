@@ -35,8 +35,9 @@ from ._helpers import _print_regime_header, _display_signals_table, _display_cap
 @click.option('--exact-days', 'exact_days', is_flag=True, help='Use exactly the specified holding days (disables smart-days)')
 @click.option('--top', 'top_n', default=5, type=int, help='Max results to show (default: 5)')
 @click.option('--portfolio', '-p', default=None, help='Scan all open positions in a portfolio (e.g. divyashree-zerodha)')
-@click.option('--mode', '-m', default='btst', type=click.Choice(['btst', 'swing', 'long']), help='Scan mode: btst (1-5d), swing (7-15d), long (20-30d)')
-def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], file: Optional[str], use_watchlist: bool, list_name: Optional[str], min_confidence: Optional[int], holding_days: Optional[int], export: Optional[str], export_format: str, capital: Optional[float], fresh: bool, exact_days: bool, top_n: int, portfolio: Optional[str], mode: str):
+@click.option('--mode', '-m', default='btst', type=click.Choice(['btst', 'swing', 'long', 'auto']), help='Scan mode: btst (1-5d), swing (7-15d), long (20-30d), auto (best tier across all)')
+@click.option('--debug', is_flag=True, help='Show all stocks with confidence + RS values before filtering')
+def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], file: Optional[str], use_watchlist: bool, list_name: Optional[str], min_confidence: Optional[int], holding_days: Optional[int], export: Optional[str], export_format: str, capital: Optional[float], fresh: bool, exact_days: bool, top_n: int, portfolio: Optional[str], mode: str, debug: bool):
     utils.print_banner()
 
     # Get effective capital from flag or profile
@@ -48,6 +49,8 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
             min_confidence = config.MIN_CONFIDENCE_SWING
         elif mode == "long":
             min_confidence = config.MIN_CONFIDENCE_LONG
+        elif mode == "auto":
+            min_confidence = min(config.MIN_CONFIDENCE_SWING, config.MIN_CONFIDENCE_LONG, config.MIN_CONFIDENCE_THRESHOLD)
         else:
             min_confidence = config.MIN_CONFIDENCE_THRESHOLD
 
@@ -165,6 +168,8 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         strategy = "Swing (7-15d)"
     elif mode == "long":
         strategy = "Long (20-30d)"
+    elif mode == "auto":
+        strategy = "Auto (best tier)"
     else:
         strategy = "BTST (1-5d)"
     
@@ -196,15 +201,12 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     # Display market regime header with events
     _print_regime_header(regime, min_confidence, upcoming_events)
 
-    # ── Sideways block — momentum signals fail in range-bound markets ─────────
-    if regime.get("regime") == "sideways":
-        console.print(
-            "\n[yellow]Market is sideways — no signals generated.[/yellow]\n"
-            "[dim]Nifty is range-bound (price between EMA50 & EMA200 or ADX < 25).\n"
-            "Momentum signals in sideways markets have 27-33% win rate — worse than random.\n"
-            "Wait for a confirmed trend before scanning.[/dim]\n"
-        )
-        return
+    # ── Regime-aware banner — no hard block, signals capped to WATCH in non-bull ─
+    regime_name = regime.get("regime", "unknown")
+    if regime_name == "sideways":
+        console.print("[yellow]⚠ Sideways market — strong setups shown as WATCH. Good for watchlist building, not trading.[/yellow]\n")
+    elif regime_name == "bear":
+        console.print("[yellow]⚠ Bear market — only very strong setups shown as WATCH. High bar, do not trade.[/yellow]\n")
 
     # ── Fetch all data in parallel, then score sequentially ──────────────────
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -221,8 +223,8 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     # 1. Bulk OHLCV — one HTTP call for all symbols
     if fresh:
         fetcher.cache = {}
-    # Long mode needs 1y data for SMA200 (200+ candles)
-    bulk_period = "1y" if mode == "long" else "3mo"
+    # Long/auto mode needs 1y data for SMA200 (200+ candles)
+    bulk_period = "1y" if mode in ("long", "auto") else "3mo"
     bulk_history = fetcher.fetch_ohlcv_bulk(ns_symbols, period=bulk_period)
 
     # 2. Parallel: stock info + earnings + delivery per symbol
@@ -234,7 +236,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         earnings = client.fetch_earnings_date(sym)
         delivery = delivery_fetcher.get_delivery_percent(sym)
         fundamentals = None
-        if mode == "long":
+        if mode in ("long", "auto"):
             from src.analysis.fundamentals_fetcher import fetch_fundamentals
             fundamentals = fetch_fundamentals(sym)
         return sym, stock, earnings, delivery, fundamentals
@@ -286,35 +288,31 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
             sig._pct_rank = rank
     signals.sort(key=lambda x: getattr(x, "_pct_rank", x.confidence), reverse=True)
 
-    # Calculate effective threshold
-    effective_threshold = min_confidence + regime.get("confidence_adjustment", 0)
+    # _determine_signal_type already applies regime-aware thresholds internally.
+    # CLI filter uses min_confidence only — no double-dip on regime adjustment.
+    effective_threshold = min_confidence
+
+    # Debug mode: show all stocks with confidence + RS before filtering
+    if debug and signals:
+        from rich.table import Table
+        debug_table = Table(title="Debug: All Stocks (pre-filter)", show_lines=False)
+        debug_table.add_column("Symbol", style="cyan", no_wrap=True)
+        debug_table.add_column("Conf", justify="right")
+        debug_table.add_column("RS%", justify="right")
+        debug_table.add_column("Signal", justify="center")
+        color_map = {"BUY": "green", "WATCH": "yellow", "HOLD": "dim", "AVOID": "red"}
+        for s in signals:
+            rs_str = f"{s.rs_value:+.1f}" if s.rs_value is not None else "N/A"
+            color = color_map.get(s.signal_type, "white")
+            sym = s.symbol.replace(".NS", "").replace(".BO", "")
+            debug_table.add_row(sym, str(s.confidence), rs_str, f"[{color}]{s.signal_type}[/{color}]")
+        console.print(debug_table)
+        console.print()
 
     # Filter by effective confidence threshold (raw score, not percentile)
-    buy_signals = [s for s in signals if s.signal_type == "BUY" and s.confidence >= effective_threshold]
+    buy_signals   = [s for s in signals if s.signal_type == "BUY"   and s.confidence >= effective_threshold]
+    watch_signals = [s for s in signals if s.signal_type == "WATCH" and s.confidence >= min_confidence]
 
-    # Signal persistence — only surface stocks confirmed across consecutive scans
-    if not portfolio:
-        from src.helpers.scan_persistence import load_last_scan, save_scan_results
-
-        def _clean(sym: str) -> str:
-            return sym.replace(".NS", "").replace(".BO", "")
-
-        current_buy_symbols = [_clean(s.symbol) for s in buy_signals]
-        prior_symbols, prior_ts = load_last_scan(source_label)
-
-        # Save current results as new baseline BEFORE filtering
-        save_scan_results(source_label, current_buy_symbols)
-
-        if prior_symbols:
-            confirmed = [s for s in buy_signals if _clean(s.symbol) in prior_symbols]
-            new_signals = [s for s in buy_signals if _clean(s.symbol) not in prior_symbols]
-            buy_signals = confirmed
-            if new_signals:
-                new_syms = ", ".join(_clean(s.symbol) for s in new_signals)
-                console.print(f"[dim]New (unconfirmed — not in prior scan): {new_syms}[/dim]")
-        else:
-            if buy_signals:
-                console.print(f"[dim]No prior scan baseline — showing all signals. Run again to confirm.[/dim]")
 
     if buy_signals:
         buy_signals = buy_signals[:top_n]
@@ -363,6 +361,16 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                     )
                     position_data[signal.symbol] = pos
 
+            # Annotate new vs confirmed signals (no filtering — just a label)
+            if not portfolio:
+                from src.helpers.scan_persistence import is_confirmed, mark_seen
+                def _clean_sym(sym: str) -> str:
+                    return sym.replace(".NS", "").replace(".BO", "")
+                new_syms = [_clean_sym(s.symbol) for s in buy_signals if not is_confirmed(_clean_sym(s.symbol), mode)]
+                if new_syms:
+                    console.print(f"[dim]New (first appearance): {', '.join(new_syms)}[/dim]")
+                mark_seen([_clean_sym(s.symbol) for s in buy_signals], mode)
+
             _display_signals_table(buy_signals, position_data=position_data)
 
             # Show capital summary if capital provided
@@ -376,6 +384,12 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                 except Exception:
                     pass
 
+    elif watch_signals and not portfolio:
+        # Non-bull regime: show WATCH candidates — no position sizing, no accuracy save
+        watch_signals = watch_signals[:top_n]
+        console.print(f"\n[yellow]Found {len(watch_signals)} WATCH candidate(s) — monitor, do not trade (showing top {min(top_n, len(watch_signals))})[/yellow]")
+        _display_signals_table(watch_signals)
+
     # Show delivery % warning only if it affects a minority of stocks (< half)
     if screener.delivery_unavailable_symbols:
         n_unavail = len(screener.delivery_unavailable_symbols)
@@ -385,19 +399,17 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
             extra = f" (+{n_unavail - 5} more)" if n_unavail > 5 else ""
             console.print(f"[dim]Delivery % unavailable: {unavail}{extra}[/dim]")
 
-    if not buy_signals:
+    if not buy_signals and not watch_signals:
         if portfolio:
             console.print("\n[dim]No ADD MORE signals — none of your holdings are showing fresh buy momentum right now.[/dim]")
             losing_count = len([p for p in portfolio_map.values() if p.current_price < p.entry_price])
             if losing_count:
                 console.print(f"[dim]{losing_count} position(s) in loss — run [bold]btst avg-candidates --portfolio {portfolio}[/bold] for averaging advice.[/dim]")
         else:
-            is_bear_market = regime.get("regime") == "bear"
-            top_signals = sorted(signals, key=lambda x: getattr(x, "_pct_rank", x.confidence), reverse=True)[:top_n]
-            _display_signals_table(top_signals, effective_threshold=effective_threshold, is_bear_market=is_bear_market, min_confidence=min_confidence)
-
-            if not is_bear_market:
-                console.print(f"\n[dim]No BUY signals met threshold ({effective_threshold}).[/dim]")
+            if regime_name in ("sideways", "bear", "unknown"):
+                console.print(f"\n[dim]No signals — RS gate: needs RS >+2% (BUY) or >0% (WATCH) + confidence ≥{config.RS_WATCH_CONFIDENCE_SIDEWAYS}.[/dim]")
+            else:
+                console.print(f"\n[dim]No signals met threshold ({effective_threshold}).[/dim]")
     
     # Export if requested
     if export:
@@ -410,7 +422,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 @cli.command()
 @click.argument('symbol')
 @click.option('--holding-days', '-d', default=None, type=int, help='Holding period in days (1-30)')
-@click.option('--mode', '-m', default='btst', type=click.Choice(['btst', 'swing', 'long']), help='Mode: btst (1-5d), swing (7-15d), long (20-30d)')
+@click.option('--mode', '-m', default='btst', type=click.Choice(['btst', 'swing', 'long', 'auto']), help='Mode: btst (1-5d), swing (7-15d), long (20-30d), auto (best tier)')
 @click.option('--debug-rsi', is_flag=True, help='Show RSI calculation debug info')
 @click.option('--fresh', is_flag=True, help='Force fresh data fetch — bypasses cache')
 @click.option('--exact-days', 'exact_days', is_flag=True, help='Use exactly the specified holding days (disables smart-days)')
@@ -528,25 +540,24 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
         regime = RegimeDetector().get_regime()
         effective_threshold = config.MIN_CONFIDENCE_THRESHOLD + regime.get("confidence_adjustment", 0)
 
-        # Use signal_type from screener as source of truth.
-        # Only add a WATCH label when regime is blocking a would-be BUY.
+        # signal_type is already regime-aware (WATCH in sideways/bear, BUY in bull)
         regime_note = None
         if signal.signal_type == "BUY":
             display_type = "[green]BUY[/green]"
+        elif signal.signal_type == "WATCH":
+            display_type = "[yellow]WATCH[/yellow]"
+            regime_note = f"Strong setup — capped to WATCH in {regime.get('regime', 'unknown').upper()} market. Monitor, do not trade."
         elif signal.signal_type == "AVOID":
             display_type = "[red]AVOID[/red]"
-        elif signal.confidence >= config.MIN_CONFIDENCE_THRESHOLD:
-            display_type = "[yellow]WATCH[/yellow]"
-            regime_note = f"Would be BUY in normal market — blocked by {regime.get('regime', 'unknown').upper()} regime (threshold: {effective_threshold})"
         else:
             display_type = "[dim]HOLD[/dim]"
-        
+
         console.print(f"\n[bold]Signal:[/bold] {display_type} (Confidence: {signal.confidence}/100)")
         holding_line = f"{signal.holding_period_days}d"
         if days_explicitly_set and signal.suggested_holding_days and signal.suggested_holding_days != holding_days:
             holding_line += f"  [dim](you asked {holding_days}d — algo recommends {signal.suggested_holding_days}d)[/dim]"
         console.print(f"[bold]Holding:[/bold] {holding_line}")
-        
+
         # Show regime note if applicable
         if regime_note:
             console.print(f"\n[yellow]{regime_note}[/yellow]")
@@ -555,16 +566,35 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
         score_table.add_column("Component", style="cyan")
         score_table.add_column("Score", style="green")
         
-        if mode == "swing":
+        # For auto mode, derive effective mode from signal's actual holding period
+        from src.core.scoring import holding_tier as _holding_tier
+        _eff_mode = mode
+        if mode == "auto" and signal.holding_period_days:
+            _tier = _holding_tier(signal.holding_period_days)
+            if _tier == "short":
+                _eff_mode = "btst"
+            elif _tier == "medium":
+                _eff_mode = "swing"
+            else:
+                _eff_mode = "long"
+
+        if _eff_mode == "swing":
             v_max, m_max, t_max, p_max = config.SWING_VOLUME_WEIGHT, config.SWING_MOMENTUM_WEIGHT, config.SWING_TECHNICAL_WEIGHT, config.SWING_PATTERN_WEIGHT
-        elif mode == "long":
+        elif _eff_mode == "long":
             v_max, m_max, t_max, p_max = config.LONG_VOLUME_WEIGHT, config.LONG_MOMENTUM_WEIGHT, config.LONG_TECHNICAL_WEIGHT, config.LONG_FUNDAMENTALS_WEIGHT
         else:
             v_max, m_max, t_max, p_max = config.VOLUME_WEIGHT, config.MOMENTUM_WEIGHT, config.TECHNICAL_WEIGHT, config.PATTERN_WEIGHT
-        score_table.add_row("Volume Score", f"{signal.volume_score}/{v_max}")
+        # When delivery data unavailable, max achievable = spike_max(17) + accum_max(10) = 27
+        if not signal.delivery_available and _eff_mode not in ("swing", "long"):
+            v_display_max = (config.VOLUME_WEIGHT // 2) + 10  # spike + accumulation only
+            delivery_note = " (no delivery data)"
+        else:
+            v_display_max = v_max
+            delivery_note = ""
+        score_table.add_row("Volume Score", f"{signal.volume_score}/{v_display_max}{delivery_note}")
         score_table.add_row("Momentum Score", f"{signal.momentum_score}/{m_max}")
         score_table.add_row("Technical Score", f"{signal.technical_score}/{t_max}")
-        if mode == "long":
+        if _eff_mode == "long":
             fund_score = signal.fundamentals_score if signal.fundamentals_score is not None else 0
             score_table.add_row("Fundamentals Score", f"{fund_score}/{p_max}")
         else:
@@ -573,7 +603,11 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
         console.print(score_table)
         
         if signal.rsi:
-            console.print(f"\nRSI: {signal.rsi:.2f}")
+            console.print(f"\nRSI(14): {signal.rsi:.2f}")
+
+        if signal.rs_value is not None:
+            rs_color = "green" if signal.rs_value >= 2.0 else "yellow" if signal.rs_value >= 0 else "red"
+            console.print(f"RS ({signal.rs_lookback_days}d vs Nifty): [{rs_color}]{signal.rs_value:+.2f}%[/{rs_color}]")
         
         if signal.suggested_entry:
             console.print(f"\nSuggested Entry: ₹{signal.suggested_entry:.2f}")

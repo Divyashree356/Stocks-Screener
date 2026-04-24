@@ -96,6 +96,47 @@ REGIME_SIDEWAYS_ADJUSTMENT = int(os.getenv("REGIME_SIDEWAYS_ADJUSTMENT", "10"))
 REGIME_BEAR_ADJUSTMENT = int(os.getenv("REGIME_BEAR_ADJUSTMENT", "25"))  # Effectively filters bear market signals
 REGIME_CACHE_MINUTES = int(os.getenv("REGIME_CACHE_MINUTES", "60"))
 
+# Relative Strength vs Nifty
+RS_LOOKBACK_BTST             = int(os.getenv("RS_LOOKBACK_BTST", "3"))
+RS_LOOKBACK_SWING            = int(os.getenv("RS_LOOKBACK_SWING", "5"))
+RS_LOOKBACK_LONG             = int(os.getenv("RS_LOOKBACK_LONG", "10"))
+RS_STRONG_THRESHOLD          = float(os.getenv("RS_STRONG_THRESHOLD", "2.0"))   # % outperformance → BUY gate
+RS_WEAK_THRESHOLD            = float(os.getenv("RS_WEAK_THRESHOLD", "0.0"))     # % outperformance → WATCH gate
+RS_BULL_DRAG_THRESHOLD       = float(os.getenv("RS_BULL_DRAG_THRESHOLD", "-3.0"))  # underperforming in bull → downgrade
+RS_BUY_CONFIDENCE_SIDEWAYS   = int(os.getenv("RS_BUY_CONFIDENCE_SIDEWAYS", "70"))
+RS_WATCH_CONFIDENCE_SIDEWAYS = int(os.getenv("RS_WATCH_CONFIDENCE_SIDEWAYS", "75"))
+RS_BUY_CONFIDENCE_BEAR       = int(os.getenv("RS_BUY_CONFIDENCE_BEAR", "82"))
+RS_WATCH_CONFIDENCE_BEAR     = int(os.getenv("RS_WATCH_CONFIDENCE_BEAR", "88"))
+# RS scoring bonus/penalty points (applied to momentum score in all modes)
+RS_SCORE_T3                  = int(os.getenv("RS_SCORE_T3",  "5"))   # rs > 3% → +5 pts
+RS_SCORE_T2                  = int(os.getenv("RS_SCORE_T2",  "4"))   # rs > 2% → +4 pts
+RS_SCORE_T1                  = int(os.getenv("RS_SCORE_T1",  "3"))   # rs > 1% → +3 pts
+RS_SCORE_T0                  = int(os.getenv("RS_SCORE_T0",  "2"))   # rs > 0% → +2 pts
+RS_SCORE_NEG1                = int(os.getenv("RS_SCORE_NEG1", "-2")) # rs < -1% → -2 pts
+RS_SCORE_NEG2                = int(os.getenv("RS_SCORE_NEG2", "-3")) # rs < -2% → -3 pts
+
+# Phase 7 — Consolidation Breakout
+CONSOLIDATION_BREAKOUT_BONUS  = int(os.getenv("CONSOLIDATION_BREAKOUT_BONUS", "3"))
+CONSOLIDATION_ATR_THRESHOLD   = float(os.getenv("CONSOLIDATION_ATR_THRESHOLD", "0.7"))
+
+# Phase 8 — Swing Point S/R
+SWING_SR_PIVOT_N        = int(os.getenv("SWING_SR_PIVOT_N", "3"))
+SWING_SR_PROXIMITY_PCT  = float(os.getenv("SWING_SR_PROXIMITY_PCT", "0.05"))
+
+# Phase 9 — Futures Premium (BTST only)
+FUTURES_PREMIUM_HIGH          = float(os.getenv("FUTURES_PREMIUM_HIGH", "0.3"))   # >0.3% → +FUTURES_PREMIUM_BONUS_HIGH pts
+FUTURES_PREMIUM_MID           = float(os.getenv("FUTURES_PREMIUM_MID",  "0.1"))   # >0.1% → +FUTURES_PREMIUM_BONUS_MID pt
+FUTURES_DISCOUNT_THRESHOLD    = float(os.getenv("FUTURES_DISCOUNT_THRESHOLD", "-0.2"))  # <-0.2% → -FUTURES_DISCOUNT_PENALTY pts
+FUTURES_PREMIUM_BONUS_HIGH    = int(os.getenv("FUTURES_PREMIUM_BONUS_HIGH", "3"))
+FUTURES_PREMIUM_BONUS_MID     = int(os.getenv("FUTURES_PREMIUM_BONUS_MID",  "1"))
+FUTURES_DISCOUNT_PENALTY      = int(os.getenv("FUTURES_DISCOUNT_PENALTY",   "3"))
+
+# Phase 6 — Delivery Z-Score
+DELIVERY_ZSCORE_HIGH    = float(os.getenv("DELIVERY_ZSCORE_HIGH", "1.5"))   # z > 1.5 → max pts
+DELIVERY_ZSCORE_MID     = float(os.getenv("DELIVERY_ZSCORE_MID",  "0.5"))   # z > 0.5 → 60%
+DELIVERY_ZSCORE_LOW     = float(os.getenv("DELIVERY_ZSCORE_LOW",  "-0.5"))  # z > -0.5 → 30%, else 0
+DELIVERY_MIN_HISTORY    = int(os.getenv("DELIVERY_MIN_HISTORY", "10"))       # days needed for valid z-score
+
 # Events Calendar Settings
 EVENTS_LOOKAHEAD_DAYS = int(os.getenv("EVENTS_LOOKAHEAD_DAYS", "3"))
 

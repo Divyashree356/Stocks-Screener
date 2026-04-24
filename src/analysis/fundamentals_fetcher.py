@@ -210,6 +210,12 @@ def _fetch_from_yfinance(symbol: str) -> Optional[FundamentalsResult]:
         rev_growth    = _get("revenueGrowth")  # already decimal (0.05 = 5%)
         profit_margin = _get("profitMargins")  # already decimal
         roe           = _get("returnOnEquity") # already decimal
+        # Fallback: EPS / bookValue when returnOnEquity missing
+        if roe is None:
+            eps = _get("trailingEps")
+            bv  = _get("bookValue")
+            if eps is not None and bv and bv > 0:
+                roe = eps / bv
 
         if all(v is None for v in [pe, de, rev_growth, profit_margin, roe]):
             return None

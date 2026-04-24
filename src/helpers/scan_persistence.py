@@ -1,55 +1,55 @@
-"""Scan result persistence — tracks BUY signals across runs for signal confirmation."""
+"""Scan result persistence — tracks BUY signals across runs for signal confirmation.
+
+Global symbol registry: a symbol is "confirmed" if it appeared as BUY in a prior
+scan with the same mode within TTL_HOURS. Source label (index set) is ignored so
+switching --indices doesn't invalidate confirmation.
+"""
 
 import json
 import logging
-from datetime import datetime, timedelta
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 _CACHE_FILE = Path("data/cache/scan_persistence.json")
-_STALE_HOURS = 24
+TTL_HOURS = 2  # symbol stays confirmed for 2 hours after last seen
 
 
-def _load_cache() -> dict:
+def _load() -> dict:
     if not _CACHE_FILE.exists():
         return {}
     try:
-        return json.loads(_CACHE_FILE.read_text())
+        data = json.loads(_CACHE_FILE.read_text())
+        cutoff = time.time() - TTL_HOURS * 3600
+        return {k: v for k, v in data.items() if v.get("ts", 0) > cutoff}
     except Exception:
         return {}
 
 
-def _save_cache(data: dict):
+def _save(data: dict) -> None:
     _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
     _CACHE_FILE.write_text(json.dumps(data, indent=2))
 
 
-def _source_key(source_label: str) -> str:
-    return source_label.lower().replace(" ", "_").replace("|", "_").replace(":", "_")
-
-
-def load_last_scan(source_label: str) -> tuple[set, datetime | None]:
-    """Return (symbols_set, timestamp) from the prior scan, or (empty set, None) if stale/missing."""
-    key = _source_key(source_label)
-    entry = _load_cache().get(key)
+def is_confirmed(symbol: str, mode: str) -> bool:
+    """True if symbol was seen as BUY in a prior scan with same mode within TTL."""
+    data = _load()
+    entry = data.get(symbol)
     if not entry:
-        return set(), None
-    try:
-        ts = datetime.fromisoformat(entry["timestamp"])
-        if datetime.now() - ts > timedelta(hours=_STALE_HOURS):
-            return set(), None
-        return set(entry["symbols"]), ts
-    except Exception:
-        return set(), None
+        return False
+    if entry.get("mode") != mode:
+        return False
+    return time.time() - entry.get("ts", 0) <= TTL_HOURS * 3600
 
 
-def save_scan_results(source_label: str, symbols: list[str]):
-    """Persist current scan's BUY symbols as the new baseline for this source."""
-    key = _source_key(source_label)
-    cache = _load_cache()
-    cache[key] = {
-        "symbols": symbols,
-        "timestamp": datetime.now().isoformat(),
-    }
-    _save_cache(cache)
+def mark_seen(symbols: list[str], mode: str) -> None:
+    """Record symbols as BUY for this mode at current timestamp."""
+    data = _load()
+    now = time.time()
+    for sym in symbols:
+        data[sym] = {"ts": now, "mode": mode}
+    # Evict entries older than TTL to keep file small
+    cutoff = now - TTL_HOURS * 3600
+    data = {k: v for k, v in data.items() if v.get("ts", 0) > cutoff}
+    _save(data)

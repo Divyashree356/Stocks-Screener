@@ -27,6 +27,7 @@ def calculate_swing_volume_score(
     indicators_data: pd.Series,
     df: pd.DataFrame,
     delivery_pct: Optional[float] = None,
+    delivery_zscore: Optional[float] = None,
 ) -> Tuple[int, bool, int]:
     """Volume score for swing mode.
 
@@ -68,14 +69,26 @@ def calculate_swing_volume_score(
     # --- Delivery score (rescaled to swing max) ---
     delivery_available = delivery_pct is not None
     if delivery_available:
-        if delivery_pct >= config.DELIVERY_HIGH_THRESHOLD:
-            delivery_score = delivery_max
-        elif delivery_pct >= config.DELIVERY_MID_THRESHOLD:
-            delivery_score = int(delivery_max * 0.67)
-        elif delivery_pct >= config.DELIVERY_LOW_THRESHOLD:
-            delivery_score = int(delivery_max * 0.33)
+        if delivery_zscore is not None:
+            # Z-score path: contextual vs stock's own baseline
+            if delivery_zscore > config.DELIVERY_ZSCORE_HIGH:
+                delivery_score = delivery_max
+            elif delivery_zscore > config.DELIVERY_ZSCORE_MID:
+                delivery_score = int(delivery_max * 0.60)
+            elif delivery_zscore > config.DELIVERY_ZSCORE_LOW:
+                delivery_score = int(delivery_max * 0.30)
+            else:
+                delivery_score = 0
         else:
-            delivery_score = 0
+            # Fixed absolute threshold fallback
+            if delivery_pct >= config.DELIVERY_HIGH_THRESHOLD:
+                delivery_score = delivery_max
+            elif delivery_pct >= config.DELIVERY_MID_THRESHOLD:
+                delivery_score = int(delivery_max * 0.67)
+            elif delivery_pct >= config.DELIVERY_LOW_THRESHOLD:
+                delivery_score = int(delivery_max * 0.33)
+            else:
+                delivery_score = 0
     else:
         delivery_score = 0
 
@@ -91,6 +104,8 @@ def calculate_swing_momentum_score(
     stock: Stock,
     indicators_data: pd.Series,
     df: pd.DataFrame = None,
+    rs_value: Optional[float] = None,
+    consolidation_breakout: bool = False,
 ) -> int:
     """Momentum score for swing mode.
 
@@ -148,7 +163,20 @@ def calculate_swing_momentum_score(
         elif pct_from_high >= -5.0:
             score += int(config.SWING_MOMENTUM_WEIGHT * 0.10)
 
-    return min(score, config.SWING_MOMENTUM_WEIGHT)
+    # Consolidation breakout bonus — computed once by caller, passed in
+    if consolidation_breakout:
+        score += config.CONSOLIDATION_BREAKOUT_BONUS
+
+    # RS vs Nifty adjustment
+    if rs_value is not None:
+        if rs_value > 3.0:    score += config.RS_SCORE_T3
+        elif rs_value > 2.0:  score += config.RS_SCORE_T2
+        elif rs_value > 1.0:  score += config.RS_SCORE_T1
+        elif rs_value > 0.0:  score += config.RS_SCORE_T0
+        elif rs_value < -2.0: score += config.RS_SCORE_NEG2
+        elif rs_value < -1.0: score += config.RS_SCORE_NEG1
+
+    return max(0, min(score, config.SWING_MOMENTUM_WEIGHT))
 
 
 # ---------------------------------------------------------------------------

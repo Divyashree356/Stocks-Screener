@@ -15,8 +15,12 @@ data/cache/
 data/history/
 data/accuracy/signals.json
 data/positions.json
+data/portfolios/
 data/backtest.db
 data/profile.json
+
+# Build artifacts
+btst_screener.egg-info/
 
 # Environment variables
 .env

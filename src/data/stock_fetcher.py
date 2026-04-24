@@ -219,7 +219,12 @@ class StockDataFetcher:
 
         if len(missing) == 1:
             sym = missing[0]
-            df = data.dropna(how="all")
+            # yf.download with group_by='ticker' always returns MultiIndex columns
+            # even for a single symbol — slice by sym to get flat (field-only) columns
+            try:
+                df = data[sym].dropna(how="all")
+            except KeyError:
+                df = data.dropna(how="all")
             if not df.empty:
                 self.cache[f"{sym}_{period}_1d"] = (datetime.now(), df)
                 result[sym] = df

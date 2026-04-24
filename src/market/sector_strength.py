@@ -1,7 +1,10 @@
 """Sector strength filter — checks if a stock's NSE sector index is trending up."""
 
+import json
 import logging
+import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Optional
 
 import pandas as pd
@@ -9,7 +12,9 @@ import yfinance as yf
 
 logger = logging.getLogger(__name__)
 
-CACHE_MINUTES = 60
+CACHE_MINUTES = 30
+_DISK_CACHE_DIR = Path("data/cache")
+_DISK_CACHE_TTL = 30 * 60  # 30 minutes in seconds
 
 # Maps yfinance `sector` field → NSE sector index ticker
 # Used as fallback when industry-level mapping is not found
@@ -135,16 +140,49 @@ class SectorStrength:
             return BONUS_STRONG_SECTOR, f"Strong sector ({sector_short} above SMA20 & SMA50)"
         return 0, None
 
+    def _disk_cache_path(self, ticker: str) -> Path:
+        safe = ticker.replace("^", "").replace("/", "_")
+        return _DISK_CACHE_DIR / f"sector_{safe}.json"
+
+    def _load_disk_cache(self, ticker: str) -> Optional[str]:
+        try:
+            path = self._disk_cache_path(ticker)
+            if not path.exists():
+                return None
+            data = json.loads(path.read_text())
+            if time.time() - data.get("_ts", 0) > _DISK_CACHE_TTL:
+                return None
+            return data.get("trend")
+        except Exception:
+            return None
+
+    def _save_disk_cache(self, ticker: str, trend: str) -> None:
+        try:
+            _DISK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            self._disk_cache_path(ticker).write_text(
+                json.dumps({"_ts": time.time(), "trend": trend})
+            )
+        except Exception:
+            pass
+
     def _get_trend(self, ticker: str) -> Optional[str]:
         """Return 'strong', 'neutral', or 'weak'. None if data unavailable."""
+        # In-memory cache (same process)
         if ticker in self._cache:
             cached_at, trend = self._cache[ticker]
             if datetime.now() - cached_at < timedelta(minutes=CACHE_MINUTES):
                 return trend
 
+        # Disk cache (survives across processes)
+        trend = self._load_disk_cache(ticker)
+        if trend is not None:
+            self._cache[ticker] = (datetime.now(), trend)
+            return trend
+
         trend = self._calculate_trend(ticker)
         if trend is not None:
             self._cache[ticker] = (datetime.now(), trend)
+            self._save_disk_cache(ticker, trend)
         return trend
 
     def _calculate_trend(self, ticker: str) -> Optional[str]:

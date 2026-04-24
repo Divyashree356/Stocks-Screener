@@ -131,8 +131,15 @@ def calculate_volume_accumulation_score(df: pd.DataFrame, tier: str) -> int:
         return 0
 
 
-def calculate_delivery_score(delivery_pct: Optional[float], symbol: str) -> tuple[int, bool]:
+def calculate_delivery_score(
+    delivery_pct: Optional[float],
+    symbol: str,
+    delivery_zscore: Optional[float] = None,
+) -> tuple[int, bool]:
     """Calculate delivery % sub-score (0-15 pts, half of VOLUME_WEIGHT).
+
+    When delivery_zscore is available, uses per-stock rolling baseline instead
+    of fixed thresholds. Stock at 45% when normally 70% → low score.
 
     Returns:
         Tuple of (score, delivery_available)
@@ -142,6 +149,18 @@ def calculate_delivery_score(delivery_pct: Optional[float], symbol: str) -> tupl
     if delivery_pct is None:
         return 0, False
 
+    # Z-score path: contextual scoring vs stock's own baseline
+    if delivery_zscore is not None:
+        if delivery_zscore > config.DELIVERY_ZSCORE_HIGH:
+            return max_pts, True
+        elif delivery_zscore > config.DELIVERY_ZSCORE_MID:
+            return int(max_pts * 0.60), True
+        elif delivery_zscore > config.DELIVERY_ZSCORE_LOW:
+            return int(max_pts * 0.30), True
+        else:
+            return 0, True
+
+    # Fallback: fixed absolute thresholds
     if delivery_pct >= config.DELIVERY_HIGH_THRESHOLD:
         return max_pts, True
     elif delivery_pct >= config.DELIVERY_MID_THRESHOLD:
@@ -161,6 +180,9 @@ def calculate_momentum_score(
     indicators_data: pd.Series,
     df: pd.DataFrame = None,
     tier: str = "short",
+    rs_value: Optional[float] = None,
+    futures_premium: Optional[float] = None,
+    consolidation_breakout: bool = False,
 ) -> int:
     """Calculate momentum-based score (0-MOMENTUM_WEIGHT).
 
@@ -233,6 +255,17 @@ def calculate_momentum_score(
                 score += int(config.MOMENTUM_WEIGHT * 0.3)
             elif pct_from_high >= -3.0:                        # within 3% — approaching breakout
                 score += int(config.MOMENTUM_WEIGHT * 0.15)
+        # Consolidation breakout bonus — computed once by caller, passed in
+        if consolidation_breakout:
+            score += config.CONSOLIDATION_BREAKOUT_BONUS
+        # Futures premium — BTST-specific overnight edge (market hours only)
+        if futures_premium is not None:
+            if futures_premium > config.FUTURES_PREMIUM_HIGH:
+                score += config.FUTURES_PREMIUM_BONUS_HIGH
+            elif futures_premium > config.FUTURES_PREMIUM_MID:
+                score += config.FUTURES_PREMIUM_BONUS_MID
+            elif futures_premium < config.FUTURES_DISCOUNT_THRESHOLD:
+                score -= config.FUTURES_DISCOUNT_PENALTY
 
     elif tier == "medium":
         # Medium: daily change still matters but 5-day trend is key
@@ -279,7 +312,16 @@ def calculate_momentum_score(
             elif twenty_day_return > 0:
                 score += int(config.MOMENTUM_WEIGHT * 0.2)
 
-    return min(score, config.MOMENTUM_WEIGHT)
+    # RS vs Nifty adjustment — applies to all tiers, all regimes
+    if rs_value is not None:
+        if rs_value > 3.0:    score += config.RS_SCORE_T3
+        elif rs_value > 2.0:  score += config.RS_SCORE_T2
+        elif rs_value > 1.0:  score += config.RS_SCORE_T1
+        elif rs_value > 0.0:  score += config.RS_SCORE_T0
+        elif rs_value < -2.0: score += config.RS_SCORE_NEG2
+        elif rs_value < -1.0: score += config.RS_SCORE_NEG1
+
+    return max(0, min(score, config.MOMENTUM_WEIGHT))
 
 
 # ---------------------------------------------------------------------------

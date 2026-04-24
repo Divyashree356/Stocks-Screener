@@ -80,9 +80,24 @@ class StockClient:
         """Parse Yahoo Finance data into Stock model."""
         try:
             info = data.get("info", {})
-            
-            current_price = info.get("currentPrice") or info.get("regularMarketPrice")
+            fast_info = data.get("fast_info")
+
+            # fast_info.last_price is more reliable for live price than info.currentPrice
+            current_price = None
+            if fast_info is not None:
+                try:
+                    current_price = fast_info.last_price
+                except Exception:
+                    pass
+            if not current_price:
+                current_price = info.get("currentPrice") or info.get("regularMarketPrice")
+
             previous_close = info.get("previousClose")
+            if not previous_close and fast_info is not None:
+                try:
+                    previous_close = fast_info.previous_close
+                except Exception:
+                    pass
             
             if not current_price or not previous_close:
                 return None

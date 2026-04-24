@@ -15,11 +15,25 @@ class DeliveryFetcher:
         self.session = requests.Session()
         self.session.headers.update(
             {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.0",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 "Accept": "application/json, text/plain, */*",
                 "Accept-Language": "en-US,en;q=0.9",
+                "Referer": "https://www.nseindia.com/",
             }
         )
+        self._cookies_initialized = False
+
+    def _init_cookies(self) -> bool:
+        """Hit NSE homepage to get session cookies. Required before API calls."""
+        if self._cookies_initialized:
+            return True
+        try:
+            self.session.get("https://www.nseindia.com", timeout=10)
+            self._cookies_initialized = True
+            return True
+        except Exception as e:
+            logger.debug(f"NSE cookie init failed: {e}")
+            return False
 
     def _strip_suffix(self, symbol: str) -> str:
         """Remove .NS or .BO suffix."""
@@ -54,17 +68,21 @@ class DeliveryFetcher:
     def _fetch_via_nse_api(self, symbol: str) -> Optional[float]:
         """Fetch directly from NSE API."""
         try:
+            if not self._init_cookies():
+                return None
             url = f"https://www.nseindia.com/api/quote-equity?symbol={symbol}&section=trade_info"
             response = self.session.get(url, timeout=10)
             response.raise_for_status()
             data = response.json()
 
+            # Primary path: securityWiseDP.deliveryToTradedQuantity
+            sdp = data.get("securityWiseDP", {})
+            if sdp and "deliveryToTradedQuantity" in sdp:
+                return float(sdp["deliveryToTradedQuantity"])
+
+            # Fallback: top-level (older NSE API format)
             if "deliveryToTradedQuantity" in data:
                 return float(data["deliveryToTradedQuantity"])
-
-            # Alternative field name
-            if "delivery" in data:
-                return float(data["delivery"])
 
         except Exception as e:
             logger.debug(f"NSE API fetch failed for {symbol}: {e}")

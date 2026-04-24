@@ -615,16 +615,16 @@ class TestBullThreshold:
         assert s._determine_signal_type(70, make_stock(), tier="short", delivery_available=True) == "BUY"
 
     def test_sideways_short_tier_threshold_is_87(self):
-        # sideways short: MIN_CONFIDENCE_THRESHOLD(75) + sideways_adj(12) = 87
+        # sideways short (no RS data): MIN_CONFIDENCE_THRESHOLD(75) + sideways_adj(12) = 87 → WATCH not BUY
         s = self._screener_with_regime("sideways")
         assert s._determine_signal_type(86, make_stock(), tier="short", delivery_available=True) == "HOLD"
-        assert s._determine_signal_type(87, make_stock(), tier="short", delivery_available=True) == "BUY"
+        assert s._determine_signal_type(87, make_stock(), tier="short", delivery_available=True) == "WATCH"
 
     def test_bear_short_tier_threshold_is_85(self):
-        # bear short: MIN_CONFIDENCE_THRESHOLD(75) + bear_adj(10) = 85
+        # bear short (no RS data): MIN_CONFIDENCE_THRESHOLD(75) + bear_adj(10) = 85 → WATCH not BUY
         s = self._screener_with_regime("bear")
         assert s._determine_signal_type(84, make_stock(), tier="short", delivery_available=True) == "HOLD"
-        assert s._determine_signal_type(85, make_stock(), tier="short", delivery_available=True) == "BUY"
+        assert s._determine_signal_type(85, make_stock(), tier="short", delivery_available=True) == "WATCH"
 
     def test_unknown_regime_treated_as_bear(self):
         s = self._screener_with_regime("unknown")

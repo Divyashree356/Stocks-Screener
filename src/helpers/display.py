@@ -3,7 +3,7 @@
 
 def get_signal_emoji(signal_type: str) -> str:
     """Get emoji for signal type."""
-    emojis = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡", "AVOID": "⚠️"}
+    emojis = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡", "AVOID": "⚠️", "WATCH": "👁"}
     return emojis.get(signal_type, "⚪")
 
 

@@ -1,6 +1,6 @@
 # BTST Screener — TODO
 
-Last updated: 2026-04-18
+Last updated: 2026-04-19
 
 ---
 
@@ -16,9 +16,30 @@ Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
 
 - [x] **Phase 4 — ATR-based position thresholds** — replaced hardcoded % in `position_tracker.py:_refresh_single`. Breakeven 1.0×ATR (floor 1.5%), trailing 1.5×ATR (floor 3%), pyramid 2.0×ATR (floor 3%), noise floor -0.8×ATR. Fallback to hardcoded defaults when ATR unavailable.
 
+- [x] **`--mode auto`** — cross-tier best-signal selection restored. `BTSTScreener(mode="auto")` evaluates all 9 tiers (1,3,5,7,10,15,20,25,30d); each stock picks best tier via `_best_tier_signal`. Scoring routes via `_effective_mode(holding_days)` (btst≤5d, swing≤15d, long>15d). `scanning.py` uses 1y data + fundamentals for auto mode. Also fixed pre-existing bug: `fetch_ohlcv_bulk` single-symbol path now returns flat columns (was returning MultiIndex).
+
+- [x] **Regime-aware WATCH signals** — removed sideways hard block. `_determine_signal_type` now returns `WATCH` (not `BUY`) in sideways/bear. Earnings + R:R gates also downgrade `WATCH→HOLD`. `scanning.py` shows WATCH candidates with "monitor, do not trade" header — no position sizing, no accuracy save. `--ignore-regime` flag removed. Bull→BUY, sideways/bear→WATCH, threshold unchanged.
 ---
 
 ## Bugs to Fix
+
+- [x] **`scan_persistence.py` dead code** — wired `is_confirmed`/`mark_seen` in `scanning.py`. Shows "New (first appearance)" label for signals not seen in prior 2h scan. No filtering — pure annotation.
+
+- [x] **`detect_consolidation_breakout` double-call + late imports** — computed once in `screener.py:_generate_signal_from_df`, passed as `consolidation_breakout: bool` param to `calculate_momentum_score` and `calculate_swing_momentum_score`. Module-level import added to `screener.py`. Late imports removed from `scoring.py` and `scoring_swing.py`.
+
+- [x] **`delivery_history.py` hardcoded column index** — replaced `parts[12]` with header-based `DELIV_PER` column lookup. Resilient to NSE bhavcopy format changes.
+
+- [x] **`rs_lookback` dict allocated each call** — hoisted to module-level `_RS_LOOKBACK` constant in `screener.py`.
+
+- [x] **`delivery_score le=20` inaccurate** — corrected to `le=17` (`VOLUME_WEIGHT//2`) in `models/signals.py`.
+
+- [x] **No user feedback during bootstrap** — added `logger.info` to `bootstrap_delivery_history` so first-run fetch is visible.
+
+- [x] **`delivery_history.py` — wrong z-score math** — fixed variance to use sample std (`/ (len-1)`).
+
+- [x] **RS thresholds hardcoded in 3 files** — moved to `config.py` as `RS_SCORE_T3/T2/T1/T0/NEG1/NEG2`. All 3 scoring files now use config.
+
+- [x] **`scan_persistence.py` — stale entries not evicted on load** — `_load()` now filters out expired entries on every read. Crash-safe.
 
 ---
 
@@ -65,9 +86,7 @@ Each item below is a hypothesis. Pick it only if outcome data confirms the patte
   points or volume nodes. SL placed just below a real support level is more accurate than
   ATR × 1.5 alone. *Pick if: stop losses are hit within 1 ATR of entry (too tight).*
 
-- [ ] **Smart-days misses 1d and 3d tiers** — tier representatives are 5d/15d/25d. Pure BTST
-  (1d) and 3d setups are never scored. *Pick if: manual 1d analysis consistently outperforms
-  the 5d smart-days pick.*
+- [x] **Smart-days misses 1d and 3d tiers** — resolved by `--mode auto` which evaluates all 9 tiers (1,3,5,7,10,15,20,25,30d). Pure BTST (1d) and 3d now scored.
 
 
 # IGNORE
@@ -90,3 +109,6 @@ Each item below is a hypothesis. Pick it only if outcome data confirms the patte
 # postions should always be manually closed
 # throw a command which can help me compare two stocks 
 # can we add a testing module where i will give me agent some amount and give me a profit from thet in some span of timeyes
+
+
+❯ update claude md with new architectire and all changes , include the once which we have not committed will commit them later  

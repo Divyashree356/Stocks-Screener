@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import config
 
 
 def calculate_atr(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
@@ -46,6 +47,42 @@ def calculate_volume_spike(volume: pd.Series, period: int = 20) -> pd.Series:
 def calculate_volatility(prices: pd.Series, period: int = 20) -> pd.Series:
     """Calculate price volatility (standard deviation)."""
     return prices.pct_change().rolling(window=period).std() * 100
+
+
+def detect_consolidation_breakout(df: pd.DataFrame, lookback: int = 10) -> tuple:
+    """Detect breakout from a tight consolidation range.
+
+    Consolidation: ATR compressed — 10d avg ATR < CONSOLIDATION_ATR_THRESHOLD (0.7) × 20d avg ATR.
+    Breakout: today's close above the highest high in the lookback window (excludes today).
+
+    Requires df to have ATR column (produced by calculate_all_indicators).
+
+    Returns:
+        (is_consolidation_breakout: bool, compression_ratio: float)
+    """
+    if df is None or "ATR" not in df.columns or len(df) < lookback + 10:
+        return False, 1.0
+
+    atr = df["ATR"].dropna()
+    if len(atr) < 20:
+        return False, 1.0
+
+    atr_10d = float(atr.iloc[-10:].mean())
+    atr_20d = float(atr.iloc[-20:].mean())
+    if atr_20d == 0:
+        return False, 1.0
+
+    compression_ratio = atr_10d / atr_20d
+    consolidation = compression_ratio < config.CONSOLIDATION_ATR_THRESHOLD
+
+    if len(df) < lookback + 2:
+        return False, compression_ratio
+
+    range_high = float(df["High"].iloc[-(lookback + 1):-1].max())
+    current_close = float(df["Close"].iloc[-1])
+    breakout = current_close > range_high
+
+    return consolidation and breakout, round(compression_ratio, 3)
 
 
 def calculate_vwap(df: pd.DataFrame, period: int = 20) -> pd.Series:

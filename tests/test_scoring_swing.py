@@ -540,10 +540,10 @@ class TestSwingModeThreshold:
         assert s._determine_signal_type(65, make_stock(), tier="short", delivery_available=True) == "BUY"
 
     def test_swing_sideways_threshold_is_75_plus_adj(self):
-        # swing medium tier: sideways_adj=8 → threshold = 75 + 8 = 83
+        # swing medium tier (no RS): sideways_adj=8 → threshold = 75 + 8 = 83 → WATCH not BUY
         s = self._screener("sideways", mode="swing")
         assert s._determine_signal_type(82, make_stock(), tier="medium", delivery_available=True) == "HOLD"
-        assert s._determine_signal_type(83, make_stock(), tier="medium", delivery_available=True) == "BUY"
+        assert s._determine_signal_type(83, make_stock(), tier="medium", delivery_available=True) == "WATCH"
 
     def test_swing_no_delivery_normalization(self):
         # delivery_available=False + swing mode: normalization skipped → same threshold

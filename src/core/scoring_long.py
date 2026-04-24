@@ -59,6 +59,7 @@ def calculate_long_momentum_score(
     indicators_data: pd.Series,
     df: pd.DataFrame = None,
     period_rsi: float = None,
+    rs_value: Optional[float] = None,
 ) -> int:
     """Momentum score for long mode.
 
@@ -113,6 +114,15 @@ def calculate_long_momentum_score(
                 score += int(config.LONG_MOMENTUM_WEIGHT * 0.20)   # near/at 52w high
             elif pct_from_52w >= -5.0:
                 score += int(config.LONG_MOMENTUM_WEIGHT * 0.10)
+
+    # RS vs Nifty adjustment
+    if rs_value is not None:
+        if rs_value > 3.0:    score += config.RS_SCORE_T3
+        elif rs_value > 2.0:  score += config.RS_SCORE_T2
+        elif rs_value > 1.0:  score += config.RS_SCORE_T1
+        elif rs_value > 0.0:  score += config.RS_SCORE_T0
+        elif rs_value < -2.0: score += config.RS_SCORE_NEG2
+        elif rs_value < -1.0: score += config.RS_SCORE_NEG1
 
     return max(0, min(score, config.LONG_MOMENTUM_WEIGHT))
 

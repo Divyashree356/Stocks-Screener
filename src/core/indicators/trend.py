@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import config
 
 
 def calculate_sma(prices: pd.Series, period: int = 20) -> pd.Series:
@@ -82,6 +83,81 @@ def calculate_support_resistance(df: pd.DataFrame, window: int = 20) -> tuple:
 
     resistance = recent_highs.iloc[-1]
     support = recent_lows.iloc[-1]
+
+    return support, resistance
+
+
+def calculate_swing_support_resistance(
+    df: pd.DataFrame,
+    n: int = None,
+    proximity_pct: float = None,
+) -> tuple:
+    """Pivot-based support and resistance — tighter and price-action derived.
+
+    Pivot high: high[i] is a local peak — greater than all highs in [i-n:i] and [i+1:i+n+1].
+    Pivot low: symmetric.
+
+    Resistance = nearest pivot high ABOVE current price within proximity_pct.
+    Support    = nearest pivot low  BELOW current price within proximity_pct.
+
+    Fallback to calculate_support_resistance() when no nearby pivots found.
+
+    Args:
+        df: OHLCV DataFrame (needs High, Low, Close columns)
+        n: pivot window size (default SWING_SR_PIVOT_N = 3)
+        proximity_pct: max distance from current price to count as nearby (default 0.05 = 5%)
+
+    Returns:
+        tuple: (support_level, resistance_level)
+    """
+    if n is None:
+        n = config.SWING_SR_PIVOT_N
+    if proximity_pct is None:
+        proximity_pct = config.SWING_SR_PROXIMITY_PCT
+
+    # Need at least 2n+1 candles to identify a pivot
+    if df is None or len(df) < 2 * n + 1:
+        w = min(20, len(df)) if df is not None and len(df) > 0 else 20
+        return calculate_support_resistance(df, window=w)
+
+    highs  = df["High"].values
+    lows   = df["Low"].values
+    closes = df["Close"].values
+    current_price = float(closes[-1])
+
+    pivot_highs = []
+    pivot_lows  = []
+
+    # Scan all candles except the last n (need right-side confirmation)
+    for i in range(n, len(df) - n):
+        left_h  = highs[i - n:i]
+        right_h = highs[i + 1:i + n + 1]
+        if highs[i] > left_h.max() and highs[i] > right_h.max():
+            pivot_highs.append(float(highs[i]))
+
+        left_l  = lows[i - n:i]
+        right_l = lows[i + 1:i + n + 1]
+        if lows[i] < left_l.min() and lows[i] < right_l.min():
+            pivot_lows.append(float(lows[i]))
+
+    # Resistance: closest pivot high above current price within proximity_pct
+    upper_bound = current_price * (1 + proximity_pct)
+    candidates_r = [p for p in pivot_highs if current_price < p <= upper_bound]
+    resistance = min(candidates_r) if candidates_r else None
+
+    # Support: closest pivot low below current price within proximity_pct
+    lower_bound = current_price * (1 - proximity_pct)
+    candidates_s = [p for p in pivot_lows if lower_bound <= p < current_price]
+    support = max(candidates_s) if candidates_s else None
+
+    # Fallback to rolling S/R when no pivots found nearby
+    # Use adaptive window so short dfs don't produce NaN
+    fallback_window = min(20, len(df))
+    fallback_s, fallback_r = calculate_support_resistance(df, window=fallback_window)
+    if support is None:
+        support = fallback_s
+    if resistance is None:
+        resistance = fallback_r
 
     return support, resistance
 
