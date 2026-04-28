@@ -1,6 +1,7 @@
-"""Scanning commands: scan, analyze, stocks."""
+"""Scanning commands: scan, analyze, stocks, simulate."""
 
 from typing import Optional
+from datetime import date, timedelta
 
 import click
 import pandas as pd
@@ -16,7 +17,7 @@ from src.storage.profile import get_effective_capital, get_lookback_days
 from src import helpers as utils
 from src.trading.position_tracker import PositionTracker
 from ._group import cli, console, accuracy_tracker
-from ._helpers import _print_regime_header, _display_signals_table, _display_capital_summary, _display_add_more_table
+from ._helpers import _print_regime_header, _display_signals_table, _display_capital_summary, _display_add_more_table, _print_market_context, _print_global_cues, _print_gift_nifty
 
 
 @cli.command()
@@ -208,6 +209,26 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     elif regime_name == "bear":
         console.print("[yellow]⚠ Bear market — only very strong setups shown as WATCH. High bar, do not trade.[/yellow]\n")
 
+    # ── Market context (VIX + PCR) — BTST and Swing only ────────────────────
+    vix_multiplier = 1.0
+    global_multiplier = 1.0
+    gcues = None
+    if mode in ("btst", "swing", "auto"):
+        from src.market.vix_pcr import fetch_market_context
+        from src.market.global_cues import fetch_global_cues
+        mctx = fetch_market_context()
+        gcues = fetch_global_cues()
+        vix_multiplier = mctx.vix_size_multiplier
+        global_multiplier = gcues.allocation_multiplier
+        _print_market_context(mctx, mode)
+        _print_global_cues(gcues)
+        if mode == "btst":
+            try:
+                from src.market.gift_nifty import fetch_gift_nifty
+                _print_gift_nifty(fetch_gift_nifty())
+            except Exception:
+                pass
+
     # ── Fetch all data in parallel, then score sequentially ──────────────────
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -357,7 +378,8 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                         entry_price=signal.suggested_entry or signal.current_price,
                         stop_loss_pct=sl_pct,
                         confidence=signal.confidence,
-                        market_cap_category=signal.market_cap_category
+                        market_cap_category=signal.market_cap_category,
+                        vix_multiplier=vix_multiplier,
                     )
                     position_data[signal.symbol] = pos
 
@@ -371,11 +393,49 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                     console.print(f"[dim]New (first appearance): {', '.join(new_syms)}[/dim]")
                 mark_seen([_clean_sym(s.symbol) for s in buy_signals], mode)
 
-            _display_signals_table(buy_signals, position_data=position_data)
+            # Allocation % — relative sizing adjusted by VIX + global cues
+            total_conf = sum(s.confidence for s in buy_signals) or 1
+            allocation_data = {
+                s.symbol: round((s.confidence / total_conf) * 100 * vix_multiplier * global_multiplier)
+                for s in buy_signals
+            }
+
+            # ── Bulk/block deal lookup (auto-fetched, daily cache) ──────────────
+            buy_symbols = None
+            try:
+                from src.market.bulk_deals import fetch_deals
+                _deals = fetch_deals()
+                buy_symbols = _deals.all_buy_symbols()
+            except Exception:
+                pass
+
+            _display_signals_table(buy_signals, position_data=position_data, allocation_data=allocation_data, bulk_buy_symbols=buy_symbols)
 
             # Show capital summary if capital provided
             if capital and position_data:
                 _display_capital_summary(capital, position_data)
+
+            # Bulk deal callouts
+            if buy_symbols:
+                flagged = [s for s in buy_signals if s.symbol.replace(".NS", "").replace(".BO", "") in buy_symbols]
+                if flagged:
+                    console.print("\n[bold cyan]Institutional Activity (today)[/bold cyan]")
+                    for sig in flagged:
+                        sym = sig.symbol.replace(".NS", "").replace(".BO", "")
+                        deals = _deals.buys_for(sym)
+                        for d in deals:
+                            console.print(f"  [cyan]{sym}[/cyan]  {d.deal_type.upper()}  {d.client_name}  BUY {d.qty:,} @ ₹{d.price:.2f}")
+
+            # ── Entry logging hints ───────────────────────────────────────────
+            console.print("\n[dim]To log entries:[/dim]")
+            for signal in buy_signals:
+                sym = signal.symbol.replace(".NS", "").replace(".BO", "")
+                price = signal.suggested_entry or signal.current_price
+                sl = signal.suggested_stop_loss
+                cmd = f"  btst position-add {sym} --price {price:.2f} -c {signal.confidence}"
+                if sl:
+                    cmd += f" --sl {sl:.2f}"
+                console.print(f"[dim]{cmd}[/dim]")
 
             # Auto-save BUY signals to accuracy tracker
             for signal in buy_signals:
@@ -397,7 +457,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         if n_unavail < n_total / 2:
             unavail = ", ".join(s.replace(".NS", "") for s in screener.delivery_unavailable_symbols[:5])
             extra = f" (+{n_unavail - 5} more)" if n_unavail > 5 else ""
-            console.print(f"[dim]Delivery % unavailable: {unavail}{extra}[/dim]")
+            console.print(f"[dim]ℹ Delivery data unavailable for: {unavail}{extra}[/dim]")
 
     if not buy_signals and not watch_signals:
         if portfolio:
@@ -552,7 +612,20 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
         else:
             display_type = "[dim]HOLD[/dim]"
 
-        console.print(f"\n[bold]Signal:[/bold] {display_type} (Confidence: {signal.confidence}/100)")
+        # Suggested allocation for analyze (single stock — absolute tier-based)
+        if signal.signal_type in ("BUY", "WATCH"):
+            from src.market.vix_pcr import fetch_market_context
+            from src.market.global_cues import fetch_global_cues
+            _mctx = fetch_market_context()
+            _gcues = fetch_global_cues()
+            _vix_m = _mctx.vix_size_multiplier
+            _glob_m = _gcues.allocation_multiplier
+            _base = 10 if signal.confidence >= 85 else 7 if signal.confidence >= 75 else 5 if signal.confidence >= 65 else 3
+            _alloc = round(_base * _vix_m * _glob_m)
+            _alloc_note = f"  [dim](VIX ×{_vix_m} · Global {_gcues.sentiment} ×{_glob_m})[/dim]" if _vix_m < 1.0 or _glob_m < 1.0 else ""
+            console.print(f"\n[bold]Signal:[/bold] {display_type} (Confidence: {signal.confidence}/100)  |  Suggested allocation: [cyan]{_alloc}% of capital[/cyan]{_alloc_note}")
+        else:
+            console.print(f"\n[bold]Signal:[/bold] {display_type} (Confidence: {signal.confidence}/100)")
         holding_line = f"{signal.holding_period_days}d"
         if days_explicitly_set and signal.suggested_holding_days and signal.suggested_holding_days != holding_days:
             holding_line += f"  [dim](you asked {holding_days}d — algo recommends {signal.suggested_holding_days}d)[/dim]"
@@ -705,3 +778,167 @@ def stocks(index_name: str):
         table.add_row(str(i), symbol)
     
     console.print(table)
+
+@cli.command()
+@click.option("--index", "-i", default=None, help="NSE index (default: profile default_index)")
+@click.option("--indices", default=None, help="Comma-separated indices, e.g. nifty50,niftybank")
+@click.option("--period", default="6mo", type=click.Choice(["3mo", "6mo", "1y"]), show_default=True,
+              help="Lookback period for simulation")
+@click.option("--holding-days", "-d", default=5, type=int, show_default=True,
+              help="Holding period per trade in days")
+@click.option("--capital", "-C", default=None, type=float, help="Virtual capital (default: profile capital)")
+@click.option("--max-positions", default=10, type=int, show_default=True,
+              help="Max concurrent positions")
+@click.option("--min-confidence", default=75, type=int, show_default=True,
+              help="Minimum confidence to enter a trade")
+@click.option("--mode", "-m", default="btst", type=click.Choice(["btst", "swing", "long", "auto"]),
+              show_default=True, help="Scoring mode: btst (1-5d), swing (7-15d), long (20-30d), auto (best tier)")
+@click.option("--skip-bootstrap", is_flag=True, default=False,
+              help="Skip delivery data download (faster, uses delivery=0)")
+@click.option("--sideways-adj", default=None, type=int,
+              help="Override sideways regime confidence penalty (default: tier-based 8/12)")
+@click.option("--bear-adj", default=None, type=int,
+              help="Override bear regime confidence penalty (default: tier-based 18/10)")
+@click.option("--adaptive-holding", is_flag=True, default=False,
+              help="Option B: bull=15d hold, sideways/bear=10d (ignores --holding-days)")
+@click.option("--lower-ext-gates", is_flag=True, default=False,
+              help="Option A: relaxed extension thresholds (bear>=65, sideways>=60, bull>=58)")
+@click.option("--sl-grace-days", default=None, type=int,
+              help="Days to ignore stop-loss after entry (default: 3). Higher = more breathing room.")
+def simulate(index, indices, period, holding_days, capital, max_positions, min_confidence, mode, skip_bootstrap, sideways_adj, bear_adj, adaptive_holding, lower_ext_gates, sl_grace_days):
+    """Paper-trade last N months historically to generate outcome data for weight retuning.
+
+    Downloads NSE bhavcopy (delivery %) once, then replays OHLCV day-by-day with your
+    scoring algo. Closed trades stored in signal_records (source=simulation).
+
+    Examples:
+      btst simulate
+      btst simulate --index nifty50 --period 6mo --holding-days 5
+      btst simulate --indices nifty50,niftybank --capital 2000000
+    """
+    from src.data.client import StockClient
+    from src.storage.profile import get_effective_capital, UserProfile
+    from src.analysis.paper_trader import PaperTrader
+    from src.data.delivery_history import bootstrap_bulk
+    from rich.table import Table
+    from rich import box
+
+    # Resolve index/indices
+    profile = UserProfile()
+    if indices:
+        index_list = [i.strip() for i in indices.split(",")]
+    elif index:
+        index_list = [index]
+    else:
+        index_list = profile.get_default_indices()
+
+    # Resolve capital
+    effective_capital = get_effective_capital(capital)
+    if not effective_capital:
+        console.print("[red]No capital set. Run `btst profile --capital <amount>` or pass --capital.[/red]")
+        return
+
+    # Collect symbols
+    client = StockClient()
+    all_symbols: list = []
+    seen: set = set()
+    for idx in index_list:
+        for sym in client.get_index_stocks(idx):
+            if sym not in seen:
+                all_symbols.append(sym)
+                seen.add(sym)
+
+    if not all_symbols:
+        console.print("[red]No symbols found for given index/indices.[/red]")
+        return
+
+    # Date range
+    period_days = {"3mo": 91, "6mo": 182, "1y": 365}[period]
+    start_date = date.today() - timedelta(days=period_days)
+    end_date = date.today() - timedelta(days=1)
+
+    # Default holding_days by mode if user didn't override (5 is btst default)
+    mode_default_hd = {"btst": 5, "swing": 10, "long": 25, "auto": 5}
+    if holding_days == 5 and mode != "btst":
+        holding_days = mode_default_hd[mode]
+
+    console.print(f"\n[bold]Paper Trading Simulation[/bold]")
+    console.print(f"Indices: {', '.join(index_list)}  |  Symbols: {len(all_symbols)}  |  Period: {start_date} → {end_date}")
+    holding_label = "adaptive(bull=15d/other=10d)" if adaptive_holding else f"{holding_days}d"
+    ext_label = "  |  Ext: lower-gates" if lower_ext_gates else ""
+    console.print(f"Capital: ₹{effective_capital:,.0f}  |  Mode: {mode}  |  Max positions: {max_positions}  |  Holding: {holding_label}  |  Min confidence: {min_confidence}{ext_label}\n")
+
+    # Bootstrap delivery data
+    if not skip_bootstrap:
+        console.print("[dim]Downloading NSE delivery data (bhavcopy)...[/dim]")
+        stored = bootstrap_bulk(all_symbols, start_date)
+        console.print(f"[dim]Delivery data: {stored} rows stored.[/dim]\n")
+
+    # Run simulation
+    trader = PaperTrader(mode=mode, max_positions=max_positions, min_confidence=min_confidence, sideways_adj=sideways_adj, bear_adj=bear_adj, adaptive_holding=adaptive_holding, lower_ext_gates=lower_ext_gates, sl_grace_days=sl_grace_days)
+    result = trader.run(
+        symbols=all_symbols,
+        holding_days=holding_days,
+        start_date=start_date,
+        end_date=end_date,
+        capital=effective_capital,
+    )
+
+    if result.total_trades == 0:
+        console.print("[yellow]No trades generated. Try lowering --min-confidence or changing --period.[/yellow]")
+        return
+
+    # Summary
+    console.print(f"\n[bold]Simulation Results[/bold]")
+    summary = Table(box=box.SIMPLE, show_header=False)
+    summary.add_column("Metric", style="cyan")
+    summary.add_column("Value", justify="right")
+    wr_color = "green" if result.win_rate >= 55 else "yellow" if result.win_rate >= 45 else "red"
+    pnl_color = "green" if result.total_pnl_amount >= 0 else "red"
+    summary.add_row("Total Trades", str(result.total_trades))
+    summary.add_row("Hold Extensions", str(result.total_extensions))
+    summary.add_row("Avg Position Size", f"₹{result.avg_position_size:,.0f}")
+    summary.add_row("Wins / Losses", f"[green]{result.wins}[/green] / [red]{result.losses}[/red]")
+    summary.add_row("Win Rate", f"[{wr_color}]{result.win_rate:.1f}%[/{wr_color}]")
+    summary.add_row("Avg Return", f"{result.avg_return_pct:+.2f}%")
+    summary.add_row("Avg Win", f"[green]{result.avg_win_pct:+.2f}%[/green]")
+    summary.add_row("Avg Loss", f"[red]{result.avg_loss_pct:+.2f}%[/red]")
+    summary.add_row("─" * 20, "─" * 12)
+    summary.add_row("Net P&L", f"[{pnl_color}]₹{result.total_pnl_amount:+,.0f}[/{pnl_color}]")
+    summary.add_row("Starting Capital", f"₹{result.starting_capital:,.0f}")
+    summary.add_row("Ending Capital", f"[{pnl_color}]₹{result.ending_capital:,.0f}[/{pnl_color}]")
+    console.print(summary)
+
+    # Component correlation
+    if result.component_avgs:
+        weights = {"volume": config.VOLUME_WEIGHT, "momentum": config.MOMENTUM_WEIGHT,
+                   "technical": config.TECHNICAL_WEIGHT, "pattern": config.PATTERN_WEIGHT}
+        comp_table = Table(title="Component → Win Correlation", box=box.SIMPLE)
+        comp_table.add_column("Component", style="cyan")
+        comp_table.add_column("Max", justify="right")
+        comp_table.add_column("Wins avg", justify="right")
+        comp_table.add_column("Losses avg", justify="right")
+        comp_table.add_column("Signal", justify="left")
+        for comp, avgs in result.component_avgs.items():
+            w_avg = avgs["wins"]
+            l_avg = avgs["losses"]
+            diff = w_avg - l_avg
+            sig = "[green]↑ winners score higher[/green]" if diff > 1 else "[red]↓ no clear signal[/red]" if diff < -1 else "[dim]→ neutral[/dim]"
+            comp_table.add_row(
+                comp.capitalize(), str(weights.get(comp, "?")),
+                f"{w_avg:.1f}", f"{l_avg:.1f}", sig,
+            )
+        console.print(comp_table)
+
+    # Rejection breakdown
+    if result.rejections:
+        total_rejected = sum(result.rejections.values())
+        rej_table = Table(title=f"Signal Rejection Breakdown ({total_rejected:,} rejected)", box=box.SIMPLE)
+        rej_table.add_column("Reason", style="yellow")
+        rej_table.add_column("Count", justify="right")
+        rej_table.add_column("% of Rejected", justify="right")
+        for reason, count in result.rejections.items():
+            rej_table.add_row(reason, str(count), f"{count/total_rejected*100:.1f}%")
+        console.print(rej_table)
+
+    console.print(f"\n[dim]Full trade log: btst outcomes --source simulation[/dim]")

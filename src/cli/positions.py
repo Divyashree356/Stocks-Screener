@@ -2,8 +2,6 @@
 
 import logging
 from datetime import date, timedelta
-
-logger = logging.getLogger(__name__)
 from pathlib import Path
 
 import click
@@ -23,6 +21,47 @@ from src.core.indicators import calculate_trailing_stop, calculate_pyramid_signa
 from src.storage.profile import get_effective_capital
 from src import helpers as utils
 from ._group import cli, console
+
+logger = logging.getLogger(__name__)
+
+_SECTOR_NORM = {
+    "it": "Technology", "software services": "Technology",
+    "information technology": "Technology", "tech": "Technology",
+    "financial services": "Financial Services", "banking": "Financial Services",
+    "finance": "Financial Services", "nbfc": "Financial Services",
+    "aviation": "Industrials", "airlines": "Industrials",
+    "capital goods": "Industrials", "infrastructure": "Industrials",
+    "auto ancillary": "Automobiles", "automobile": "Automobiles",
+    "auto": "Automobiles",
+    "building materials": "Basic Materials", "paints": "Basic Materials",
+    "chemicals": "Basic Materials", "metals": "Basic Materials",
+    "mining": "Basic Materials",
+    "fmcg": "Consumer Defensive", "consumer staples": "Consumer Defensive",
+    "retail": "Consumer Cyclical", "apparel": "Consumer Cyclical",
+    "telecom": "Communication Services", "telecommunications": "Communication Services",
+    "pharma": "Healthcare", "pharmaceuticals": "Healthcare",
+    "healthcare": "Healthcare",
+    "realty": "Real Estate", "real estate": "Real Estate",
+}
+
+
+def _normalize_sector(sector: str) -> str:
+    if not sector:
+        return "Unknown"
+    return _SECTOR_NORM.get(sector.lower().strip(), sector.strip().title())
+
+
+def _print_recovery_legend() -> None:
+    legend = Table(box=box.SIMPLE, show_header=True, padding=(0, 1))
+    legend.add_column("Score", style="bold", width=10)
+    legend.add_column("Fundamentals", width=16)
+    legend.add_column("Action", width=10)
+    legend.add_column("Meaning", style="dim")
+    legend.add_row("[green]60+[/green]", "Strong (≥3/5)", "[blue]AVERAGE[/blue]", "High conviction — add more at lower price")
+    legend.add_row("[yellow]35–59[/yellow]", "Any",          "[yellow]HOLD[/yellow]",   "Wait for recovery, don't add or exit yet")
+    legend.add_row("[red]<35[/red]",    "Strong (≥3/5)", "[yellow]WAIT[/yellow]",    "Weak momentum but solid business — patience")
+    legend.add_row("[red]<35[/red]",    "Weak (<3/5)",   "[red]EXIT[/red]",     "Cut losses — both price and business weak")
+    console.print(legend)
 
 
 def _get_shares(portfolio: str, symbol: str) -> int:
@@ -409,6 +448,25 @@ def positions(capital, portfolio: str):
         console.print("[blue]Refreshing positions...[/blue]\n")
         tracker.refresh()
         open_pos = tracker.get_open_positions()
+
+    # Backfill missing sectors — fetch once, stored in JSON for future runs
+    missing_sector = [p for p in open_pos if not p.sector]
+    if missing_sector:
+        import yfinance as yf
+        from concurrent.futures import ThreadPoolExecutor, as_completed as _as_completed
+
+        def _fetch_sector(p):
+            try:
+                return p, yf.Ticker(p.symbol).info.get("sector")
+            except Exception:
+                return p, None
+
+        with ThreadPoolExecutor(max_workers=5) as _ex:
+            for _fut in _as_completed({_ex.submit(_fetch_sector, p): p for p in missing_sector}):
+                _pos, _sec = _fut.result()
+                if _sec:
+                    _pos.sector = _sec
+        tracker._save()
     
     if not open_pos:
         console.print("[yellow]No open positions in '{portfolio}' portfolio.[/yellow]".format(portfolio=portfolio))
@@ -475,6 +533,99 @@ def positions(capital, portfolio: str):
     
     console.print(table)
     console.print("[dim]† = trailing stop active[/dim]")
+
+    # ── Gift Nifty gap signal ─────────────────────────────────────────────────
+    try:
+        from src.market.gift_nifty import fetch_gift_nifty
+        from src.cli._helpers import _print_gift_nifty
+        _print_gift_nifty(fetch_gift_nifty())
+    except Exception:
+        pass
+
+    # ── Global cues — sector-specific warnings ───────────────────────────────
+    try:
+        from src.market.global_cues import fetch_global_cues
+        gcues = fetch_global_cues()
+        warnings = []
+        if gcues.gap_down_risk:
+            warnings.append("⚠ US markets down — gap-down risk at open. Review overnight BTST holds.")
+        open_syms = {p.symbol.replace(".NS", "") for p in open_pos}
+        aviation = {"INDIGO", "SPICEJET", "AIRINDIA"}
+        it_stocks = {"TCS", "INFY", "WIPRO", "TECHM", "HCLTECH", "LTIM", "PERSISTENT"}
+        if gcues.crude_elevated and open_syms & aviation:
+            hit = ", ".join(open_syms & aviation)
+            warnings.append(f"⚠ Crude +{gcues.crude_change:.1f}% — headwind for {hit}")
+        if gcues.tech_selloff and open_syms & it_stocks:
+            hit = ", ".join(open_syms & it_stocks)
+            warnings.append(f"⚠ Nasdaq {gcues.nasdaq_change:+.1f}% — IT stocks may open weak ({hit})")
+        if warnings:
+            console.print()
+            for w in warnings:
+                console.print(f"[yellow]{w}[/yellow]")
+    except Exception:
+        pass
+
+    # ── Pyramid opportunities ─────────────────────────────────────────────────
+    pyramid_pos = [p for p in open_pos if p.action == "ADD"]
+    if pyramid_pos:
+        console.print()
+        console.print("[bold green]Pyramid Opportunities[/bold green]")
+        console.print("[dim]Stock is up enough to add more — move SL to entry price (zero-risk add)[/dim]")
+        sizer = PositionSizer(total_capital=effective_capital or 1_000_000)
+        for p in pyramid_pos:
+            sym = p.symbol.replace(".NS", "")
+            sl_pct = abs((p.entry_price - p.hard_stop_price) / p.entry_price * 100) if p.hard_stop_price else 2.0
+            sl_pct = max(sl_pct, 0.5)
+            pyramid_sizing = sizer.calculate_pyramid(p, p.current_price, [])
+            if pyramid_sizing and effective_capital:
+                shares_str = f"add {pyramid_sizing.shares} shares @ ₹{p.current_price:.0f} = ₹{pyramid_sizing.position_value:,.0f}"
+            else:
+                shares_str = "run with --capital to see share count"
+            console.print(
+                f"  [green]{sym}[/green]  up [green]{p.current_pnl_pct:+.1f}%[/green]"
+                f"  |  {shares_str}"
+                f"  |  move SL → ₹{p.entry_price:.0f} (breakeven)"
+            )
+
+    # ── Sector concentration check ───────────────────────────────────────────
+    if len(open_pos) >= 2:
+        from collections import defaultdict
+        _total_inv = sum(p.entry_price * p.shares for p in open_pos)
+        _by_sector: dict = defaultdict(list)
+        for p in open_pos:
+            _by_sector[_normalize_sector(p.sector or "")].append(p)
+
+        conc_warnings = []
+        sec_table = Table(box=box.SIMPLE, show_header=True, header_style="dim")
+        sec_table.add_column("Sector")
+        sec_table.add_column("n", justify="center")
+        sec_table.add_column("Deployed", justify="right")
+        sec_table.add_column("Weight", justify="right")
+        sec_table.add_column("Stocks", style="dim")
+
+        for sec, plist in sorted(_by_sector.items(), key=lambda x: -sum(p.entry_price * p.shares for p in x[1])):
+            inv = sum(p.entry_price * p.shares for p in plist)
+            wt = (inv / _total_inv * 100) if _total_inv else 0
+            syms = ", ".join(p.symbol.replace(".NS", "") for p in plist)
+            n_color = "red" if len(plist) >= 3 else "yellow" if len(plist) == 2 else "dim"
+            wt_color = "red" if wt >= 50 else "yellow" if wt >= 35 else "green"
+            sec_table.add_row(
+                sec,
+                f"[{n_color}]{len(plist)}[/{n_color}]",
+                f"₹{inv:,.0f}",
+                f"[{wt_color}]{wt:.0f}%[/{wt_color}]",
+                syms,
+            )
+            if len(plist) >= 3:
+                conc_warnings.append(f"⚠ {sec}: {len(plist)} positions — correlated risk, consider trimming")
+            elif wt >= 50:
+                conc_warnings.append(f"⚠ {sec}: {wt:.0f}% of portfolio — high concentration")
+
+        console.print()
+        console.print("[bold]Sector Breakdown[/bold]")
+        console.print(sec_table)
+        for w in conc_warnings:
+            console.print(f"[yellow]{w}[/yellow]")
 
     # Expired positions — holding window done, flag for manual review
     expired = [p for p in open_pos if p.days_remaining <= 0]
@@ -578,7 +729,7 @@ def positions(capital, portfolio: str):
             )
 
         console.print(rec_table)
-        console.print("[dim]Score: 60+ + strong fundamentals → AVERAGE · 35–59 → HOLD · <35 + weak fundamentals → EXIT · <35 + OK fundamentals → WAIT[/dim]")
+        _print_recovery_legend()
 
 
 @cli.command()
@@ -663,7 +814,9 @@ def history(limit: int, portfolio: str):
 
 @cli.command(name="outcomes")
 @click.option('--portfolio', '-p', default='paper', help='Portfolio name (default: paper)')
-def outcomes(portfolio: str):
+@click.option('--source', default='all', type=click.Choice(['live', 'simulation', 'all']),
+              show_default=True, help='Filter by trade source: live, simulation, or all')
+def outcomes(portfolio: str, source: str):
     """Signal outcome analysis — closed trades with component breakdown and win rate by confidence tier.
 
     Shows which signal components (volume, momentum, technical, pattern) correlated with winning trades.
@@ -671,28 +824,79 @@ def outcomes(portfolio: str):
 
     Examples:
       btst outcomes
+      btst outcomes --source simulation
+      btst outcomes --source all
       btst outcomes --portfolio divyashree-zerodha
     """
-    tracker = PositionTracker(portfolio=portfolio)
-    closed_pos = tracker.get_closed_positions()
+    # Build unified trade list from real positions + simulation signal_records
+    import json as _json
+    from src.storage.database import get_db as _get_db
 
-    if not closed_pos:
-        console.print(f"[dim]No closed trades in '{portfolio}' portfolio yet.[/dim]")
+    # Simulated trades from signal_records
+    sim_trades = []
+    if source in ("simulation", "all"):
+        conn = _get_db()
+        try:
+            src_filter = "source = 'simulation'" if source == "simulation" else "source IN ('simulation', 'live')"
+            rows = conn.execute(
+                f"SELECT * FROM signal_records WHERE {src_filter} AND status != 'pending'"
+            ).fetchall()
+            for row in rows:
+                sim_trades.append(dict(row))
+        except Exception:
+            pass
+        finally:
+            conn.close()
+
+    # Real closed positions (only shown when source=live or all)
+    tracker = PositionTracker(portfolio=portfolio)
+    closed_pos = tracker.get_closed_positions() if source in ("live", "all") else []
+
+    # Combine for summary
+    total_live = len(closed_pos)
+    total_sim = len(sim_trades)
+
+    # Use sim trades for component correlation when source includes simulation
+    all_returns_sim = [t["actual_return_pct"] for t in sim_trades if t.get("actual_return_pct") is not None]
+    wins_sim = [t for t in sim_trades if t.get("outcome") == "win"]
+    losses_sim = [t for t in sim_trades if t.get("outcome") == "loss"]
+
+    wins_live = [p for p in closed_pos if (p.final_pnl_pct or 0) > 0]
+    losses_live = [p for p in closed_pos if (p.final_pnl_pct or 0) <= 0]
+
+    all_wins = len(wins_live) + len(wins_sim)
+    all_losses = len(losses_live) + len(losses_sim)
+    all_total = total_live + total_sim
+
+    if all_total == 0:
+        label = {"live": f"'{portfolio}' portfolio", "simulation": "simulation", "all": "any source"}[source]
+        console.print(f"[dim]No closed trades found in {label} yet.[/dim]")
+        if source == "simulation":
+            console.print("[dim]Run `btst simulate` to generate simulated trades.[/dim]")
         return
 
-    wins = [p for p in closed_pos if (p.final_pnl_pct or 0) > 0]
-    losses = [p for p in closed_pos if (p.final_pnl_pct or 0) <= 0]
-    win_rate = len(wins) / len(closed_pos) * 100 if closed_pos else 0
-    avg_win = sum(p.final_pnl_pct for p in wins) / len(wins) if wins else 0
-    avg_loss = sum(p.final_pnl_pct for p in losses) / len(losses) if losses else 0
+    win_rate = all_wins / all_total * 100 if all_total else 0
+    live_returns = [p.final_pnl_pct for p in closed_pos if p.final_pnl_pct is not None]
+    all_returns = live_returns + all_returns_sim
+    avg_win_all = sum(t["actual_return_pct"] for t in sim_trades if t.get("outcome") == "win") / max(1, len(wins_sim)) if wins_sim else (
+        sum(p.final_pnl_pct for p in wins_live) / max(1, len(wins_live)) if wins_live else 0
+    )
+    avg_loss_all = sum(t["actual_return_pct"] for t in sim_trades if t.get("outcome") == "loss") / max(1, len(losses_sim)) if losses_sim else (
+        sum(p.final_pnl_pct for p in losses_live) / max(1, len(losses_live)) if losses_live else 0
+    )
     total_pnl = sum((p.exit_price - p.entry_price) * p.shares for p in closed_pos if p.exit_price)
 
+    source_label = {"live": f"live ({portfolio})", "simulation": "simulation", "all": f"all sources"}[source]
     separator = "━" * 55
     console.print(f"[dim]{separator}[/dim]")
-    console.print(f"[bold]Outcomes — {portfolio}[/bold]")
-    console.print(f"   Trades: {len(closed_pos)}  |  Wins: {len(wins)}  |  Losses: {len(losses)}  |  Win Rate: {win_rate:.1f}%")
+    console.print(f"[bold]Outcomes — {source_label}[/bold]")
+    parts = [f"Trades: {all_total}", f"Wins: {all_wins}", f"Losses: {all_losses}", f"Win Rate: {win_rate:.1f}%"]
+    if total_live and total_sim:
+        parts.append(f"(live: {total_live}  sim: {total_sim})")
+    console.print("   " + "  |  ".join(parts))
     pnl_color = "green" if total_pnl >= 0 else "red"
-    console.print(f"   Avg Win: [green]+{avg_win:.2f}%[/green]  |  Avg Loss: [red]{avg_loss:.2f}%[/red]  |  Total P&L: [{pnl_color}]₹{total_pnl:+,.0f}[/{pnl_color}]")
+    pnl_str = f"  |  Total P&L: [{pnl_color}]₹{total_pnl:+,.0f}[/{pnl_color}]" if total_live else ""
+    console.print(f"   Avg Win: [green]{avg_win_all:+.2f}%[/green]  |  Avg Loss: [red]{avg_loss_all:+.2f}%[/red]{pnl_str}")
     console.print(f"[dim]{separator}[/dim]\n")
 
     # Per-trade table with component scores
@@ -748,19 +952,50 @@ def outcomes(portfolio: str):
             gw = [p for p in group if (p.final_pnl_pct or 0) > 0]
             console.print(f"  {label:6s}: {len(group)} trades  {len(gw)/len(group)*100:.0f}% win")
 
-    # Component correlation hint (needs 10+ trades with scores)
-    scored = [p for p in closed_pos if p.volume_score is not None]
-    if len(scored) >= 10:
+    # Component correlation — merge live scored positions + sim trades
+    scored_live = [p for p in closed_pos if p.volume_score is not None]
+
+    def _sim_comp(comp_key: str, group):
+        vals = []
+        for t in group:
+            try:
+                scores = _json.loads(t["component_scores"]) if isinstance(t.get("component_scores"), str) else (t.get("component_scores") or {})
+                vals.append(scores.get(comp_key, 0))
+            except Exception:
+                pass
+        return sum(vals) / len(vals) if vals else 0.0
+
+    total_scored = len(scored_live) + len(sim_trades)
+    if total_scored >= 10:
         console.print("\n[bold]Component → Win Correlation[/bold]")
-        for label, attr, max_val in [("Volume", "volume_score", 35), ("Momentum", "momentum_score", 25),
-                                      ("Technical", "technical_score", 28), ("Pattern", "pattern_score", 12)]:
-            win_avg = sum(getattr(p, attr) for p in scored if (p.final_pnl_pct or 0) > 0) / max(1, len([p for p in scored if (p.final_pnl_pct or 0) > 0]))
-            loss_avg = sum(getattr(p, attr) for p in scored if (p.final_pnl_pct or 0) <= 0) / max(1, len([p for p in scored if (p.final_pnl_pct or 0) <= 0]))
+        if total_sim > 0:
+            console.print(f"[dim]({len(scored_live)} live + {total_sim} simulation trades)[/dim]")
+        for label, attr, comp_key, max_val in [
+            ("Volume", "volume_score", "volume", 35),
+            ("Momentum", "momentum_score", "momentum", 25),
+            ("Technical", "technical_score", "technical", 28),
+            ("Pattern", "pattern_score", "pattern", 12),
+        ]:
+            live_wins = [p for p in scored_live if (p.final_pnl_pct or 0) > 0]
+            live_losses = [p for p in scored_live if (p.final_pnl_pct or 0) <= 0]
+            sim_wins_grp = [t for t in sim_trades if t.get("outcome") == "win"]
+            sim_losses_grp = [t for t in sim_trades if t.get("outcome") == "loss"]
+
+            live_win_sum = sum(getattr(p, attr) for p in live_wins)
+            sim_win_sum = sum(_sim_comp(comp_key, [t]) * 1 for t in sim_wins_grp)
+            total_wins_n = len(live_wins) + len(sim_wins_grp)
+            win_avg = (live_win_sum + sim_win_sum) / max(1, total_wins_n)
+
+            live_loss_sum = sum(getattr(p, attr) for p in live_losses)
+            sim_loss_sum = sum(_sim_comp(comp_key, [t]) * 1 for t in sim_losses_grp)
+            total_losses_n = len(live_losses) + len(sim_losses_grp)
+            loss_avg = (live_loss_sum + sim_loss_sum) / max(1, total_losses_n)
+
             diff = win_avg - loss_avg
             direction = "[green]↑ winners score higher[/green]" if diff > 1 else "[red]↓ no clear signal[/red]" if diff < -1 else "[dim]→ neutral[/dim]"
             console.print(f"  {label:12s}  wins avg {win_avg:.1f}/{max_val}  losses avg {loss_avg:.1f}/{max_val}  {direction}")
-    elif len(scored) > 0:
-        console.print(f"\n[dim]Component analysis needs 10 scored trades — {len(scored)} so far.[/dim]")
+    elif total_scored > 0:
+        console.print(f"\n[dim]Component analysis needs 10 scored trades — {total_scored} so far.[/dim]")
     else:
         console.print(f"\n[dim]Component scores will be captured for positions added from now on.[/dim]")
 
@@ -853,6 +1088,14 @@ def position_add(symbol: str, entry_price: float, shares: int, sl: float, target
     except Exception:
         regime_at_entry = "unknown"
 
+    sector_at_entry = None
+    try:
+        import yfinance as yf
+        sym_ns = symbol if symbol.endswith(".NS") else f"{symbol}.NS"
+        sector_at_entry = yf.Ticker(sym_ns).info.get("sector")
+    except Exception:
+        pass
+
     pos = tracker.open_position(
         symbol=symbol,
         entry_price=entry_price,
@@ -862,6 +1105,7 @@ def position_add(symbol: str, entry_price: float, shares: int, sl: float, target
         second_target=t2,
         confidence=confidence,
         regime=regime_at_entry,
+        sector=sector_at_entry,
         volume_score=v_score,
         momentum_score=m_score,
         technical_score=t_score,
@@ -1150,8 +1394,13 @@ def portfolios_list(delete: str):
         if delete == "paper":
             console.print("[red]Cannot delete the default 'paper' portfolio.[/red]")
             return
-        filepath = Path("data/portfolios") / f"{delete}.json"
-        if not filepath.exists():
+        from src.storage.database import get_db
+        _conn = get_db()
+        exists = _conn.execute(
+            "SELECT 1 FROM positions WHERE portfolio = ? LIMIT 1", (delete,)
+        ).fetchone()
+        _conn.close()
+        if not exists:
             console.print(f"[red]Portfolio '{delete}' not found.[/red]")
             return
         tracker = PositionTracker(portfolio=delete)
@@ -1160,24 +1409,28 @@ def portfolios_list(delete: str):
             f"Delete portfolio '{delete}' ({open_count} open positions)? This cannot be undone.",
             abort=True,
         )
-        filepath.unlink()
+        _conn2 = get_db()
+        with _conn2:
+            _conn2.execute("DELETE FROM positions WHERE portfolio = ?", (delete,))
+        _conn2.close()
         console.print(f"[green]Portfolio '{delete}' deleted.[/green]")
         return
 
-    # Collect all portfolio files
-    entries = []
+    # Discover portfolios from DB
+    from src.storage.database import get_db as _get_db
+    _conn = _get_db()
+    portfolio_names = [
+        r[0] for r in _conn.execute(
+            "SELECT DISTINCT portfolio FROM positions ORDER BY portfolio"
+        ).fetchall()
+    ]
+    _conn.close()
 
-    # paper portfolio (always exists or is empty)
-    paper_file = Path("data/positions.json")
-    entries.append(("paper", paper_file))
+    # Always include 'paper' even if empty
+    if "paper" not in portfolio_names:
+        portfolio_names = ["paper"] + portfolio_names
 
-    # named portfolios in data/portfolios/
-    portfolios_dir = Path("data/portfolios")
-    if portfolios_dir.exists():
-        for f in sorted(portfolios_dir.glob("*.json")):
-            entries.append((f.stem, f))
-
-    if not entries:
+    if not portfolio_names:
         console.print("[dim]No portfolios found.[/dim]")
         return
 
@@ -1189,7 +1442,7 @@ def portfolios_list(delete: str):
     table.add_column("Unrealised P&L", justify="right")
     table.add_column("Win Rate", justify="right")
 
-    for name, filepath in entries:
+    for name in portfolio_names:
         tracker = PositionTracker(portfolio=name)
         summary = tracker.get_portfolio_summary()
         pnl = summary["unrealised_pnl"]
@@ -1400,7 +1653,7 @@ def recovery(portfolio: str, min_loss: float):
         )
 
     console.print(table)
-    console.print("[dim]Score: 60+ + strong fundamentals → AVERAGE · 35–59 → HOLD · <35 + weak fundamentals → EXIT · <35 + OK fundamentals → WAIT[/dim]")
+    _print_recovery_legend()
 
 
 @cli.command(name="portfolio-health")

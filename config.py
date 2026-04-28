@@ -8,7 +8,7 @@ load_dotenv()
 # Screener Settings
 MIN_CONFIDENCE_THRESHOLD = int(os.getenv("MIN_CONFIDENCE_THRESHOLD", "75"))
 MIN_CONFIDENCE_BULL = int(os.getenv("MIN_CONFIDENCE_BULL", "65"))  # lower threshold in confirmed bull (ADX>25 + above EMA50&200)
-MIN_CONFIDENCE_SWING = int(os.getenv("MIN_CONFIDENCE_SWING", "70"))  # swing mode threshold (backtest confirmed: 70 → 61.4% win rate)
+MIN_CONFIDENCE_SWING = int(os.getenv("MIN_CONFIDENCE_SWING", "80"))  # simulation confirmed: 80 → 55.1% win rate vs 47.1% at 70
 
 # Holding Period Settings (in days)
 DEFAULT_HOLDING_PERIOD = int(os.getenv("DEFAULT_HOLDING_PERIOD", "30"))  # 1 = BTST, 2-30 = short term
@@ -55,6 +55,11 @@ ATR_VOLATILITY_WARN_MED    = float(os.getenv("ATR_VOLATILITY_WARN_MED",    "5.0"
 ATR_VOLATILITY_HEAVY_MED   = float(os.getenv("ATR_VOLATILITY_HEAVY_MED",   "7.0"))
 ATR_VOLATILITY_WARN_LONG   = float(os.getenv("ATR_VOLATILITY_WARN_LONG",   "6.0"))
 ATR_VOLATILITY_HEAVY_LONG  = float(os.getenv("ATR_VOLATILITY_HEAVY_LONG",  "9.0"))
+
+# India VIX thresholds for overnight risk assessment (BTST/Swing only)
+VIX_LOW      = float(os.getenv("VIX_LOW",      "15"))   # below = calm, full size
+VIX_MODERATE = float(os.getenv("VIX_MODERATE", "22"))   # above = reduce size 50%
+VIX_HIGH     = float(os.getenv("VIX_HIGH",     "25"))   # above = high risk warning
 
 # RSI Settings
 RSI_PERIOD = int(os.getenv("RSI_PERIOD", "14"))
@@ -144,13 +149,20 @@ EVENTS_LOOKAHEAD_DAYS = int(os.getenv("EVENTS_LOOKAHEAD_DAYS", "3"))
 BACKTEST_MIN_HOLD_DAYS = int(os.getenv("BACKTEST_MIN_HOLD_DAYS", "5"))        # Breathing period for swing (6-15d holds)
 BACKTEST_MIN_HOLD_DAYS_LONG = int(os.getenv("BACKTEST_MIN_HOLD_DAYS_LONG", "10"))  # Breathing period for long (20-30d holds)
 
+# SL grace period for paper trading — SL ignored for first N days to allow recovery from noise
+SL_GRACE_DAYS = int(os.getenv("SL_GRACE_DAYS", "7"))  # simulation confirmed: 7d grace → 55.3% win rate vs 46.5% at 3d
+
+# Trailing stop — activates once position is up TRAILING_ACTIVATE_PCT%, trails TRAILING_STOP_PCT% below peak
+TRAILING_ACTIVATE_PCT = float(os.getenv("TRAILING_ACTIVATE_PCT", "6.0"))
+TRAILING_STOP_PCT = float(os.getenv("TRAILING_STOP_PCT", "4.0"))
+
 # Delivery % Thresholds (for volume sub-score, max 15 pts)
 DELIVERY_HIGH_THRESHOLD = int(os.getenv("DELIVERY_HIGH_THRESHOLD", "60"))    # 15 pts
 DELIVERY_MID_THRESHOLD = int(os.getenv("DELIVERY_MID_THRESHOLD", "40"))      # 10 pts
 DELIVERY_LOW_THRESHOLD = int(os.getenv("DELIVERY_LOW_THRESHOLD", "20"))      # 5 pts
 
 # Position Sizing
-MAX_CAPITAL_PER_TRADE_PCT = float(os.getenv("MAX_CAPITAL_PER_TRADE_PCT", "15.0"))   # Max % of capital per single trade
+MAX_CAPITAL_PER_TRADE_PCT = float(os.getenv("MAX_CAPITAL_PER_TRADE_PCT", "8.0"))    # simulation confirmed: 8% → better capital utilization vs 15%
 MAX_CAPITAL_DEPLOYED_PCT = float(os.getenv("MAX_CAPITAL_DEPLOYED_PCT", "60.0"))      # Max % of total capital deployed at once
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "8"))                        # Max number of open positions
 MIN_POSITION_VALUE = float(os.getenv("MIN_POSITION_VALUE", "10000"))                  # Min ₹ per position

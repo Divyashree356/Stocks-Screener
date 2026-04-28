@@ -1,10 +1,8 @@
 """Sector strength filter — checks if a stock's NSE sector index is trending up."""
 
-import json
 import logging
 import time
-from datetime import datetime, timedelta
-from pathlib import Path
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 import pandas as pd
@@ -13,7 +11,6 @@ import yfinance as yf
 logger = logging.getLogger(__name__)
 
 CACHE_MINUTES = 30
-_DISK_CACHE_DIR = Path("data/cache")
 _DISK_CACHE_TTL = 30 * 60  # 30 minutes in seconds
 
 # Maps yfinance `sector` field → NSE sector index ticker
@@ -140,30 +137,14 @@ class SectorStrength:
             return BONUS_STRONG_SECTOR, f"Strong sector ({sector_short} above SMA20 & SMA50)"
         return 0, None
 
-    def _disk_cache_path(self, ticker: str) -> Path:
-        safe = ticker.replace("^", "").replace("/", "_")
-        return _DISK_CACHE_DIR / f"sector_{safe}.json"
-
     def _load_disk_cache(self, ticker: str) -> Optional[str]:
-        try:
-            path = self._disk_cache_path(ticker)
-            if not path.exists():
-                return None
-            data = json.loads(path.read_text())
-            if time.time() - data.get("_ts", 0) > _DISK_CACHE_TTL:
-                return None
-            return data.get("trend")
-        except Exception:
-            return None
+        from src.storage.cache_store import cache_store
+        data = cache_store.get(f"sector:{ticker}", _DISK_CACHE_TTL)
+        return data.get("trend") if data else None
 
     def _save_disk_cache(self, ticker: str, trend: str) -> None:
-        try:
-            _DISK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            self._disk_cache_path(ticker).write_text(
-                json.dumps({"_ts": time.time(), "trend": trend})
-            )
-        except Exception:
-            pass
+        from src.storage.cache_store import cache_store
+        cache_store.set(f"sector:{ticker}", {"trend": trend})
 
     def _get_trend(self, ticker: str) -> Optional[str]:
         """Return 'strong', 'neutral', or 'weak'. None if data unavailable."""
@@ -215,3 +196,93 @@ class SectorStrength:
         except Exception as e:
             logger.debug(f"Sector trend fetch failed for {ticker}: {e}")
             return None
+
+
+# ── Sector Rotation ────────────────────────────────────────────────────────────
+
+_SECTOR_LABELS: dict[str, str] = {
+    "^NSEBANK":    "Financial Services",
+    "^CNXIT":      "Technology",
+    "^CNXPHARMA":  "Healthcare",
+    "^CNXAUTO":    "Automobiles",
+    "^CNXFMCG":    "Consumer Defensive",
+    "^CNXMETAL":   "Metals & Mining",
+    "^CNXENERGY":  "Energy",
+    "^CNXREALTY":  "Real Estate",
+    "^CNXMEDIA":   "Media",
+    "^CNXINFRA":   "Industrials",
+}
+
+_ROTATION_CACHE_KEY = "sector_rotation"
+_ROTATION_CACHE_TTL = 86400  # 1 day
+
+
+def fetch_sector_rotation() -> list[dict]:
+    """Return sector rotation data. Daily cache — fetches fresh once per day."""
+    cached = _load_rotation_cache()
+    if cached is not None:
+        return cached
+    data = _compute_sector_rotation()
+    _save_rotation_cache(data)
+    return data
+
+
+def _compute_sector_rotation() -> list[dict]:
+    nifty_week = _week_pct("^NSEI")
+    ss = SectorStrength()
+    results = []
+    for ticker, label in _SECTOR_LABELS.items():
+        try:
+            w = _week_pct(ticker)
+            m = _month_pct(ticker)
+            trend = ss._get_trend(ticker) or "unknown"
+            vs_nifty = round(w - nifty_week, 2) if w is not None and nifty_week is not None else None
+            results.append({
+                "label": label,
+                "ticker": ticker,
+                "week_pct": w,
+                "month_pct": m,
+                "vs_nifty_1w": vs_nifty,
+                "trend": trend,
+            })
+        except Exception as e:
+            logger.debug("Sector rotation fetch failed for %s: %s", ticker, e)
+
+    _TREND_ORDER = {"strong": 0, "neutral": 1, "weak": 2, "unknown": 3}
+    results.sort(key=lambda x: (_TREND_ORDER.get(x["trend"], 3), -(x["week_pct"] or 0)))
+    return results
+
+
+def _week_pct(ticker: str) -> Optional[float]:
+    try:
+        df = yf.Ticker(ticker).history(period="10d", interval="1d", auto_adjust=True, actions=False)
+        close = df["Close"].dropna()
+        if len(close) < 6:
+            return None
+        return round((float(close.iloc[-1]) - float(close.iloc[-6])) / float(close.iloc[-6]) * 100, 2)
+    except Exception:
+        return None
+
+
+def _month_pct(ticker: str) -> Optional[float]:
+    try:
+        df = yf.Ticker(ticker).history(period="1mo", interval="1d", auto_adjust=True, actions=False)
+        close = df["Close"].dropna()
+        if len(close) < 2:
+            return None
+        return round((float(close.iloc[-1]) - float(close.iloc[0])) / float(close.iloc[0]) * 100, 2)
+    except Exception:
+        return None
+
+
+def _load_rotation_cache() -> Optional[list[dict]]:
+    from src.storage.cache_store import cache_store
+    data = cache_store.get(_ROTATION_CACHE_KEY, _ROTATION_CACHE_TTL)
+    if data is None or data.get("date") != date.today().isoformat():
+        return None
+    return data.get("sectors")
+
+
+def _save_rotation_cache(sectors: list[dict]) -> None:
+    from src.storage.cache_store import cache_store
+    cache_store.set(_ROTATION_CACHE_KEY, {"date": date.today().isoformat(), "sectors": sectors})

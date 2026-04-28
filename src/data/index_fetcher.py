@@ -26,12 +26,12 @@ NIFTY50_FALLBACK_SYMBOLS = [
 class IndexFetcher:
     """Fetch index constituent stocks using nse library."""
 
-    CACHE_DIR = Path("data/cache")
+    _NSE_CACHE_DIR = Path("data/cache")  # NSE library needs a real dir for cookie storage
     INDICES_FILE = Path("data/indices.json")
     CACHE_TTL_HOURS = 24
 
     def __init__(self):
-        self.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self._NSE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         self.nse_client = None
         self.indices_config = None
 
@@ -40,66 +40,37 @@ class IndexFetcher:
         if self.nse_client is None:
             try:
                 from nse import NSE
-
-                self.nse_client = NSE(str(self.CACHE_DIR))
+                self.nse_client = NSE(str(self._NSE_CACHE_DIR))
             except ImportError:
                 logger.error("nse library not installed. Run: pip install nse")
                 raise
         return self.nse_client
 
-    def get_cache_path(self, index_name: str) -> Path:
-        return self.CACHE_DIR / f"{index_name.lower()}_constituents.json"
+    def _cache_key(self, index_name: str) -> str:
+        return f"constituents:{index_name.lower()}"
 
     def is_cache_valid(self, index_name: str) -> bool:
-        cache_path = self.get_cache_path(index_name)
-        if not cache_path.exists():
-            return False
-
-        try:
-            with open(cache_path, "r") as f:
-                cache_data = json.load(f)
-
-            cached_time = datetime.fromisoformat(
-                cache_data.get("timestamp", "2000-01-01")
-            )
-            age = datetime.now() - cached_time
-
-            return age < timedelta(hours=self.CACHE_TTL_HOURS)
-        except (json.JSONDecodeError, ValueError):
-            return False
+        from src.storage.cache_store import cache_store
+        return cache_store.get(self._cache_key(index_name), self.CACHE_TTL_HOURS * 3600) is not None
 
     def load_from_cache(self, index_name: str) -> Optional[List[str]]:
-        cache_path = self.get_cache_path(index_name)
-
-        try:
-            with open(cache_path, "r") as f:
-                cache_data = json.load(f)
-
-            symbols = cache_data.get("symbols", [])
-            if symbols:
-                logger.info(f"Loaded {len(symbols)} symbols from cache for {index_name}")
-                return symbols
-        except Exception as e:
-            logger.warning(f"Failed to load cache for {index_name}: {e}")
-
-        return None
+        from src.storage.cache_store import cache_store
+        data = cache_store.get(self._cache_key(index_name), self.CACHE_TTL_HOURS * 3600)
+        if data is None:
+            return None
+        symbols = data.get("symbols", [])
+        if symbols:
+            logger.info(f"Loaded {len(symbols)} symbols from cache for {index_name}")
+        return symbols or None
 
     def save_to_cache(self, index_name: str, symbols: List[str]):
-        cache_path = self.get_cache_path(index_name)
-
-        cache_data = {
+        from src.storage.cache_store import cache_store
+        cache_store.set(self._cache_key(index_name), {
             "index": index_name,
             "symbols": symbols,
-            "timestamp": datetime.now().isoformat(),
             "count": len(symbols),
-        }
-
-        try:
-            with open(cache_path, "w") as f:
-                json.dump(cache_data, f, indent=2)
-            logger.info(f"Saved {len(symbols)} symbols to cache for {index_name}")
-        except Exception as e:
-            logger.warning(f"Failed to save cache for {index_name}: {e}")
+        })
+        logger.info(f"Saved {len(symbols)} symbols to cache for {index_name}")
 
     def load_indices_config(self) -> dict:
         if self.indices_config is not None:

@@ -8,12 +8,8 @@ Returns a 0–5 score based on:
   ROE > 10%         → +1
 """
 
-import json
 import logging
-import os
-import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Optional
 
 import pandas as pd
@@ -21,46 +17,30 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 _SCREENER_BASE = "https://www.screener.in/company/{symbol}/"
-_CACHE_DIR = Path(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "data", "cache"))
 _CACHE_TTL_SECONDS = 24 * 3600
 
 
-def _cache_path(symbol: str) -> Path:
-    return _CACHE_DIR / f"fundamentals_{symbol.upper()}.json"
-
-
 def _load_from_cache(symbol: str) -> Optional["FundamentalsResult"]:
-    path = _cache_path(symbol)
-    try:
-        if not path.exists():
-            return None
-        data = json.loads(path.read_text())
-        if time.time() - data.get("_ts", 0) > _CACHE_TTL_SECONDS:
-            return None
-        score = data.get("score")
-        return FundamentalsResult(
-            score=score,
-            detail=data.get("detail", ""),
-            source=data.get("source", "cache"),
-            metrics=data.get("metrics", {}),
-        )
-    except Exception:
+    from src.storage.cache_store import cache_store
+    data = cache_store.get(f"fundamentals:{symbol.upper()}", _CACHE_TTL_SECONDS)
+    if data is None:
         return None
+    return FundamentalsResult(
+        score=data.get("score"),
+        detail=data.get("detail", ""),
+        source=data.get("source", "cache"),
+        metrics=data.get("metrics", {}),
+    )
 
 
 def _save_to_cache(symbol: str, result: "FundamentalsResult") -> None:
-    try:
-        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        data = {
-            "_ts": time.time(),
-            "score": result.score,
-            "detail": result.detail,
-            "source": result.source,
-            "metrics": result.metrics,
-        }
-        _cache_path(symbol).write_text(json.dumps(data))
-    except Exception:
-        pass
+    from src.storage.cache_store import cache_store
+    cache_store.set(f"fundamentals:{symbol.upper()}", {
+        "score": result.score,
+        "detail": result.detail,
+        "source": result.source,
+        "metrics": result.metrics,
+    })
 
 
 @dataclass

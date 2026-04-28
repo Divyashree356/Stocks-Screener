@@ -9,53 +9,77 @@ from datetime import datetime
 
 logger = logging.getLogger(__name__)
 
+_JSON_PATH = Path(os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "data", "profile.json",
+))
+
 
 class UserProfile:
-    """Manage user profile settings."""
-    
-    # Absolute path relative to project root
-    PROFILE_PATH = Path(os.path.join(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-        "data", "profile.json"
-    ))
-    
+    """Manage user profile settings — stored in btst.db profile table."""
+
     def __init__(self):
         self._profile = None
-    
+
     def load(self) -> dict:
-        """Load profile from JSON file."""
         if self._profile is not None:
             return self._profile
-        
-        logger.debug(f"Loading profile from: {self.PROFILE_PATH}")
-        
-        if not self.PROFILE_PATH.exists():
-            logger.debug(f"Profile not found, creating default at: {self.PROFILE_PATH}")
-            self._create_default_profile()
-        
+        from src.storage.database import get_db
+        conn = get_db()
         try:
-            with open(self.PROFILE_PATH, "r") as f:
-                self._profile = json.load(f)
-            logger.debug(f"Profile loaded successfully")
+            rows = conn.execute("SELECT key, value FROM profile").fetchall()
+            if not rows:
+                migrated = self._migrate_from_json()
+                if migrated:
+                    return self._profile
+                self._create_default_profile()
+                return self._profile
+            self._profile = {r["key"]: json.loads(r["value"]) for r in rows}
             return self._profile
-        except (json.JSONDecodeError, IOError) as e:
+        except Exception as e:
             logger.warning(f"Failed to load profile: {e}, creating default")
             self._create_default_profile()
             return self._profile
-    
+        finally:
+            conn.close()
+
+    def _migrate_from_json(self) -> bool:
+        """One-time migration from data/profile.json to DB. Returns True if data imported."""
+        if not _JSON_PATH.exists():
+            return False
+        try:
+            with open(_JSON_PATH) as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not data:
+                return False
+            self._profile = data
+            self.save()
+            logger.info("Migrated profile.json → btst.db")
+            _JSON_PATH.rename(_JSON_PATH.with_suffix(".json.migrated"))
+            return True
+        except Exception as e:
+            logger.warning(f"profile.json migration failed: {e}")
+            return False
+
     def save(self, profile: Optional[dict] = None) -> None:
-        """Save profile to JSON file."""
         if profile is not None:
             self._profile = profile
-        
         if self._profile is None:
             self._create_default_profile()
-        
-        # Ensure parent directory exists using absolute path
-        self.PROFILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.PROFILE_PATH, "w") as f:
-            json.dump(self._profile, f, indent=2)
-        logger.debug(f"Profile saved to: {self.PROFILE_PATH}")
+        from src.storage.database import get_db
+        conn = get_db()
+        try:
+            with conn:
+                conn.execute("DELETE FROM profile")
+                for k, v in self._profile.items():
+                    conn.execute(
+                        "INSERT INTO profile (key, value) VALUES (?, ?)",
+                        (k, json.dumps(v)),
+                    )
+        except Exception as e:
+            logger.warning(f"Failed to save profile: {e}")
+        finally:
+            conn.close()
     
     def _create_default_profile(self) -> None:
         """Create default profile."""
@@ -74,7 +98,7 @@ class UserProfile:
         """Get capital from profile."""
         profile = self.load()
         capital = profile.get("capital")
-        logger.debug(f"Profile capital loaded: {capital} from {self.PROFILE_PATH}")
+        logger.debug(f"Profile capital loaded: {capital}")
         return capital
     
     def set_capital(self, amount: float) -> None:

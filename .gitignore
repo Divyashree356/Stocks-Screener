@@ -13,11 +13,22 @@ env/
 # Data — cache and runtime files (auto-generated, not for sharing)
 data/cache/
 data/history/
-data/accuracy/signals.json
+data/accuracy/
 data/positions.json
 data/portfolios/
 data/backtest.db
+data/btst.db
 data/profile.json
+data/watchlist.json
+
+# Backup files
+*.bak
+
+# Simulation test/tuning scripts (keep only run_sim.sh)
+run_sim_a.sh
+run_sim_b.sh
+run_sim_grace.sh
+run_sim_sl.sh
 
 # Build artifacts
 btst_screener.egg-info/

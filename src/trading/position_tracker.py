@@ -1,6 +1,6 @@
 """Position tracker — manages open positions with daily exit recommendations.
 
-Stores positions in data/positions.json. Each daily refresh:
+Stores positions in data/btst.db (positions table). Each daily refresh:
 1. Fetches current price for every open position
 2. Updates trailing stop, P&L, days held
 3. Checks exit conditions (hard SL, trailing SL, target, time expiry)
@@ -20,8 +20,6 @@ from src.core.indicators import calculate_trailing_stop, calculate_pyramid_signa
 
 logger = logging.getLogger(__name__)
 
-POSITIONS_FILE = Path("data/positions.json")
-PORTFOLIOS_DIR = Path("data/portfolios")
 MAX_HOLDING_DAYS = 30
 
 
@@ -29,34 +27,86 @@ class PositionTracker:
     """Manage tracked positions with daily refresh and exit logic."""
 
     def __init__(self, portfolio: str = "paper", positions_file: Path = None):
-        if positions_file is not None:
-            # explicit path override (used by PortfolioImporter)
-            self.positions_file = positions_file
-            self.portfolio_name = portfolio
-        elif portfolio == "paper":
-            self.positions_file = Path("data/positions.json")
-            self.portfolio_name = "paper"
-        else:
-            self.positions_file = PORTFOLIOS_DIR / f"{portfolio}.json"
-            self.portfolio_name = portfolio
-        self.positions_file.parent.mkdir(parents=True, exist_ok=True)
+        # positions_file param kept for backward-compat with PortfolioImporter; ignored (DB-backed)
+        self.portfolio_name = portfolio
         self.positions: List[Position] = self._load()
 
     # ── persistence ──────────────────────────────────────────────
 
     def _load(self) -> List[Position]:
-        if not self.positions_file.exists():
-            return []
+        from src.storage.database import get_db
+        conn = get_db()
         try:
-            raw = json.loads(self.positions_file.read_text())
-            return [Position(**p) for p in raw]
+            rows = conn.execute(
+                "SELECT * FROM positions WHERE portfolio = ?", (self.portfolio_name,)
+            ).fetchall()
+            result = []
+            for row in rows:
+                d = dict(row)
+                d.pop("portfolio", None)
+                if isinstance(d.get("avg_history"), str):
+                    d["avg_history"] = json.loads(d["avg_history"])
+                # SQLite stores booleans as int; Pydantic coerces int→bool fine
+                try:
+                    result.append(Position(**d))
+                except Exception as e:
+                    logger.warning(f"Could not load position {d.get('id')}: {e}")
+            return result
         except Exception as e:
             logger.warning(f"Could not load positions: {e}")
             return []
+        finally:
+            conn.close()
 
     def _save(self):
-        data = [p.model_dump(mode="json") for p in self.positions]
-        self.positions_file.write_text(json.dumps(data, indent=2, default=str))
+        from src.storage.database import get_db
+        conn = get_db()
+        try:
+            with conn:
+                conn.execute(
+                    "DELETE FROM positions WHERE portfolio = ?", (self.portfolio_name,)
+                )
+                for p in self.positions:
+                    d = p.model_dump(mode="json")
+                    conn.execute("""
+                        INSERT INTO positions (
+                            id, portfolio, symbol, entry_price, entry_date, shares,
+                            position_value, hard_stop_price, first_target_price, second_target_price,
+                            confidence_score, market_cap_category, regime_at_entry, sector,
+                            current_price, current_pnl_pct, current_pnl_amount,
+                            days_held, days_remaining, trailing_stop_price, trailing_stop_active,
+                            sl_at_breakeven, pyramid_triggered, pyramid_date,
+                            status, exit_price, exit_date, exit_reason, final_pnl_pct,
+                            volume_score, momentum_score, technical_score, pattern_score,
+                            avg_count, avg_history, action, action_reason
+                        ) VALUES (
+                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                        )
+                    """, (
+                        d["id"], self.portfolio_name, d["symbol"],
+                        d["entry_price"], str(d["entry_date"]), d["shares"],
+                        d["position_value"], d["hard_stop_price"],
+                        d["first_target_price"], d["second_target_price"],
+                        d["confidence_score"], d["market_cap_category"],
+                        d["regime_at_entry"], d["sector"],
+                        d.get("current_price"), d.get("current_pnl_pct"), d.get("current_pnl_amount"),
+                        d.get("days_held", 0), d.get("days_remaining", 0),
+                        d.get("trailing_stop_price"), int(d.get("trailing_stop_active") or False),
+                        int(d.get("sl_at_breakeven") or False), int(d.get("pyramid_triggered") or False),
+                        str(d["pyramid_date"]) if d.get("pyramid_date") else None,
+                        d.get("status", "open"),
+                        d.get("exit_price"), str(d["exit_date"]) if d.get("exit_date") else None,
+                        d.get("exit_reason"), d.get("final_pnl_pct"),
+                        d.get("volume_score"), d.get("momentum_score"),
+                        d.get("technical_score"), d.get("pattern_score"),
+                        d.get("avg_count", 0), json.dumps(d.get("avg_history", [])),
+                        d.get("action"), d.get("action_reason"),
+                    ))
+        except Exception as e:
+            logger.error(f"Could not save positions: {e}")
+            raise
+        finally:
+            conn.close()
 
     # ── open / close ─────────────────────────────────────────────
 

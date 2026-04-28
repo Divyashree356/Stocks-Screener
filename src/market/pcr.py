@@ -5,18 +5,17 @@ PCR (OI-based) interpretation for Indian markets:
   PCR < 0.8  → heavy call buying = market overbought, less downside protection → cautious (+5 threshold)
   0.8–1.2    → neutral, no adjustment
 
-Fetches from NSE option chain (nse library). Caches to data/cache/pcr.json for the day.
+Fetches from NSE option chain (nse library). Daily cache in btst.db.
 """
 
-import json
 import logging
 from datetime import date
-from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-_CACHE_FILE = Path("data/cache/pcr.json")
+_CACHE_KEY = "pcr"
+_CACHE_TTL = 86400  # 1 day
 
 
 def fetch_pcr() -> Optional[float]:
@@ -69,23 +68,16 @@ def pcr_label(pcr: Optional[float]) -> str:
 # ── cache helpers ─────────────────────────────────────────────────────────────
 
 def _load_cache() -> Optional[float]:
-    if not _CACHE_FILE.exists():
+    from src.storage.cache_store import cache_store
+    data = cache_store.get(_CACHE_KEY, _CACHE_TTL)
+    if data is None or data.get("date") != date.today().isoformat():
         return None
-    try:
-        data = json.loads(_CACHE_FILE.read_text())
-        if data.get("date") == date.today().isoformat():
-            return float(data["pcr"])
-    except Exception:
-        pass
-    return None
+    return float(data["pcr"])
 
 
 def _save_cache(pcr: float) -> None:
-    try:
-        _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _CACHE_FILE.write_text(json.dumps({"date": date.today().isoformat(), "pcr": pcr}))
-    except Exception as e:
-        logger.debug("PCR cache write failed: %s", e)
+    from src.storage.cache_store import cache_store
+    cache_store.set(_CACHE_KEY, {"date": date.today().isoformat(), "pcr": pcr})
 
 
 def _fetch_live() -> Optional[float]:

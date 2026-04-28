@@ -1,25 +1,36 @@
-"""SQLite database manager for backtesting."""
+"""SQLite database manager — single btst.db for all storage."""
 
 import sqlite3
 import uuid
 from datetime import date, datetime
+from pathlib import Path
 from typing import List, Optional
 
 from src.core.models import BacktestRun, BacktestSignal
 
+_DEFAULT_DB_PATH = "data/btst.db"
+
+
+def get_db() -> sqlite3.Connection:
+    """Return an initialized btst.db connection (auto-creates tables)."""
+    db = DatabaseManager(_DEFAULT_DB_PATH)
+    db.initialize()
+    return db.get_connection()
+
 
 class DatabaseManager:
-    """Manages SQLite database for backtesting results."""
-    
-    def __init__(self, db_path: str = "data/backtest.db"):
+    """Manages SQLite database."""
+
+    def __init__(self, db_path: str = _DEFAULT_DB_PATH):
         self.db_path = db_path
-    
+
     def initialize(self) -> None:
-        """Create tables if they don't exist."""
+        """Create all tables if they don't exist."""
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         conn = self.get_connection()
         cursor = conn.cursor()
-        
-        # Create backtest_runs table
+
+        # ── Backtest tables ───────────────────────────────────────
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS backtest_runs (
                 id TEXT PRIMARY KEY,
@@ -37,8 +48,6 @@ class DatabaseManager:
                 notes TEXT
             )
         """)
-        
-        # Create backtest_signals table
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS backtest_signals (
                 id TEXT PRIMARY KEY,
@@ -64,35 +73,163 @@ class DatabaseManager:
                 FOREIGN KEY (run_id) REFERENCES backtest_runs(id)
             )
         """)
-        
-        # Create indexes
         cursor.execute("""
-            CREATE INDEX IF NOT EXISTS idx_signals_run_id 
-            ON backtest_signals(run_id)
+            CREATE INDEX IF NOT EXISTS idx_bt_signals_run_id ON backtest_signals(run_id)
         """)
         cursor.execute("""
-            CREATE INDEX IF NOT EXISTS idx_signals_symbol 
-            ON backtest_signals(symbol)
+            CREATE INDEX IF NOT EXISTS idx_bt_signals_symbol ON backtest_signals(symbol)
         """)
         cursor.execute("""
-            CREATE INDEX IF NOT EXISTS idx_signals_outcome 
-            ON backtest_signals(outcome)
+            CREATE INDEX IF NOT EXISTS idx_bt_signals_outcome ON backtest_signals(outcome)
         """)
-        
+
+        # ── Delivery history ──────────────────────────────────────
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS delivery_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT NOT NULL,
+                date TEXT NOT NULL,
+                delivery_pct REAL NOT NULL,
+                UNIQUE(symbol, date)
+            )
+        """)
+
+        # ── Positions (replaces positions.json + portfolios/*.json) ──
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS positions (
+                id TEXT PRIMARY KEY,
+                portfolio TEXT NOT NULL DEFAULT 'paper',
+                symbol TEXT NOT NULL,
+                entry_price REAL,
+                entry_date TEXT,
+                shares INTEGER,
+                position_value REAL,
+                hard_stop_price REAL,
+                first_target_price REAL,
+                second_target_price REAL,
+                confidence_score INTEGER,
+                market_cap_category TEXT,
+                regime_at_entry TEXT,
+                sector TEXT,
+                current_price REAL,
+                current_pnl_pct REAL,
+                current_pnl_amount REAL,
+                days_held INTEGER DEFAULT 0,
+                days_remaining INTEGER DEFAULT 0,
+                trailing_stop_price REAL,
+                trailing_stop_active INTEGER DEFAULT 0,
+                sl_at_breakeven INTEGER DEFAULT 0,
+                pyramid_triggered INTEGER DEFAULT 0,
+                pyramid_date TEXT,
+                status TEXT DEFAULT 'open',
+                exit_price REAL,
+                exit_date TEXT,
+                exit_reason TEXT,
+                final_pnl_pct REAL,
+                volume_score INTEGER,
+                momentum_score INTEGER,
+                technical_score INTEGER,
+                pattern_score INTEGER,
+                avg_count INTEGER DEFAULT 0,
+                avg_history TEXT DEFAULT '[]',
+                action TEXT,
+                action_reason TEXT
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_positions_portfolio ON positions(portfolio)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_positions_symbol ON positions(symbol)
+        """)
+
+        # ── Signal records (replaces accuracy/signals.json) ───────
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS signal_records (
+                id TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                signal_date TEXT,
+                entry_price REAL,
+                target_price REAL,
+                stop_loss REAL,
+                holding_days INTEGER,
+                confidence_score INTEGER,
+                component_scores TEXT,
+                delivery_percent REAL,
+                delivery_available INTEGER DEFAULT 0,
+                market_regime TEXT,
+                source TEXT DEFAULT 'live',
+                status TEXT DEFAULT 'pending',
+                exit_price REAL,
+                exit_date TEXT,
+                actual_return_pct REAL,
+                outcome TEXT,
+                resolution_date TEXT
+            )
+        """)
+        # Migration: add source column if missing (existing DBs)
+        existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(signal_records)").fetchall()}
+        if "source" not in existing_cols:
+            cursor.execute("ALTER TABLE signal_records ADD COLUMN source TEXT DEFAULT 'live'")
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_signals_symbol ON signal_records(symbol)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_signals_status ON signal_records(status)
+        """)
+
+        # ── Watchlist (replaces watchlist.json) ───────────────────
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS watchlist (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                list_name TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                days INTEGER,
+                UNIQUE(list_name, symbol)
+            )
+        """)
+
+        # ── Profile (replaces profile.json) ──────────────────────
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS profile (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+
+        # ── Market breadth history (pct of Nifty50 above SMA20 per day) ──
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS breadth_history (
+                date TEXT PRIMARY KEY,
+                pct_above_sma20 REAL NOT NULL
+            )
+        """)
+
+        # ── Generic TTL cache (replaces all data/cache/*.json) ────
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS cache (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                cached_at REAL NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_cache_cached_at ON cache(cached_at)
+        """)
+
         conn.commit()
         conn.close()
-    
+
     def get_connection(self) -> sqlite3.Connection:
-        """Get SQLite database connection."""
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         return conn
-    
+
+    # ── Backtest CRUD ─────────────────────────────────────────────
+
     def save_backtest_run(self, run: BacktestRun) -> str:
-        """Save a backtest run and return its ID."""
         conn = self.get_connection()
         cursor = conn.cursor()
-        
         cursor.execute("""
             INSERT INTO backtest_runs (
                 id, run_date, index_name, period, holding_days, min_confidence,
@@ -100,172 +237,107 @@ class DatabaseManager:
                 risk_reward_ratio, best_holding_days, notes
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
-            run.id,
-            run.run_date.isoformat(),
-            run.index_name,
-            run.period,
-            run.holding_days,
-            run.min_confidence,
-            run.total_signals,
-            run.win_rate,
-            run.avg_return_pct,
-            run.avg_loss_pct,
-            run.risk_reward_ratio,
-            run.best_holding_days,
-            run.notes
+            run.id, run.run_date.isoformat(), run.index_name, run.period,
+            run.holding_days, run.min_confidence, run.total_signals,
+            run.win_rate, run.avg_return_pct, run.avg_loss_pct,
+            run.risk_reward_ratio, run.best_holding_days, run.notes,
         ))
-        
         conn.commit()
         conn.close()
         return run.id
-    
+
     def get_backtest_runs(self) -> List[BacktestRun]:
-        """Get all backtest runs ordered by date (most recent first)."""
         conn = self.get_connection()
-        cursor = conn.cursor()
-        
-        cursor.execute("""
-            SELECT * FROM backtest_runs 
-            ORDER BY run_date DESC
-        """)
-        
-        rows = cursor.fetchall()
+        rows = conn.execute("SELECT * FROM backtest_runs ORDER BY run_date DESC").fetchall()
         conn.close()
-        
-        return [self._row_to_backtest_run(row) for row in rows]
-    
+        return [self._row_to_backtest_run(r) for r in rows]
+
     def get_latest_backtest_run(self) -> Optional[BacktestRun]:
-        """Get the most recent backtest run."""
         conn = self.get_connection()
-        cursor = conn.cursor()
-        
-        cursor.execute("""
-            SELECT * FROM backtest_runs 
-            ORDER BY run_date DESC 
-            LIMIT 1
-        """)
-        
-        row = cursor.fetchone()
+        row = conn.execute("SELECT * FROM backtest_runs ORDER BY run_date DESC LIMIT 1").fetchone()
         conn.close()
-        
-        if row:
-            return self._row_to_backtest_run(row)
-        return None
-    
+        return self._row_to_backtest_run(row) if row else None
+
     def get_backtest_run(self, run_id: str) -> Optional[BacktestRun]:
-        """Get a specific backtest run by ID."""
         conn = self.get_connection()
-        cursor = conn.cursor()
-        
-        cursor.execute("""
-            SELECT * FROM backtest_runs WHERE id = ?
-        """, (run_id,))
-        
-        row = cursor.fetchone()
+        row = conn.execute("SELECT * FROM backtest_runs WHERE id = ?", (run_id,)).fetchone()
         conn.close()
-        
-        if row:
-            return self._row_to_backtest_run(row)
-        return None
-    
+        return self._row_to_backtest_run(row) if row else None
+
     def save_backtest_signals(self, signals: List[BacktestSignal]) -> None:
-        """Save multiple backtest signals."""
         if not signals:
             return
-        
         conn = self.get_connection()
         cursor = conn.cursor()
-        
         for signal in signals:
             cursor.execute("""
                 INSERT INTO backtest_signals (
                     id, run_id, symbol, signal_date, holding_days, confidence_score,
                     volume_score, technical_score, momentum_score, pattern_score,
                     market_regime, market_cap_category, entry_price, target_price,
-                    stop_loss, exit_price, exit_date, actual_return_pct, outcome,
-                    days_to_exit
+                    stop_loss, exit_price, exit_date, actual_return_pct, outcome, days_to_exit
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
-                signal.id,
-                signal.run_id,
-                signal.symbol,
+                signal.id, signal.run_id, signal.symbol,
                 signal.signal_date.isoformat() if signal.signal_date else None,
-                signal.holding_days,
-                signal.confidence_score,
-                signal.volume_score,
-                signal.technical_score,
-                signal.momentum_score,
-                signal.pattern_score,
-                signal.market_regime,
-                signal.market_cap_category,
-                signal.entry_price,
-                signal.target_price,
-                signal.stop_loss,
+                signal.holding_days, signal.confidence_score,
+                signal.volume_score, signal.technical_score,
+                signal.momentum_score, signal.pattern_score,
+                signal.market_regime, signal.market_cap_category,
+                signal.entry_price, signal.target_price, signal.stop_loss,
                 signal.exit_price,
                 signal.exit_date.isoformat() if signal.exit_date else None,
-                signal.actual_return_pct,
-                signal.outcome,
-                signal.days_to_exit
+                signal.actual_return_pct, signal.outcome, signal.days_to_exit,
             ))
-        
         conn.commit()
         conn.close()
-    
+
     def get_backtest_signals(self, run_id: str) -> List[BacktestSignal]:
-        """Get all signals for a specific backtest run."""
         conn = self.get_connection()
-        cursor = conn.cursor()
-        
-        cursor.execute("""
-            SELECT * FROM backtest_signals 
-            WHERE run_id = ?
-            ORDER BY signal_date DESC
-        """, (run_id,))
-        
-        rows = cursor.fetchall()
+        rows = conn.execute(
+            "SELECT * FROM backtest_signals WHERE run_id = ? ORDER BY signal_date DESC",
+            (run_id,),
+        ).fetchall()
         conn.close()
-        
-        return [self._row_to_backtest_signal(row) for row in rows]
-    
+        return [self._row_to_backtest_signal(r) for r in rows]
+
     def _row_to_backtest_run(self, row: sqlite3.Row) -> BacktestRun:
-        """Convert database row to BacktestRun model."""
         return BacktestRun(
-            id=row['id'],
-            run_date=datetime.fromisoformat(row['run_date']),
-            index_name=row['index_name'],
-            period=row['period'],
-            holding_days=row['holding_days'],
-            min_confidence=row['min_confidence'],
-            total_signals=row['total_signals'],
-            win_rate=row['win_rate'],
-            avg_return_pct=row['avg_return_pct'],
-            avg_loss_pct=row['avg_loss_pct'] or 0.0,
-            risk_reward_ratio=row['risk_reward_ratio'] or 0.0,
-            best_holding_days=row['best_holding_days'],
-            notes=row['notes']
+            id=row["id"],
+            run_date=datetime.fromisoformat(row["run_date"]),
+            index_name=row["index_name"],
+            period=row["period"],
+            holding_days=row["holding_days"],
+            min_confidence=row["min_confidence"],
+            total_signals=row["total_signals"],
+            win_rate=row["win_rate"],
+            avg_return_pct=row["avg_return_pct"],
+            avg_loss_pct=row["avg_loss_pct"] or 0.0,
+            risk_reward_ratio=row["risk_reward_ratio"] or 0.0,
+            best_holding_days=row["best_holding_days"],
+            notes=row["notes"],
         )
-    
+
     def _row_to_backtest_signal(self, row: sqlite3.Row) -> BacktestSignal:
-        """Convert database row to BacktestSignal model."""
         return BacktestSignal(
-            id=row['id'],
-            run_id=row['run_id'],
-            symbol=row['symbol'],
-            signal_date=date.fromisoformat(row['signal_date']) if row['signal_date'] else None,
-            holding_days=row['holding_days'],
-            confidence_score=row['confidence_score'],
-            volume_score=row['volume_score'],
-            technical_score=row['technical_score'],
-            momentum_score=row['momentum_score'],
-            pattern_score=row['pattern_score'],
-            market_regime=row['market_regime'],
-            market_cap_category=row['market_cap_category'],
-            entry_price=row['entry_price'],
-            target_price=row['target_price'],
-            stop_loss=row['stop_loss'],
-            exit_price=row['exit_price'],
-            exit_date=date.fromisoformat(row['exit_date']) if row['exit_date'] else None,
-            actual_return_pct=row['actual_return_pct'],
-            outcome=row['outcome'],
-            days_to_exit=row['days_to_exit']
+            id=row["id"],
+            run_id=row["run_id"],
+            symbol=row["symbol"],
+            signal_date=date.fromisoformat(row["signal_date"]) if row["signal_date"] else None,
+            holding_days=row["holding_days"],
+            confidence_score=row["confidence_score"],
+            volume_score=row["volume_score"],
+            technical_score=row["technical_score"],
+            momentum_score=row["momentum_score"],
+            pattern_score=row["pattern_score"],
+            market_regime=row["market_regime"],
+            market_cap_category=row["market_cap_category"],
+            entry_price=row["entry_price"],
+            target_price=row["target_price"],
+            stop_loss=row["stop_loss"],
+            exit_price=row["exit_price"],
+            exit_date=date.fromisoformat(row["exit_date"]) if row["exit_date"] else None,
+            actual_return_pct=row["actual_return_pct"],
+            outcome=row["outcome"],
+            days_to_exit=row["days_to_exit"],
         )

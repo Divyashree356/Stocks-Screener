@@ -27,6 +27,7 @@ from src.core.indicators import (
 )
 from src.analysis.market_regime import RegimeDetector
 from src.analysis.fundamentals_fetcher import fetch_fundamentals
+from src.analysis.avg_candidates import check_avg_signals, check_nifty_freefall
 from src.core.models import RecoveryAssessment
 
 logger = logging.getLogger(__name__)
@@ -124,29 +125,41 @@ class RecoveryAnalyzer:
                 )
 
         elif recovery_score >= 60 and fundamentals_strong:
-            recommendation = "AVERAGE"
-            near_support = support > 0
-            average_price = round(support, 2) if near_support else None
-            reason = (
-                f"Score {recovery_score}/100 — strong recovery setup. "
-                f"Fundamentals solid ({fund.score}/5). "
-                f"Stock {stock_ret:+.1f}% vs {benchmark_name} {benchmark_ret:+.1f}%."
-            )
-            return RecoveryAssessment(
-                symbol=symbol,
-                current_loss_pct=round(loss_pct, 2),
-                bear_type=bear_type,
-                recovery_score=recovery_score,
-                recommendation=recommendation,
-                action_reason=reason,
-                hard_exit_price=round(hard_exit, 2),
-                average_price=average_price,
-                days_remaining=days_remaining,
-                score_breakdown=score_breakdown,
-                fundamentals_score=fundamentals_score,
-                fundamentals_detail=fund.detail,
-                benchmark_name=benchmark_name,
-            )
+            # Use same 6-signal gate as avg-candidates — single source of truth
+            nifty_ff = check_nifty_freefall()
+            avg_signals_met, _ = check_avg_signals(stock_df, nifty_ff)
+
+            if avg_signals_met >= 3:
+                recommendation = "AVERAGE"
+                near_support = support > 0
+                average_price = round(support, 2) if near_support else None
+                reason = (
+                    f"Score {recovery_score}/100 — strong recovery setup ({avg_signals_met}/6 reversal signals). "
+                    f"Fundamentals solid ({fund.score}/5). "
+                    f"Stock {stock_ret:+.1f}% vs {benchmark_name} {benchmark_ret:+.1f}%."
+                )
+                return RecoveryAssessment(
+                    symbol=symbol,
+                    current_loss_pct=round(loss_pct, 2),
+                    bear_type=bear_type,
+                    recovery_score=recovery_score,
+                    recommendation=recommendation,
+                    action_reason=reason,
+                    hard_exit_price=round(hard_exit, 2),
+                    average_price=average_price,
+                    days_remaining=days_remaining,
+                    score_breakdown=score_breakdown,
+                    fundamentals_score=fundamentals_score,
+                    fundamentals_detail=fund.detail,
+                    benchmark_name=benchmark_name,
+                )
+            else:
+                recommendation = "HOLD"
+                reason = (
+                    f"Score {recovery_score}/100 — recovery score strong but reversal signals not confirmed "
+                    f"({avg_signals_met}/6, need 3). Run `btst avg-candidates` to track. "
+                    f"Fundamentals solid ({fund.score}/5)."
+                )
 
         else:
             recommendation = "HOLD"

@@ -16,51 +16,67 @@ console = Console()
 
 class AccuracyTracker:
     """Track accuracy of BTST signals over time."""
-    
+
     def __init__(self, data_dir: str = "data/accuracy"):
-        """Initialize accuracy tracker.
-        
-        Args:
-            data_dir: Directory to store signal history
-        """
-        self.data_dir = Path(data_dir)
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.signals_file = self.data_dir / "signals.json"
+        # data_dir param kept for backward-compat; DB-backed now
         self._signals: List[SignalRecord] = []
         self._load_signals()
-    
+
     def _load_signals(self) -> None:
-        """Load existing signals from JSON file."""
-        if self.signals_file.exists():
-            try:
-                with open(self.signals_file, 'r') as f:
-                    data = json.load(f)
-                    self._signals = [SignalRecord(**record) for record in data]
-            except (json.JSONDecodeError, Exception) as e:
-                console.print(f"[yellow]Warning: Could not load signals: {e}[/yellow]")
-                self._signals = []
-        else:
-            self._signals = []
-    
-    def _save_signals(self) -> None:
-        """Save signals to JSON file."""
+        from src.storage.database import get_db
+        conn = get_db()
         try:
-            # Convert to dict for JSON serialization
-            data = []
-            for signal in self._signals:
-                signal_dict = signal.model_dump()
-                # Convert date objects to strings for JSON
-                for key, value in signal_dict.items():
-                    if isinstance(value, date) and not isinstance(value, datetime):
-                        signal_dict[key] = value.isoformat()
-                    elif isinstance(value, datetime):
-                        signal_dict[key] = value.isoformat()
-                data.append(signal_dict)
-            
-            with open(self.signals_file, 'w') as f:
-                json.dump(data, f, indent=2)
+            rows = conn.execute("SELECT * FROM signal_records").fetchall()
+            self._signals = []
+            for row in rows:
+                d = dict(row)
+                if isinstance(d.get("component_scores"), str):
+                    d["component_scores"] = json.loads(d["component_scores"])
+                d.setdefault("source", "live")
+                try:
+                    self._signals.append(SignalRecord(**d))
+                except Exception:
+                    pass
+        except Exception as e:
+            console.print(f"[yellow]Warning: Could not load signals: {e}[/yellow]")
+            self._signals = []
+        finally:
+            conn.close()
+
+    def _save_signals(self) -> None:
+        from src.storage.database import get_db
+        conn = get_db()
+        try:
+            with conn:
+                conn.execute("DELETE FROM signal_records")
+                for s in self._signals:
+                    d = s.model_dump()
+                    for k, v in d.items():
+                        if isinstance(v, (date, datetime)):
+                            d[k] = v.isoformat()
+                    conn.execute("""
+                        INSERT INTO signal_records (
+                            id, symbol, signal_date, entry_price, target_price, stop_loss,
+                            holding_days, confidence_score, component_scores,
+                            delivery_percent, delivery_available, market_regime, source,
+                            status, exit_price, exit_date,
+                            actual_return_pct, outcome, resolution_date
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """, (
+                        d["id"], d["symbol"], d.get("signal_date"),
+                        d["entry_price"], d["target_price"], d["stop_loss"],
+                        d["holding_days"], d["confidence_score"],
+                        json.dumps(d.get("component_scores") or {}),
+                        d.get("delivery_percent"), int(d.get("delivery_available") or False),
+                        d.get("market_regime"), d.get("source", "live"),
+                        d.get("status", "pending"),
+                        d.get("exit_price"), d.get("exit_date"),
+                        d.get("actual_return_pct"), d.get("outcome"), d.get("resolution_date"),
+                    ))
         except Exception as e:
             console.print(f"[red]Error saving signals: {e}[/red]")
+        finally:
+            conn.close()
     
     def save_signal(self, signal: BTSTSignal) -> SignalRecord:
         """Save a new BTST signal to tracker.

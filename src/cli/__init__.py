@@ -11,6 +11,7 @@ from . import market
 from . import positions
 from . import profile as profile_module
 from . import dashboard
+from . import compare
 
 # Import helper functions that may be needed externally
 from ._helpers import check_setup, _display_signals_table, _display_capital_summary, _print_regime_header

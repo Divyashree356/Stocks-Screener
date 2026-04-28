@@ -5,31 +5,25 @@ scan with the same mode within TTL_HOURS. Source label (index set) is ignored so
 switching --indices doesn't invalidate confirmation.
 """
 
-import json
 import logging
 import time
-from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-_CACHE_FILE = Path("data/cache/scan_persistence.json")
+_CACHE_KEY = "scan_persistence"
 TTL_HOURS = 2  # symbol stays confirmed for 2 hours after last seen
 
 
 def _load() -> dict:
-    if not _CACHE_FILE.exists():
-        return {}
-    try:
-        data = json.loads(_CACHE_FILE.read_text())
-        cutoff = time.time() - TTL_HOURS * 3600
-        return {k: v for k, v in data.items() if v.get("ts", 0) > cutoff}
-    except Exception:
-        return {}
+    from src.storage.cache_store import cache_store
+    data = cache_store.get(_CACHE_KEY, 86400) or {}  # blob TTL 24h; per-symbol eviction below
+    cutoff = time.time() - TTL_HOURS * 3600
+    return {k: v for k, v in data.items() if v.get("ts", 0) > cutoff}
 
 
 def _save(data: dict) -> None:
-    _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _CACHE_FILE.write_text(json.dumps(data, indent=2))
+    from src.storage.cache_store import cache_store
+    cache_store.set(_CACHE_KEY, data)
 
 
 def is_confirmed(symbol: str, mode: str) -> bool:

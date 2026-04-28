@@ -1,25 +1,72 @@
-"""Watchlist management — JSON-backed, multi-list with per-symbol holding days."""
+"""Watchlist management — DB-backed, multi-list with per-symbol holding days."""
 
 import json
+import logging
 import os
 from typing import Dict, List, Optional
 
 import config
 
-WATCHLIST_FILE = os.path.join(config.DATA_DIR, "watchlist.json")
+logger = logging.getLogger(__name__)
+
+_JSON_PATHS = [
+    os.path.join(config.DATA_DIR, "watchlist.json"),
+    os.path.join(config.DATA_DIR, "watchlist.json.bak"),
+]
+
+
+def _migrate_from_json() -> Dict:
+    """One-time migration from watchlist.json → DB. Returns migrated data dict."""
+    for path in _JSON_PATHS:
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not data:
+                continue
+            _save_raw(data)
+            logger.info("Migrated %s → btst.db watchlist", path)
+            os.rename(path, path + ".migrated")
+            return data
+        except Exception as e:
+            logger.warning("watchlist.json migration failed (%s): %s", path, e)
+    return {}
 
 
 def _load_raw() -> Dict:
-    if not os.path.exists(WATCHLIST_FILE):
+    from src.storage.database import get_db
+    conn = get_db()
+    try:
+        rows = conn.execute("SELECT list_name, symbol, days FROM watchlist").fetchall()
+        if rows:
+            data: Dict = {}
+            for r in rows:
+                data.setdefault(r["list_name"], []).append({"symbol": r["symbol"], "days": r["days"]})
+            return data
+        return _migrate_from_json()
+    except Exception:
         return {}
-    with open(WATCHLIST_FILE, "r") as f:
-        return json.load(f)
+    finally:
+        conn.close()
 
 
 def _save_raw(data: Dict) -> None:
-    os.makedirs(os.path.dirname(WATCHLIST_FILE), exist_ok=True)
-    with open(WATCHLIST_FILE, "w") as f:
-        json.dump(data, f, indent=2)
+    from src.storage.database import get_db
+    conn = get_db()
+    try:
+        with conn:
+            conn.execute("DELETE FROM watchlist")
+            for list_name, entries in data.items():
+                for e in entries:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO watchlist (list_name, symbol, days) VALUES (?,?,?)",
+                        (list_name, e["symbol"], e.get("days", config.DEFAULT_HOLDING_PERIOD)),
+                    )
+    except Exception:
+        pass
+    finally:
+        conn.close()
 
 
 def get_lists() -> List[str]:
@@ -49,30 +96,43 @@ def load_watchlist(list_name: Optional[str] = None) -> List[str]:
 
 def add_to_watchlist(symbol: str, list_name: str = "default", holding_days: int = config.DEFAULT_HOLDING_PERIOD) -> bool:
     symbol = symbol.upper().strip()
-    data = _load_raw()
-    entries = data.setdefault(list_name, [])
-    if any(e["symbol"] == symbol for e in entries):
+    from src.storage.database import get_db
+    conn = get_db()
+    try:
+        existing = conn.execute(
+            "SELECT 1 FROM watchlist WHERE list_name=? AND symbol=?", (list_name, symbol)
+        ).fetchone()
+        if existing:
+            return False
+        with conn:
+            conn.execute(
+                "INSERT INTO watchlist (list_name, symbol, days) VALUES (?,?,?)",
+                (list_name, symbol, holding_days),
+            )
+        return True
+    except Exception:
         return False
-    entries.append({"symbol": symbol, "days": holding_days})
-    _save_raw(data)
-    return True
+    finally:
+        conn.close()
 
 
 def remove_from_watchlist(symbol: str, list_name: Optional[str] = None) -> bool:
     symbol = symbol.upper().strip()
-    data = _load_raw()
-    removed = False
-    lists = [list_name] if list_name else list(data.keys())
-    for lst in lists:
-        before = len(data.get(lst, []))
-        data[lst] = [e for e in data.get(lst, []) if e["symbol"] != symbol]
-        if len(data.get(lst, [])) < before:
-            removed = True
-        if not data[lst]:
-            del data[lst]
-    if removed:
-        _save_raw(data)
-    return removed
+    from src.storage.database import get_db
+    conn = get_db()
+    try:
+        if list_name:
+            cursor = conn.execute(
+                "DELETE FROM watchlist WHERE list_name=? AND symbol=?", (list_name, symbol)
+            )
+        else:
+            cursor = conn.execute("DELETE FROM watchlist WHERE symbol=?", (symbol,))
+        conn.commit()
+        return cursor.rowcount > 0
+    except Exception:
+        return False
+    finally:
+        conn.close()
 
 
 def save_watchlist(symbols: List[str], filepath: Optional[str] = None) -> None:

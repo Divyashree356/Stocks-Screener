@@ -40,7 +40,8 @@ class PositionSizer:
         entry_price: float,
         stop_loss_pct: float,
         confidence: int,
-        market_cap_category: str = "large_cap"
+        market_cap_category: str = "large_cap",
+        vix_multiplier: float = 1.0,
     ) -> PositionSizing:
         """Calculate position size for a trade.
         
@@ -74,10 +75,10 @@ class PositionSizer:
         else:
             risk_based_size = max_risk_amount * multiplier
         
-        # Step 3: Hard caps
+        # Step 3: Hard caps (VIX multiplier applied before cap)
         max_position = self.total_capital * (config.MAX_CAPITAL_PER_TRADE_PCT / 100)
         min_position = config.MIN_POSITION_VALUE
-        final_position = max(min(risk_based_size, max_position), min_position)
+        final_position = max(min(risk_based_size * vix_multiplier, max_position), min_position)
         
         # Step 4: Shares + actual value
         shares = int(final_position / entry_price)

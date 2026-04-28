@@ -52,7 +52,86 @@ def _print_regime_header(regime: dict, min_confidence: int, upcoming_events: lis
     console.print()
 
 
-def _display_signals_table(signals, position_data=None, effective_threshold=None, is_bear_market=False, min_confidence=None):
+def _print_market_context(mctx, mode: str) -> None:
+    """Print VIX + PCR market context banner for BTST/Swing modes."""
+    from src.market.vix_pcr import MarketContext
+
+    vix_str = f"{mctx.vix:.1f}" if mctx.vix is not None else "N/A"
+    pcr_str = f"{mctx.pcr:.2f}" if mctx.pcr is not None else "N/A"
+
+    vix_color = {"low": "green", "moderate": "yellow", "elevated": "red", "high": "red"}.get(mctx.vix_regime, "dim")
+    pcr_color = {"favorable": "green", "neutral": "dim", "cautious": "yellow"}.get(mctx.pcr_sentiment, "dim")
+    risk_color = {"LOW": "green", "MODERATE": "yellow", "HIGH": "red"}.get(mctx.overnight_risk, "dim")
+
+    size_note = "  [red](size ×0.5)[/red]" if mctx.vix_size_multiplier < 1.0 else ""
+
+    console.print(
+        f"[bold]VIX:[/bold] [{vix_color}]{vix_str} ({mctx.vix_regime})[/{vix_color}]{size_note}"
+        f"  |  [bold]PCR:[/bold] [{pcr_color}]{pcr_str} ({mctx.pcr_sentiment})[/{pcr_color}]"
+        f"  |  Overnight risk: [{risk_color}]{mctx.overnight_risk}[/{risk_color}]"
+    )
+    if mctx.vix is not None and mctx.vix >= 25:
+        console.print("[red]⚠ VIX > 25 — high overnight risk. Consider skipping BTST tonight.[/red]")
+    console.print()
+
+
+def _print_global_cues(gcues) -> None:
+    """Print global market cues banner."""
+    def _chg(val, label):
+        if val is None:
+            return f"{label}: [dim]N/A[/dim]"
+        color = "green" if val >= 0.5 else "red" if val <= -0.5 else "dim"
+        return f"{label}: [{color}]{val:+.1f}%[/{color}]"
+
+    sent_color = {"bullish": "green", "mixed": "yellow", "bearish": "red"}.get(gcues.sentiment, "dim")
+
+    parts = [
+        _chg(gcues.sp500_change, "S&P"),
+        _chg(gcues.nasdaq_change, "Nasdaq"),
+        _chg(gcues.dow_change, "Dow"),
+        _chg(gcues.nikkei_change, "Nikkei"),
+        _chg(gcues.crude_change, "Crude"),
+    ]
+    if gcues.usdinr:
+        parts.append(f"USD/INR: [dim]{gcues.usdinr:.1f}[/dim]")
+
+    console.print("  ".join(parts) + f"  |  Global: [{sent_color}]{gcues.sentiment.upper()}[/{sent_color}]")
+
+    warnings = []
+    if gcues.gap_down_risk:
+        warnings.append("⚠ US markets down — gap-down risk at open")
+    if gcues.crude_elevated:
+        warnings.append("⚠ Crude +2%+ — headwind for aviation/FMCG")
+    if gcues.tech_selloff:
+        warnings.append("⚠ Nasdaq -1%+ — IT stocks may open weak")
+    for w in warnings:
+        console.print(f"[yellow]{w}[/yellow]")
+    if warnings:
+        console.print()
+
+
+def _print_gift_nifty(gnifty) -> None:
+    """Print Nifty futures gap banner (BTST pre-market context)."""
+    if gnifty.gap_pct is None:
+        return
+
+    gap_color = "green" if gnifty.gap_pct >= 0.2 else "red" if gnifty.gap_pct <= -0.2 else "dim"
+    verdict_color = {"FAVORABLE": "green", "CAUTION": "red", "NEUTRAL": "dim"}.get(gnifty.verdict, "dim")
+
+    fut_str = f"₹{gnifty.futures_price:,.0f}" if gnifty.futures_price else "N/A"
+    prev_str = f"₹{gnifty.nifty_prev_close:,.0f}" if gnifty.nifty_prev_close else "N/A"
+
+    console.print(
+        f"Nifty Fut ({gnifty.contract}): {fut_str}  |  Prev close: {prev_str}"
+        f"  |  Expected gap: [{gap_color}]{gnifty.gap_pct:+.2f}% ({gnifty.gap_direction})[/{gap_color}]"
+        f"  |  [{verdict_color}]{gnifty.verdict}[/{verdict_color}]"
+    )
+    if gnifty.gap_pct <= -0.5:
+        console.print("[red]⚠ Large gap-down expected — consider selling at open rather than holding.[/red]")
+    console.print()
+
+
+def _display_signals_table(signals, position_data=None, effective_threshold=None, is_bear_market=False, min_confidence=None, allocation_data=None, bulk_buy_symbols=None):
     """Display signals in a formatted table."""
     if signals:
         holding_days = signals[0].suggested_holding_days or signals[0].holding_period_days
@@ -70,6 +149,8 @@ def _display_signals_table(signals, position_data=None, effective_threshold=None
     table.add_column("Symbol", style="cyan", no_wrap=True)
     table.add_column("Signal", style="bold")
     table.add_column("Conf", justify="right")
+    if allocation_data:
+        table.add_column("Alloc%", justify="right")
     table.add_column("RS", justify="right")
     table.add_column("Price", justify="right")
     table.add_column("Del%", justify="right")
@@ -129,10 +210,27 @@ def _display_signals_table(signals, position_data=None, effective_threshold=None
             rs_display = "[dim]--[/dim]"
 
         display_symbol = signal.symbol.replace(".NS", "").replace(".BO", "")
+        if bulk_buy_symbols and display_symbol in bulk_buy_symbols:
+            display_symbol = f"[bold]{display_symbol}[/bold] [cyan]★[/cyan]"
+
+        # Allocation % display
+        alloc_cell = None
+        if allocation_data:
+            alloc_pct = allocation_data.get(signal.symbol) or allocation_data.get(display_symbol)
+            if alloc_pct is not None:
+                alloc_color = "green" if alloc_pct >= 25 else "yellow" if alloc_pct >= 15 else "dim"
+                alloc_cell = f"[{alloc_color}]{alloc_pct:.0f}%[/{alloc_color}]"
+            else:
+                alloc_cell = "--"
+
         row = [
             display_symbol,
             display_signal,
             f"{signal.confidence}",
+        ]
+        if allocation_data:
+            row.append(alloc_cell or "--")
+        row += [
             rs_display,
             f"₹{signal.current_price:.2f}",
             del_display,

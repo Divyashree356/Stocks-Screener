@@ -97,6 +97,9 @@ class SignalRecord(BaseModel):
     # Market regime at signal time
     market_regime: Optional[str] = Field(None, description="bull, sideways, bear, or unknown")
 
+    # Source: 'live' (real trade logged via position-add) or 'simulation' (paper trader replay)
+    source: str = Field(default="live", description="live or simulation")
+
     # Outcome tracking
     status: str = Field(default="pending", description="pending, hit_target, hit_stoploss, expired")
     exit_price: Optional[float] = Field(None, description="Actual exit price")

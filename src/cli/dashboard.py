@@ -214,6 +214,15 @@ def dashboard(capital):
     # === SECTION 3: Market context ===
     regime = RegimeDetector().get_regime()
     events = EventsCalendar().get_upcoming_events(days_ahead=3)
+    try:
+        from src.market.global_cues import fetch_global_cues
+        from src.market.gift_nifty import fetch_gift_nifty
+        from src.cli._helpers import _print_global_cues, _print_gift_nifty
+        _gcues = fetch_global_cues()
+        _print_global_cues(_gcues)
+        _print_gift_nifty(fetch_gift_nifty())
+    except Exception:
+        pass
     
     # === SECTION 4: Next actions ===
     actions = _generate_next_actions(
