@@ -87,7 +87,7 @@ class UserProfile:
             "capital": None,
             "risk_per_trade_pct": 1.0,
             "default_index": "nifty50",
-            "default_indices": ["nifty50", "niftybank", "niftyit"],
+            "default_indices": ["nifty50", "niftybank", "niftyit", "niftynext50", "niftymidcap150"],
             "default_holding_days": 30,
             "paper_trading_mode": True,
             "setup_date": None,
@@ -141,7 +141,7 @@ class UserProfile:
     
     def get_default_indices(self) -> List[str]:
         """Get default indices for opportunities scanner."""
-        return self.get("default_indices", ["nifty50", "niftybank", "niftyit"])
+        return self.get("default_indices", ["nifty50", "niftybank", "niftyit", "niftynext50", "niftymidcap150"])
 
 
 def get_effective_capital(capital_flag: Optional[float]) -> Optional[float]:
