@@ -60,6 +60,9 @@ ATR_VOLATILITY_HEAVY_LONG  = float(os.getenv("ATR_VOLATILITY_HEAVY_LONG",  "9.0"
 VIX_LOW      = float(os.getenv("VIX_LOW",      "15"))   # below = calm, full size
 VIX_MODERATE = float(os.getenv("VIX_MODERATE", "22"))   # above = reduce size 50%
 VIX_HIGH     = float(os.getenv("VIX_HIGH",     "25"))   # above = high risk warning
+VIX_HALVE_POSITION_THRESHOLD = float(os.getenv("VIX_HALVE_POSITION_THRESHOLD", "20"))  # halve position size above this
+REGIME_EXIT_MIN_DAYS     = int(os.getenv("REGIME_EXIT_MIN_DAYS", "10"))         # earliest day for regime-aware early exit
+REGIME_EXIT_FLOAT_BAND   = float(os.getenv("REGIME_EXIT_FLOAT_BAND", "1.0"))   # exit if return within ±this% in sideways/bear
 
 # RSI Settings
 RSI_PERIOD = int(os.getenv("RSI_PERIOD", "14"))
@@ -151,6 +154,8 @@ BACKTEST_MIN_HOLD_DAYS_LONG = int(os.getenv("BACKTEST_MIN_HOLD_DAYS_LONG", "10")
 
 # SL grace period for paper trading — SL ignored for first N days to allow recovery from noise
 SL_GRACE_DAYS = int(os.getenv("SL_GRACE_DAYS", "7"))  # simulation confirmed: 7d grace → 55.3% win rate vs 46.5% at 3d
+SL_GRACE_SOFT_BREACH = float(os.getenv("SL_GRACE_SOFT_BREACH", "0.03"))  # >3% below SL during grace → WATCH (not HOLD)
+SL_GRACE_HARD_BREACH = float(os.getenv("SL_GRACE_HARD_BREACH", "0.08"))  # >8% below SL during grace → EXIT immediately
 
 # Trailing stop — activates once position is up TRAILING_ACTIVATE_PCT%, trails TRAILING_STOP_PCT% below peak
 TRAILING_ACTIVATE_PCT = float(os.getenv("TRAILING_ACTIVATE_PCT", "6.0"))

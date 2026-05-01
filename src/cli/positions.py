@@ -3,6 +3,7 @@
 import logging
 from datetime import date, timedelta
 from pathlib import Path
+from typing import List
 
 import click
 from rich.table import Table
@@ -10,7 +11,7 @@ from rich import box
 import pandas as pd
 
 import config
-from src.core.models import PositionSizing
+from src.core.models import Position, PositionSizing
 from src.trading.position_sizer import PositionSizer
 from src.trading.position_tracker import PositionTracker
 from src.trading.portfolio_importer import PortfolioImporter
@@ -23,6 +24,20 @@ from src import helpers as utils
 from ._group import cli, console
 
 logger = logging.getLogger(__name__)
+
+
+def _apply_regime_exit_flags(open_pos: List[Position], regime: str) -> None:
+    """Override action to REGIME EXIT for stagnant positions in sideways/bear market."""
+    if regime not in ("sideways", "bear"):
+        return
+    for p in open_pos:
+        if p.action in ("EXIT", "BOOK PROFIT", "TAKE PROFIT"):
+            continue
+        if p.days_held >= config.REGIME_EXIT_MIN_DAYS and abs(p.current_pnl_pct) <= config.REGIME_EXIT_FLOAT_BAND:
+            p.action = "REGIME EXIT"
+            p.action_reason = (
+                f"Held {p.days_held}d in {regime} market with no progress — consider exiting to free capital"
+            )
 
 _SECTOR_NORM = {
     "it": "Technology", "software services": "Technology",
@@ -345,7 +360,7 @@ def test_recovery(symbol: str, capital: float):
         return
 
     # Simulate -3% loss from current price
-    current_price = float(stock_df["Close"].iloc[-1])
+    current_price = float(stock_df["Close"].dropna().iloc[-1])
     simulated_entry = round(current_price * 1.03, 2)  # Entry was 3% higher
     simulated_entry_date = date.today() - timedelta(days=8)
 
@@ -449,6 +464,59 @@ def positions(capital, portfolio: str):
         tracker.refresh()
         open_pos = tracker.get_open_positions()
 
+    # Regime-aware exit flags
+    try:
+        from src.analysis.market_regime import RegimeDetector
+        regime = RegimeDetector().get_regime().get("regime", "unknown").lower()
+        _apply_regime_exit_flags(open_pos, regime)
+    except Exception as e:
+        logger.debug(f"Regime detection failed: {e}")
+        regime = "unknown"
+
+    # ── Pre-table: run recovery for losers to override EXIT before render ──
+    losers_pre = [p for p in open_pos if p.current_pnl_pct <= -2.0]
+    assessments: dict[str, "RecoveryAssessment"] = {}  # symbol → RecoveryAssessment (reused in recovery table)
+    _overridden = False
+    _nifty_df = pd.DataFrame()
+    if losers_pre:
+        try:
+            import yfinance as _yf
+            _nifty_df = _yf.Ticker("^NSEI").history(period="6mo", auto_adjust=True, actions=False)
+        except Exception:
+            pass
+        _fetcher = StockDataFetcher()
+        _analyzer = RecoveryAnalyzer()
+        for _pos in losers_pre:
+            _df = _fetcher.fetch_ohlcv([_pos.symbol], period="6mo", interval="1d")
+            if _df is None or _df.empty:
+                continue
+            if isinstance(_df.columns, pd.MultiIndex):
+                _df.columns = _df.columns.droplevel(1)
+            try:
+                _assessment = _analyzer.assess(
+                    symbol=_pos.symbol.replace(".NS", ""),
+                    entry_price=_pos.entry_price,
+                    current_price=_pos.current_price,
+                    entry_date=_pos.entry_date,
+                    stock_df=_df,
+                    nifty_df=_nifty_df,
+                    peak_return_pct=getattr(_pos, "peak_return_pct", 0.0) or 0.0,
+                )
+                assessments[_pos.symbol] = _assessment
+                # Override EXIT if recovery disagrees and SL wasn't manually moved
+                if (_pos.action == "EXIT"
+                        and not _pos.trailing_stop_active
+                        and not _pos.sl_at_breakeven
+                        and _assessment.recommendation != "EXIT"):
+                    _pos.action = _assessment.recommendation
+                    _pos.action_reason = _assessment.action_reason
+                    _overridden = True
+            except Exception as _e:
+                logger.warning(f"Pre-table recovery failed for {_pos.symbol}: {_e}")
+
+    if _overridden:
+        tracker._save()
+
     # Backfill missing sectors — fetch once, stored in JSON for future runs
     missing_sector = [p for p in open_pos if not p.sector]
     if missing_sector:
@@ -495,6 +563,7 @@ def positions(capital, portfolio: str):
     table.add_column("Entry", justify="right")
     table.add_column("Current", justify="right")
     table.add_column("P&L", justify="right")
+    table.add_column("Peak", justify="right")
     table.add_column("Days", justify="center")
     table.add_column("SL", justify="right")
     table.add_column("Action", style="bold")
@@ -503,7 +572,7 @@ def positions(capital, portfolio: str):
         pnl_color = "green" if p.current_pnl_pct >= 0 else "red"
         action_color = {
             "HOLD": "yellow", "ADD": "blue", "AVERAGE": "blue", "EXIT": "red", "WATCH": "dim",
-            "BOOK PROFIT": "green", "AVG": "blue", "WAIT": "yellow",
+            "BOOK PROFIT": "green", "AVG": "blue", "WAIT": "yellow", "REGIME EXIT": "orange1",
         }.get(p.action, "white")
         if p.hard_stop_price == 0:
             sl_display = "--"
@@ -516,6 +585,9 @@ def positions(capital, portfolio: str):
         # Combined P&L column: ₹+1,234 (+5.2%)
         pnl_display = f"[{pnl_color}]₹{p.current_pnl_amount:+,.0f} ({p.current_pnl_pct:+.1f}%)[/{pnl_color}]"
 
+        peak = getattr(p, "peak_return_pct", 0.0) or 0.0
+        peak_display = f"[green]+{peak:.1f}%[/green]" if peak > 0 else "[dim]--[/dim]"
+
         symbol_display = p.symbol.replace(".NS", "")
         if p.avg_count > 0:
             symbol_display += f" [dim](avg×{p.avg_count})[/dim]"
@@ -526,6 +598,7 @@ def positions(capital, portfolio: str):
             f"₹{p.entry_price:.0f}",
             f"₹{p.current_price:.0f}",
             pnl_display,
+            peak_display,
             days_display,
             sl_display,
             f"[{action_color}]{p.action}[/{action_color}]"
@@ -655,20 +728,13 @@ def positions(capital, portfolio: str):
 
     # ── Recovery assessment for losing positions (≥ 2% down only) ──
     losers = [p for p in open_pos if p.current_pnl_pct <= -2.0]
-    if losers:
-        import yfinance as yf
-
+    if losers and not assessments:
+        console.print()
+        console.print("[dim]Recovery assessment unavailable — data fetch failed for all losing positions.[/dim]")
+    if losers and assessments:
         console.print()
         console.print("[bold]Recovery Assessment[/bold]")
         console.print("[dim]EXIT only when both technicals AND fundamentals are weak[/dim]\n")
-
-        try:
-            nifty_df = yf.Ticker("^NSEI").history(period="6mo", auto_adjust=True, actions=False)
-        except Exception:
-            nifty_df = pd.DataFrame()
-
-        fetcher = StockDataFetcher()
-        analyzer = RecoveryAnalyzer()
 
         rec_table = Table(box=box.SIMPLE_HEAVY, show_header=True, header_style="bold")
         rec_table.add_column("Stock", style="bold")
@@ -680,23 +746,8 @@ def positions(capital, portfolio: str):
         rec_table.add_column("Reason")
 
         for pos in sorted(losers, key=lambda p: p.current_pnl_pct):
-            df = fetcher.fetch_ohlcv([pos.symbol], period="6mo", interval="1d")
-            if df is None or df.empty:
-                continue
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.droplevel(1)
-
-            try:
-                assessment = analyzer.assess(
-                    symbol=pos.symbol.replace(".NS", ""),
-                    entry_price=pos.entry_price,
-                    current_price=pos.current_price,
-                    entry_date=pos.entry_date,
-                    stock_df=df,
-                    nifty_df=nifty_df,
-                )
-            except Exception as e:
-                logger.warning(f"Recovery assessment failed for {pos.symbol}: {e}")
+            assessment = assessments.get(pos.symbol)
+            if assessment is None:
                 continue
 
             verdict_color = {
@@ -1043,7 +1094,7 @@ def position_add(symbol: str, entry_price: float, shares: int, sl: float, target
         if df.empty:
             console.print(f"[red]Could not fetch current price for {symbol} — provide --price manually.[/red]")
             return
-        entry_price = round(float(df["Close"].iloc[-1]), 2)
+        entry_price = round(float(df["Close"].dropna().iloc[-1]), 2)
         console.print(f"[dim]Using current market price: ₹{entry_price:,.2f}[/dim]")
 
     # Prompt for shares if not provided
@@ -1228,7 +1279,7 @@ def position_close(symbol: str, exit_price: float, reason: str, portfolio: str):
         if df.empty:
             console.print(f"[red]Could not fetch current price for {symbol} — provide --price manually.[/red]")
             return
-        exit_price = round(float(df["Close"].iloc[-1]), 2)
+        exit_price = round(float(df["Close"].dropna().iloc[-1]), 2)
         console.print(f"[dim]Using current market price: ₹{exit_price:,.2f}[/dim]")
 
     closed = tracker.close_position(pos.id, exit_price, reason)

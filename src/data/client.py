@@ -5,12 +5,15 @@ Uses:
 - yfinance for stock price data and historical OHLCV
 """
 
+import logging
 from typing import List, Optional
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import yfinance as yf
 import pandas as pd
 from src.core.models import Stock, StockList, SearchResult
 from src.data import IndexFetcher, StockDataFetcher, clear_yfinance_cache
+
+logger = logging.getLogger(__name__)
 
 
 class StockClient:
@@ -135,6 +138,111 @@ class StockClient:
             print(f"Error parsing data for {symbol}: {e}")
             return None
     
+    def fetch_meta_bulk(self, symbols: List[str]) -> dict:
+        """Fetch static metadata (sector, industry, shares, earnings) for symbols.
+
+        Reads from stock_meta DB cache (today's date). Falls back to yfinance API
+        for misses, then writes results back. Subsequent calls same day are instant.
+        Returns dict: symbol → {sector, industry, shares_outstanding, long_name, earnings_date}
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from src.storage.database import get_db
+
+        today = date.today().isoformat()
+        result: dict = {}
+
+        # 1. Bulk read from DB — one query for all symbols
+        conn = get_db()
+        try:
+            placeholders = ",".join("?" * len(symbols))
+            rows = conn.execute(
+                f"SELECT symbol, shares_outstanding, sector, industry, long_name, earnings_date "
+                f"FROM stock_meta WHERE cache_date = ? AND symbol IN ({placeholders})",
+                [today] + list(symbols),
+            ).fetchall()
+            for row in rows:
+                result[row["symbol"]] = {
+                    "shares_outstanding": row["shares_outstanding"],
+                    "sector": row["sector"],
+                    "industry": row["industry"],
+                    "long_name": row["long_name"],
+                    "earnings_date": row["earnings_date"],
+                }
+        finally:
+            conn.close()
+
+        misses = [s for s in symbols if s not in result]
+        if not misses:
+            return result
+
+        # 2. Fetch misses in parallel (raised workers — pure IO)
+        def _fetch_one(sym):
+            try:
+                ticker = yf.Ticker(sym)
+                info = ticker.info or {}
+                shares = None
+                try:
+                    shares = ticker.fast_info.shares
+                except Exception:
+                    shares = info.get("sharesOutstanding")
+
+                earnings_date = None
+                try:
+                    cal = ticker.calendar
+                    if cal:
+                        today_d = date.today()
+                        future = []
+                        for d in (cal.get("Earnings Date") or []):
+                            try:
+                                d_norm = d.date() if isinstance(d, datetime) else d
+                                if isinstance(d_norm, date) and d_norm >= today_d:
+                                    future.append(d_norm)
+                            except Exception:
+                                pass
+                        if future:
+                            earnings_date = min(future).isoformat()
+                except Exception:
+                    pass
+
+                return sym, {
+                    "shares_outstanding": shares,
+                    "sector": info.get("sector"),
+                    "industry": info.get("industry"),
+                    "long_name": info.get("longName") or info.get("shortName"),
+                    "earnings_date": earnings_date,
+                }
+            except Exception as e:
+                logger.debug(f"Meta fetch failed {sym}: {e}")
+                return sym, {}
+
+        fetched: dict = {}
+        with ThreadPoolExecutor(max_workers=25) as executor:
+            futures = {executor.submit(_fetch_one, sym): sym for sym in misses}
+            for future in as_completed(futures):
+                sym, meta = future.result()
+                fetched[sym] = meta
+                result[sym] = meta
+
+        # 3. Write fetched back to DB
+        if fetched:
+            conn = get_db()
+            try:
+                with conn:
+                    conn.executemany(
+                        """INSERT OR REPLACE INTO stock_meta
+                           (symbol, shares_outstanding, sector, industry, long_name, earnings_date, cache_date)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            (sym, m.get("shares_outstanding"), m.get("sector"),
+                             m.get("industry"), m.get("long_name"), m.get("earnings_date"), today)
+                            for sym, m in fetched.items()
+                        ],
+                    )
+            finally:
+                conn.close()
+
+        return result
+
     def fetch_multiple(self, symbols: List[str], period: str = "6mo") -> StockList:
         """Fetch data for multiple stocks."""
         stocks = []

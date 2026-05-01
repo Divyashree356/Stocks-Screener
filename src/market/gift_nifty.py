@@ -101,10 +101,13 @@ def _fetch_yfinance_fallback() -> GiftNiftyData:
     """Estimate gap from Nifty spot day change via yfinance. Less precise than futures price."""
     try:
         import yfinance as yf
-        hist = yf.Ticker("^NSEI").history(period="2d")
-        if len(hist) >= 2:
-            prev_close = round(float(hist["Close"].iloc[-2]), 2)
-            last = round(float(hist["Close"].iloc[-1]), 2)
+        ticker = yf.Ticker("^NSEI")
+        hist = ticker.history(period="2d")
+        closes = hist["Close"].dropna()
+        if len(closes) >= 2:
+            prev_close = round(float(closes.iloc[-2]), 2)
+            live = ticker.fast_info.last_price
+            last = round(float(live if live and live > 0 else closes.iloc[-1]), 2)
             gap_pct = round((last - prev_close) / prev_close * 100, 2)
             return GiftNiftyData(
                 futures_price=last,

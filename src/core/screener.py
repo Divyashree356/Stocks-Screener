@@ -28,6 +28,47 @@ import config
 
 logger = logging.getLogger(__name__)
 
+
+def _build_stock_from_ohlcv(sym: str, history: "pd.DataFrame", meta: Optional[dict]) -> Optional[Stock]:
+    try:
+        if history is None or history.empty or len(history) < 2:
+            return None
+        last = history.iloc[-1]
+        prev = history.iloc[-2]
+        price = float(last["Close"])
+        prev_close = float(prev["Close"])
+        if not price or not prev_close or pd.isna(price) or pd.isna(prev_close):
+            return None
+        vol = int(last["Volume"])
+        avg_vol = int(history["Volume"].tail(20).mean()) if len(history) >= 20 else vol
+        shares = meta.get("shares_outstanding") if meta else None
+        market_cap = int(shares * price) if shares else None
+        exchange = "NSE" if sym.endswith(".NS") else "BSE"
+        change = price - prev_close
+        return Stock(
+            symbol=sym,
+            company_name=(meta.get("long_name") or sym) if meta else sym,
+            exchange=exchange,
+            current_price=price,
+            previous_close=prev_close,
+            open_price=float(last.get("Open", price)),
+            day_high=float(last.get("High", price)),
+            day_low=float(last.get("Low", price)),
+            change=change,
+            change_percent=(change / prev_close * 100) if prev_close else 0,
+            volume=vol,
+            avg_volume_20d=avg_vol if avg_vol > 0 else None,
+            volume_spike=(vol / avg_vol) if avg_vol > 0 else None,
+            market_cap=market_cap,
+            sector=meta.get("sector") if meta else None,
+            industry=meta.get("industry") if meta else None,
+            timestamp=datetime.now(),
+        )
+    except Exception as e:
+        logger.debug(f"Stock build error {sym}: {e}")
+        return None
+
+
 _RS_LOOKBACK = {
     "btst": config.RS_LOOKBACK_BTST,
     "swing": config.RS_LOOKBACK_SWING,
@@ -657,26 +698,45 @@ class BTSTScreener:
         ]
 
         # 1. Bulk OHLCV — single HTTP call for all symbols
-        bulk_history = self.client.stock_fetcher.fetch_ohlcv_bulk(ns_symbols, period="3mo")
+        fetch_period = "1y" if self.mode in ("long", "auto") else "3mo"
+        bulk_history = self.client.stock_fetcher.fetch_ohlcv_bulk(ns_symbols, period=fetch_period)
 
-        # 2. Parallel fetch: stock info + earnings date + delivery % per symbol
-        def _fetch_metadata(sym):
-            stock = self.client.fetch_stock(sym)
-            earnings = self.client.fetch_earnings_date(sym)
-            delivery = self.delivery_fetcher.get_delivery_percent(sym)
-            return sym, stock, earnings, delivery
+        # 2. Bulk static meta from DB cache (sector, industry, shares, earnings)
+        #    First run of the day: fetches from API in parallel (25 workers), writes to DB.
+        #    All subsequent scans same day: instant DB read, no API calls.
+        bulk_meta = self.client.fetch_meta_bulk(ns_symbols)
 
-        metadata: dict = {}
+        # 3. Parallel delivery fetch only (NSE, per-symbol IO — can't bulk this)
+        def _fetch_delivery(sym):
+            return sym, self.delivery_fetcher.get_delivery_percent(sym)
+
+        delivery_map: dict = {}
         with ThreadPoolExecutor(max_workers=10) as executor:
-            futures = {executor.submit(_fetch_metadata, sym): sym for sym in ns_symbols}
+            futures = {executor.submit(_fetch_delivery, sym): sym for sym in ns_symbols}
             for future in as_completed(futures):
                 try:
-                    sym, stock, earnings, delivery = future.result()
-                    metadata[sym] = (stock, earnings, delivery)
+                    sym, delivery = future.result()
+                    delivery_map[sym] = delivery
                 except Exception as e:
-                    logger.warning(f"Metadata fetch error: {e}")
+                    logger.warning(f"Delivery fetch error: {e}")
 
-        # 3. Score each symbol sequentially (pure CPU, no IO)
+        # 4. Build Stock objects from OHLCV + cached meta (no per-symbol ticker.info call)
+        metadata: dict = {}
+        for sym in ns_symbols:
+            history = bulk_history.get(sym)
+            meta = bulk_meta.get(sym)
+            stock = _build_stock_from_ohlcv(sym, history, meta)
+            if stock is None:
+                continue
+            earnings_date = None
+            if meta and meta.get("earnings_date"):
+                try:
+                    earnings_date = date.fromisoformat(meta["earnings_date"])
+                except Exception:
+                    pass
+            metadata[sym] = (stock, earnings_date, delivery_map.get(sym))
+
+        # 5. Score each symbol sequentially (pure CPU, no IO)
         signals = []
         for sym in ns_symbols:
             history = bulk_history.get(sym)
@@ -686,8 +746,6 @@ class BTSTScreener:
                 continue
 
             stock, earnings_date, delivery_pct = meta
-            if not stock:
-                continue
 
             if delivery_pct is None:
                 clean = sym.replace(".NS", "").replace(".BO", "")

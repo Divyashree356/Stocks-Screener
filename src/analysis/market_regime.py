@@ -52,7 +52,13 @@ class RegimeDetector:
             ema_200 = calculate_ema(df['Close'], 200)
             adx_series = calculate_adx(df, period=14)
 
-            current_price = float(df['Close'].iloc[-1])
+            current_price = float(df['Close'].dropna().iloc[-1])
+            try:
+                live = ticker.fast_info.last_price
+                if live and live > 0:
+                    current_price = float(live)
+            except Exception:
+                pass
             ema_50_val = float(ema_50.iloc[-1])
             ema_200_val = float(ema_200.iloc[-1])
             adx_val = float(adx_series.iloc[-1])

@@ -97,16 +97,17 @@ def _fetch_live() -> GlobalCues:
     for key, ticker in _TICKERS.items():
         try:
             hist = yf.Ticker(ticker).history(period="2d")
-            if len(hist) >= 2:
-                prev = float(hist["Close"].iloc[-2])
-                last = float(hist["Close"].iloc[-1])
+            closes = hist["Close"].dropna()
+            if len(closes) >= 2:
+                prev = float(closes.iloc[-2])
+                last = float(closes.iloc[-1])
                 if key == "usdinr":
                     results[key] = round(last, 2)
                 else:
                     results[key] = round((last - prev) / prev * 100, 2)
-            elif len(hist) == 1:
+            elif len(closes) == 1:
                 if key == "usdinr":
-                    results[key] = round(float(hist["Close"].iloc[-1]), 2)
+                    results[key] = round(float(closes.iloc[-1]), 2)
                 else:
                     results[key] = None
         except Exception as e:

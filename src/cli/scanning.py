@@ -138,7 +138,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         # Fall back to profile default_indices
         from src.storage.profile import UserProfile
         profile = UserProfile()
-        default_indices = profile.get("default_indices", ["nifty50", "niftybank"])
+        default_indices = profile.get_default_indices()
         all_symbols = []
         seen = set()
         for idx in default_indices:
@@ -182,7 +182,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         # Using profile default_indices
         from src.storage.profile import UserProfile
         profile = UserProfile()
-        default_indices = profile.get("default_indices", ["nifty50", "niftybank"])
+        default_indices = profile.get_default_indices()
         index_count = len(default_indices)
     
     if index_count > 1:

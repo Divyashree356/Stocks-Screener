@@ -22,8 +22,10 @@ def _get_nifty_snapshot() -> tuple[float, float]:
         nifty = yf.Ticker("^NSEI")
         hist = nifty.history(period="5d")
         if len(hist) >= 2:
-            current = float(hist['Close'].iloc[-1])
-            prev = float(hist['Close'].iloc[-2])
+            closes = hist['Close'].dropna()
+            live = nifty.fast_info.last_price
+            current = float(live if live and live > 0 else closes.iloc[-1])
+            prev = float(closes.iloc[-2] if len(closes) >= 2 else closes.iloc[-1])
             change_pct = ((current - prev) / prev) * 100
             return current, change_pct
     except Exception:

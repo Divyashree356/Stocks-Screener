@@ -75,6 +75,7 @@ class RecoveryAnalyzer:
         stock_df: pd.DataFrame,
         nifty_df: pd.DataFrame,
         max_holding_days: int = 30,
+        peak_return_pct: float = 0.0,
     ) -> RecoveryAssessment:
         loss_pct = ((current_price - entry_price) / entry_price) * 100
         days_held = (date.today() - entry_date).days
@@ -168,6 +169,14 @@ class RecoveryAnalyzer:
                 f"Score {recovery_score}/100. "
                 f"Stock {stock_ret:+.1f}% vs {benchmark_name} {benchmark_ret:+.1f}%. "
                 f"Weak: {weak}. Reassess in 3 days."
+            )
+
+        # Peak override: position that ran +3%+ is a pullback, not a dead thesis
+        if recommendation == "EXIT" and peak_return_pct >= 3.0:
+            recommendation = "WAIT"
+            reason = (
+                f"Peak was +{peak_return_pct:.1f}% — thesis showed strength before reversal. "
+                f"Downgraded from EXIT to WAIT. {reason}"
             )
 
         return RecoveryAssessment(
@@ -325,7 +334,7 @@ class RecoveryAnalyzer:
         if len(df) < 15:
             return 0
 
-        current_price = float(df["Close"].iloc[-1])
+        current_price = float(df["Close"].dropna().iloc[-1])
         support, _ = calculate_support_resistance(df)
 
         near_support = (
@@ -451,7 +460,7 @@ class RecoveryAnalyzer:
                 return 0.0
             idx = entry_positions[0]
             bench_at_entry = float(benchmark_df["Close"].iloc[idx])
-            bench_now = float(benchmark_df["Close"].iloc[-1])
+            bench_now = float(benchmark_df["Close"].dropna().iloc[-1])
             if bench_at_entry <= 0:
                 return 0.0
             return (bench_now - bench_at_entry) / bench_at_entry * 100
@@ -461,7 +470,7 @@ class RecoveryAnalyzer:
     def _get_support_level(self, stock_df: pd.DataFrame) -> float:
         if stock_df.empty:
             return 0.0
-        current = float(stock_df["Close"].iloc[-1])
+        current = float(stock_df["Close"].dropna().iloc[-1])
         support, _ = calculate_support_resistance(stock_df)
         if support < current:
             return float(support)

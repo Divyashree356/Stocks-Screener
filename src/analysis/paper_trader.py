@@ -49,6 +49,7 @@ _ALL_SECTOR_TICKERS = list({t for t in list(SECTOR_INDEX_MAP.values()) + list(IN
 logger = logging.getLogger(__name__)
 
 NIFTY_TICKER = "^NSEI"
+VIX_TICKER = "^INDIAVIX"
 
 # Same max-score as backtester (delivery included when available)
 _SIM_MAX_SCORE_NO_DELIVERY = (config.VOLUME_WEIGHT // 2) + 10 + config.MOMENTUM_WEIGHT + config.TECHNICAL_WEIGHT + config.PATTERN_WEIGHT
@@ -75,6 +76,7 @@ class _OpenPosition:
     sl_grace_days: int = 3  # SL ignored during first N days — allow recovery
     extensions: int = 0     # number of times hold was extended past original exit
     highest_price: float = 0.0  # peak price seen during hold (for trailing stop)
+    peak_return_pct: float = 0.0  # max favorable excursion % seen during hold
     grace_extended: bool = False  # grace period extension applied once already
 
 
@@ -163,6 +165,8 @@ class PaperTrader:
             for i, day in enumerate(trading_days):
                 nifty_regime = self._regime(all_data, day)
                 open_positions = self._close_expired(open_positions, all_data, day, nifty_regime)
+                vix = self._get_vix(all_data, day)
+                vix_high = vix is not None and vix > config.VIX_HALVE_POSITION_THRESHOLD
                 deployed = sum(p.position_value for p in open_positions)
                 if deployed < max_deployed:
                     held_syms = {p.symbol for p in open_positions}
@@ -172,7 +176,7 @@ class PaperTrader:
                             continue
                         if deployed >= max_deployed:
                             break
-                        pos = self._try_open(sym, day, holding_days, all_data, nifty_regime, sizer, deployed, max_deployed)
+                        pos = self._try_open(sym, day, holding_days, all_data, nifty_regime, sizer, deployed, max_deployed, vix_high=vix_high)
                         if pos:
                             open_positions.append(pos)
                             held_syms.add(sym)
@@ -195,18 +199,19 @@ class PaperTrader:
         sizer: "PositionSizer" = None,
         deployed: float = 0.0,
         max_deployed: float = float("inf"),
+        vix_high: bool = False,
     ) -> Optional[_OpenPosition]:
         if self.mode == "auto":
             candidates = []
             for hd in [1, 3, 5, 7, 10, 15, 20, 25, 30]:
-                pos = self._try_open_tier(symbol, day, hd, all_data, regime, sizer, deployed, max_deployed, track_rejections=False)
+                pos = self._try_open_tier(symbol, day, hd, all_data, regime, sizer, deployed, max_deployed, track_rejections=False, vix_high=vix_high)
                 if pos is not None:
                     candidates.append(pos)
             if not candidates:
                 self._rejections["signal_gate:no_tier_passed"] = self._rejections.get("signal_gate:no_tier_passed", 0) + 1
                 return None
             return max(candidates, key=lambda p: p.confidence_score)
-        return self._try_open_tier(symbol, day, holding_days, all_data, regime, sizer, deployed, max_deployed)
+        return self._try_open_tier(symbol, day, holding_days, all_data, regime, sizer, deployed, max_deployed, vix_high=vix_high)
 
     def _try_open_tier(
         self, symbol: str, day: date, holding_days: int,
@@ -215,6 +220,7 @@ class PaperTrader:
         deployed: float = 0.0,
         max_deployed: float = float("inf"),
         track_rejections: bool = True,
+        vix_high: bool = False,
     ) -> Optional[_OpenPosition]:
         def _reject(reason: str):
             if track_rejections:
@@ -396,10 +402,12 @@ class PaperTrader:
             sl_pct = abs(current_price - stop_loss) / current_price * 100
             sizing = sizer.calculate_position(symbol, current_price, sl_pct, confidence)
             position_value = sizing.position_value
-            # Reject if this single position would breach deployed cap
-            if deployed + position_value > max_deployed:
-                _reject("capital_cap")
-                return None
+        if vix_high:
+            position_value *= 0.5  # halve bet size when market is fearful
+        # Reject if this single position would breach deployed cap
+        if deployed + position_value > max_deployed:
+            _reject("capital_cap")
+            return None
 
         return _OpenPosition(
             trade_id=str(uuid.uuid4()),
@@ -436,6 +444,11 @@ class PaperTrader:
             day_low = float(sym_row.get("Low", pos.entry_price))
             day_close = float(sym_row.get("Close", pos.entry_price))
 
+            # Update peak favorable excursion
+            day_return = (day_high - pos.entry_price) / pos.entry_price * 100
+            if day_return > pos.peak_return_pct:
+                pos.peak_return_pct = round(day_return, 2)
+
             exit_price = None
             exit_reason = None
 
@@ -452,6 +465,12 @@ class PaperTrader:
             elif day_high >= pos.target_price:
                 exit_price = pos.target_price
                 exit_reason = "hit_target"
+            elif (days_held >= config.REGIME_EXIT_MIN_DAYS
+                  and regime in ("sideways", "bear")
+                  and pos.peak_return_pct < config.REGIME_EXIT_FLOAT_BAND
+                  and abs((day_close - pos.entry_price) / pos.entry_price * 100) <= config.REGIME_EXIT_FLOAT_BAND):
+                exit_price = day_close
+                exit_reason = "regime_exit"
             elif day >= pos.exit_date:
                 # Try dynamic extension before time-exit
                 if self._should_extend(pos, all_data, day, regime):
@@ -528,7 +547,7 @@ class PaperTrader:
             return dict(ex.map(_one, symbols))
 
     def _fetch_data(self, symbols: List[str], start_date: date) -> pd.DataFrame:
-        download_syms = list(symbols) + [NIFTY_TICKER] + _ALL_SECTOR_TICKERS
+        download_syms = list(symbols) + [NIFTY_TICKER, VIX_TICKER] + _ALL_SECTOR_TICKERS
         # Fetch 1y to get enough history for indicators even at start_date
         return yf.download(
             download_syms,
@@ -546,9 +565,9 @@ class PaperTrader:
             valid = next((s for s in symbols if s in all_data.columns), None)
             if not valid:
                 return []
-            dates = all_data[valid].dropna(how="all").index
+            dates = all_data[valid].dropna(subset=["Close"]).index
         else:
-            dates = all_data.dropna(how="all").index
+            dates = all_data.dropna(subset=["Close"]).index
         return [d.date() for d in dates if start <= d.date() <= end]
 
     def _sym_slice(self, all_data: pd.DataFrame, symbol: str, up_to: date) -> Optional[pd.DataFrame]:
@@ -560,7 +579,7 @@ class PaperTrader:
             else:
                 df = all_data
             sliced = df[df.index.date < up_to]  # strict < to avoid look-ahead
-            return sliced.dropna(how="all") if not sliced.empty else None
+            return sliced.dropna(subset=["Close"]) if not sliced.empty else None
         except Exception:
             return None
 
@@ -574,6 +593,17 @@ class PaperTrader:
             return rows.iloc[0] if not rows.empty else None
         except Exception:
             return None
+
+    def _get_vix(self, all_data: pd.DataFrame, day: date) -> Optional[float]:
+        try:
+            if isinstance(all_data.columns, pd.MultiIndex) and VIX_TICKER in all_data.columns:
+                vix_df = all_data[VIX_TICKER]
+                rows = vix_df[vix_df.index.date == day].dropna(subset=["Close"])
+                if not rows.empty:
+                    return float(rows["Close"].iloc[0])
+        except Exception:
+            pass
+        return None
 
     def _regime(self, all_data: pd.DataFrame, day: date) -> str:
         try:

@@ -25,6 +25,7 @@ class Position(BaseModel):
     # Dynamic fields (updated daily)
     current_price: float = Field(default=0.0, description="Latest market price")
     current_pnl_pct: float = Field(default=0.0, description="Current P&L %")
+    peak_return_pct: float = Field(default=0.0, description="Highest unrealised return % seen during hold")
     current_pnl_amount: float = Field(default=0.0, description="Current P&L in ₹")
     days_held: int = Field(default=0, description="Days since entry")
     days_remaining: int = Field(default=30, description="Days left in 30-day window")

@@ -91,8 +91,9 @@ def _fetch_vix() -> Optional[float]:
     try:
         ticker = yf.Ticker("^INDIAVIX")
         hist = ticker.history(period="2d")
-        if not hist.empty:
-            return round(float(hist["Close"].iloc[-1]), 2)
+        closes = hist["Close"].dropna()
+        if not closes.empty:
+            return round(float(closes.iloc[-1]), 2)
     except Exception as e:
         logger.debug("VIX fetch failed: %s", e)
     return None

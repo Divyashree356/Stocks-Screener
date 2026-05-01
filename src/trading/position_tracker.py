@@ -7,8 +7,10 @@ Stores positions in data/btst.db (positions table). Each daily refresh:
 4. Sets action (HOLD / ADD / EXIT) with plain-English reason
 """
 
+import config
 import json
 import logging
+import yfinance as yf
 import uuid
 from datetime import date, timedelta
 from pathlib import Path
@@ -78,9 +80,9 @@ class PositionTracker:
                             sl_at_breakeven, pyramid_triggered, pyramid_date,
                             status, exit_price, exit_date, exit_reason, final_pnl_pct,
                             volume_score, momentum_score, technical_score, pattern_score,
-                            avg_count, avg_history, action, action_reason
+                            avg_count, avg_history, action, action_reason, peak_return_pct
                         ) VALUES (
-                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+                            ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
                         )
                     """, (
                         d["id"], self.portfolio_name, d["symbol"],
@@ -101,6 +103,7 @@ class PositionTracker:
                         d.get("technical_score"), d.get("pattern_score"),
                         d.get("avg_count", 0), json.dumps(d.get("avg_history", [])),
                         d.get("action"), d.get("action_reason"),
+                        d.get("peak_return_pct", 0.0),
                     ))
         except Exception as e:
             logger.error(f"Could not save positions: {e}")
@@ -205,10 +208,25 @@ class PositionTracker:
             pos.action_reason = "Could not fetch data"
             return
 
-        current_price = float(df["Close"].iloc[-1])
+        current_price = float(df["Close"].dropna().iloc[-1])
+        try:
+            live = yf.Ticker(pos.symbol).fast_info.last_price
+            if live and live > 0:
+                current_price = float(live)
+        except Exception:
+            pass
         pos.current_price = round(current_price, 2)
         pos.current_pnl_pct = round(((current_price - pos.entry_price) / pos.entry_price) * 100, 2)
         pos.current_pnl_amount = round((current_price - pos.entry_price) * pos.shares, 2)
+        # Use day_high for peak — matches simulator which also tracks intraday high
+        try:
+            day_high = float(df["High"].dropna().iloc[-1])
+            day_high_pct = round(((day_high - pos.entry_price) / pos.entry_price) * 100, 2)
+            if day_high_pct > pos.peak_return_pct:
+                pos.peak_return_pct = day_high_pct
+        except Exception:
+            if pos.current_pnl_pct > pos.peak_return_pct:
+                pos.peak_return_pct = pos.current_pnl_pct
         pos.days_held = (date.today() - pos.entry_date).days
         pos.days_remaining = max(0, MAX_HOLDING_DAYS - pos.days_held)
 
@@ -279,6 +297,27 @@ class PositionTracker:
 
         if current_price <= stop_exit_price:
             label = "Breakeven SL" if pos.sl_at_breakeven else "Hard SL"
+            if pos.days_held < config.SL_GRACE_DAYS and not pos.sl_at_breakeven:
+                breach_depth = (pos.hard_stop_price - current_price) / pos.hard_stop_price
+                if breach_depth > config.SL_GRACE_HARD_BREACH:
+                    pos.action = "EXIT"
+                    pos.action_reason = (
+                        f"{label} broken ₹{current_price:.2f} — "
+                        f"{breach_depth*100:.1f}% below SL exceeds {config.SL_GRACE_HARD_BREACH*100:.0f}% hard limit, exit despite grace"
+                    )
+                elif breach_depth > config.SL_GRACE_SOFT_BREACH:
+                    pos.action = "WATCH"
+                    pos.action_reason = (
+                        f"{label} broken ₹{current_price:.2f} — "
+                        f"{breach_depth*100:.1f}% below SL, monitoring (day {pos.days_held}/{config.SL_GRACE_DAYS})"
+                    )
+                else:
+                    pos.action = "HOLD"
+                    pos.action_reason = (
+                        f"{label} broken ₹{current_price:.2f} but within {config.SL_GRACE_DAYS}d grace — "
+                        f"{breach_depth*100:.1f}% breach within noise band, allow recovery"
+                    )
+                return
             pos.action = "EXIT"
             pos.action_reason = f"{label} clearly broken ₹{current_price:.2f} (stop ₹{pos.hard_stop_price:.0f}) — close manually"
             return
@@ -344,7 +383,13 @@ class PositionTracker:
                     results.append({"symbol": pos.symbol, "status": "skipped", "reason": "insufficient data"})
                     continue
 
-                current_price = float(df["Close"].iloc[-1])
+                current_price = float(df["Close"].dropna().iloc[-1])
+                try:
+                    live = yf.Ticker(pos.symbol).fast_info.last_price
+                    if live and live > 0:
+                        current_price = float(live)
+                except Exception:
+                    pass
                 atr_series = calculate_atr(df["High"], df["Low"], df["Close"], period=14)
                 atr = float(atr_series.iloc[-1])
 
@@ -534,6 +579,7 @@ class PositionTracker:
         })
         pos.avg_count += 1
         pos.entry_price = new_avg_price
+        pos.peak_return_pct = 0.0  # reset MFE — new cost basis, new clock
         pos.shares = new_total_shares
         pos.position_value = round(new_avg_price * new_total_shares, 2)
 

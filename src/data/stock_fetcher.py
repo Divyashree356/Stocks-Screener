@@ -222,9 +222,9 @@ class StockDataFetcher:
             # yf.download with group_by='ticker' always returns MultiIndex columns
             # even for a single symbol — slice by sym to get flat (field-only) columns
             try:
-                df = data[sym].dropna(how="all")
+                df = data[sym].dropna(subset=["Close"])
             except KeyError:
-                df = data.dropna(how="all")
+                df = data.dropna(subset=["Close"])
             if not df.empty:
                 self.cache[f"{sym}_{period}_1d"] = (datetime.now(), df)
                 result[sym] = df
@@ -232,7 +232,7 @@ class StockDataFetcher:
 
         for sym in missing:
             try:
-                df = data[sym].dropna(how="all")
+                df = data[sym].dropna(subset=["Close"])
                 if not df.empty:
                     self.cache[f"{sym}_{period}_1d"] = (datetime.now(), df)
                     result[sym] = df

@@ -210,7 +210,7 @@ class BacktestRunner:
                 (s for s in self.symbols
                 if s in self.all_data.columns
                 and self.all_data[s] is not None
-                and not self.all_data[s].dropna(how='all').empty),
+                and not self.all_data[s].dropna(subset=['Close']).empty),
                 None
             )
             if valid_symbol is None:
@@ -235,7 +235,7 @@ class BacktestRunner:
             for symbol in self.symbols:
                 if symbol in self.all_data.columns:
                     sym_data = self.all_data[symbol]
-                    if sym_data is None or sym_data.dropna(how='all').empty:
+                    if sym_data is None or sym_data.dropna(subset=['Close']).empty:
                         logger.warning(f"No data for {symbol}, skipping")
                         continue
                     sliced = sym_data[sym_data.index.date <= day]
@@ -554,7 +554,7 @@ class BacktestRunner:
                 signal.actual_return_pct = 0.0
                 return
             symbol_data = self.all_data[signal.symbol]
-            if symbol_data is None or symbol_data.dropna(how='all').empty:
+            if symbol_data is None or symbol_data.dropna(subset=['Close']).empty:
                 signal.outcome = "expired"
                 signal.actual_return_pct = 0.0
                 return

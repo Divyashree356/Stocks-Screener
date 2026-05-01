@@ -9,12 +9,20 @@ from typing import List, Optional
 from src.core.models import BacktestRun, BacktestSignal
 
 _DEFAULT_DB_PATH = "data/btst.db"
+_db_initialized = False
 
 
 def get_db() -> sqlite3.Connection:
-    """Return an initialized btst.db connection (auto-creates tables)."""
+    """Return an initialized btst.db connection (auto-creates tables).
+
+    initialize() runs at most once per process — subsequent calls skip the
+    CREATE TABLE IF NOT EXISTS sweep entirely.
+    """
+    global _db_initialized
     db = DatabaseManager(_DEFAULT_DB_PATH)
-    db.initialize()
+    if not _db_initialized:
+        db.initialize()
+        _db_initialized = True
     return db.get_connection()
 
 
@@ -133,7 +141,8 @@ class DatabaseManager:
                 avg_count INTEGER DEFAULT 0,
                 avg_history TEXT DEFAULT '[]',
                 action TEXT,
-                action_reason TEXT
+                action_reason TEXT,
+                peak_return_pct REAL DEFAULT 0.0
             )
         """)
         cursor.execute("""
@@ -142,6 +151,10 @@ class DatabaseManager:
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_positions_symbol ON positions(symbol)
         """)
+        # Migration: add peak_return_pct if missing (existing DBs)
+        pos_cols = {row[1] for row in cursor.execute("PRAGMA table_info(positions)").fetchall()}
+        if "peak_return_pct" not in pos_cols:
+            cursor.execute("ALTER TABLE positions ADD COLUMN peak_return_pct REAL DEFAULT 0.0")
 
         # ── Signal records (replaces accuracy/signals.json) ───────
         cursor.execute("""
@@ -215,6 +228,21 @@ class DatabaseManager:
         """)
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_cache_cached_at ON cache(cached_at)
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS stock_meta (
+                symbol TEXT PRIMARY KEY,
+                shares_outstanding REAL,
+                sector TEXT,
+                industry TEXT,
+                long_name TEXT,
+                earnings_date TEXT,
+                cache_date TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_stock_meta_cache_date ON stock_meta(cache_date)
         """)
 
         conn.commit()
