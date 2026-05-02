@@ -459,15 +459,18 @@ class TestBreakevenStopNoAutoClose:
         assert pos.action == "EXIT"
         assert "breakeven" in pos.action_reason.lower()
 
-    def test_hard_stop_hit_sets_exit_not_closed(self):
+    def test_hard_stop_hit_exits_beyond_grace_period(self):
         from src.trading.position_tracker import PositionTracker
-        from unittest.mock import patch, MagicMock
+        from unittest.mock import MagicMock
+        from datetime import timedelta
 
         tracker = PositionTracker.__new__(PositionTracker)
         tracker.positions = []
 
         pos = self._make_position(entry=100.0, hard_stop=95.0, sl_at_breakeven=False)
-        df = self._make_ohlcv_df(price=93.0, n=30)
+        # _refresh_single recomputes days_held from entry_date — must set entry_date, not days_held
+        pos.entry_date = date.today() - timedelta(days=config.SL_GRACE_DAYS)
+        df = self._make_ohlcv_df(price=93.0, n=30)  # 2.1% breach
 
         mock_fetcher = MagicMock()
         mock_fetcher.fetch_ohlcv.return_value = df
@@ -477,6 +480,25 @@ class TestBreakevenStopNoAutoClose:
         assert pos.status == "open"
         assert pos.action == "EXIT"
         assert "hard sl" in pos.action_reason.lower() or "hard stop" in pos.action_reason.lower()
+
+    def test_hard_stop_deep_breach_exits_within_grace(self):
+        from src.trading.position_tracker import PositionTracker
+        from unittest.mock import MagicMock
+
+        tracker = PositionTracker.__new__(PositionTracker)
+        tracker.positions = []
+
+        pos = self._make_position(entry=100.0, hard_stop=95.0, sl_at_breakeven=False)
+        # days_held=0 (default) — within grace, but breach > 8% → EXIT immediately
+        df = self._make_ohlcv_df(price=85.0, n=30)  # (95-85)/95 = 10.5% breach
+
+        mock_fetcher = MagicMock()
+        mock_fetcher.fetch_ohlcv.return_value = df
+
+        tracker._refresh_single(pos, mock_fetcher)
+
+        assert pos.status == "open"
+        assert pos.action == "EXIT"
 
     def test_price_above_stop_stays_hold(self):
         from src.trading.position_tracker import PositionTracker

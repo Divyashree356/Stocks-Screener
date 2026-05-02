@@ -1,0 +1,287 @@
+"""Unit tests for trailing stop, pyramid, and lifecycle paths in PositionTracker._refresh_single."""
+
+from datetime import date, timedelta
+from unittest.mock import MagicMock, patch
+
+import config
+from tests.test_scoring import make_df
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+ENTRY = 100.0
+ATR = 4.0  # 4% → breakeven=4%, trailing=6%, pyramid=8%
+
+
+def _make_position(
+    entry=ENTRY,
+    hard_stop=95.0,
+    second_target=None,
+    sl_at_breakeven=False,
+    trailing_stop_price=0.0,
+    trailing_stop_active=False,
+    pyramid_triggered=False,
+    days_remaining=20,
+):
+    from src.core.models.positions import Position
+
+    return Position(
+        id="test-id",
+        symbol="TEST.NS",
+        entry_price=entry,
+        entry_date=date.today() - timedelta(days=30 - days_remaining),
+        shares=10,
+        position_value=entry * 10,
+        hard_stop_price=hard_stop,
+        first_target_price=entry * 1.05,
+        second_target_price=second_target if second_target is not None else entry * 1.15,
+        confidence_score=75,
+        market_cap_category="large_cap",
+        sl_at_breakeven=sl_at_breakeven,
+        trailing_stop_active=trailing_stop_active,
+        trailing_stop_price=trailing_stop_price,
+        pyramid_triggered=pyramid_triggered,
+    )
+
+
+def _refresh(pos, pnl_pct, atr=ATR, trail_stop_override=None):
+    """Run _refresh_single with patched ATR and price derived from pnl_pct.
+
+    trail_stop_override: if set, used as trailing_stop_price in the mock result.
+    Default (None) places trailing stop below current price (current - ATR*2).
+    """
+    from src.trading.position_tracker import PositionTracker
+
+    current_price = ENTRY * (1 + pnl_pct / 100)
+    df = make_df([current_price] * 30)
+    mock_fetcher = MagicMock()
+    mock_fetcher.fetch_ohlcv.return_value = df
+
+    trail_stop = trail_stop_override if trail_stop_override is not None else current_price - atr * 2
+    trail_result = {
+        "trailing_stop_price": trail_stop,
+        "recent_high": current_price,
+        "atr": atr,
+        "distance_pct": atr / current_price * 100,
+    }
+
+    tracker = PositionTracker.__new__(PositionTracker)
+    tracker.positions = []
+
+    with patch("src.trading.position_tracker.calculate_trailing_stop", return_value=trail_result):
+        tracker._refresh_single(pos, mock_fetcher)
+    return pos
+
+
+# ---------------------------------------------------------------------------
+# TestTrailingStopHit — trailing active + price drops below stop → EXIT
+# ---------------------------------------------------------------------------
+
+class TestTrailingStopHit:
+    def test_trailing_hit_sets_exit(self):
+        """trailing_stop_active=True, price below stop → EXIT."""
+        pos = _make_position(trailing_stop_active=True, hard_stop=80.0)
+        # trail_stop_override > current_price forces the hit condition
+        _refresh(pos, pnl_pct=3.0, trail_stop_override=106.0)
+        assert pos.action == "EXIT"
+        assert "trailing" in pos.action_reason.lower()
+
+    def test_trailing_not_hit_when_price_above_stop(self):
+        pos = _make_position(trailing_stop_active=True, hard_stop=80.0)
+        _refresh(pos, pnl_pct=8.0, trail_stop_override=104.0)  # price=108 > stop=104
+        assert pos.action != "EXIT"
+
+    def test_trailing_inactive_does_not_exit_even_below_stop_price(self):
+        """trailing_stop_active=False — price below trailing_stop_price doesn't fire."""
+        pos = _make_position(trailing_stop_active=False, hard_stop=80.0)
+        _refresh(pos, pnl_pct=3.0, trail_stop_override=106.0)  # would hit if active
+        assert pos.action != "EXIT"
+
+
+# ---------------------------------------------------------------------------
+# TestPyramidBehavior — pyramid flag and resulting action
+# ---------------------------------------------------------------------------
+
+class TestPyramidBehavior:
+    def test_pyramid_fires_sets_flag(self):
+        pos = _make_position(pyramid_triggered=False)
+        _refresh(pos, pnl_pct=9.0)
+        assert pos.pyramid_triggered is True
+        assert pos.pyramid_date == date.today()
+
+    def test_pyramid_not_re_triggered_once_set(self):
+        """Second refresh: pyramid_triggered stays True, pyramid_date unchanged."""
+        pos = _make_position(pyramid_triggered=False)
+        _refresh(pos, pnl_pct=9.0)
+        saved_date = pos.pyramid_date
+
+        _refresh(pos, pnl_pct=9.0)
+        assert pos.pyramid_date == saved_date
+
+    def test_pyramid_not_triggered_below_threshold(self):
+        pos = _make_position(pyramid_triggered=False)
+        _refresh(pos, pnl_pct=6.0)  # 6% < 8% threshold
+        assert pos.pyramid_triggered is False
+
+    def test_pyramid_first_fire_gives_add(self):
+        """Pyramid fires for first time (sl_was_at_breakeven=False) → ADD."""
+        pos = _make_position(pyramid_triggered=False, sl_at_breakeven=False, hard_stop=80.0)
+        _refresh(pos, pnl_pct=9.0)
+        assert pos.action == "ADD"
+        assert "pyramid" in pos.action_reason.lower()
+        assert pos.sl_at_breakeven is True  # also moved to breakeven in same call
+
+    def test_pyramid_subsequent_call_gives_hold(self):
+        """Second call: sl_at_breakeven already True (persisted) → ADD branch skipped → HOLD."""
+        pos = _make_position(pyramid_triggered=True, sl_at_breakeven=True, hard_stop=80.0)
+        _refresh(pos, pnl_pct=9.0)
+        assert pos.action == "HOLD"
+
+    def test_pyramid_and_breakeven_co_fire(self):
+        """At pnl=9%: both breakeven (4%) and pyramid (8%) fire in same refresh."""
+        pos = _make_position(pyramid_triggered=False, sl_at_breakeven=False)
+        _refresh(pos, pnl_pct=9.0)
+        assert pos.sl_at_breakeven is True
+        assert pos.pyramid_triggered is True
+
+
+# ---------------------------------------------------------------------------
+# TestTargetAndExpiry
+# ---------------------------------------------------------------------------
+
+class TestTargetAndExpiry:
+    def test_second_target_hit_gives_take_profit(self):
+        pos = _make_position(second_target=ENTRY * 1.10)
+        _refresh(pos, pnl_pct=11.0)  # price=111 > target=110
+        assert pos.action == "TAKE PROFIT"
+
+    def test_below_second_target_no_take_profit(self):
+        pos = _make_position(second_target=ENTRY * 1.15)
+        _refresh(pos, pnl_pct=6.0)
+        assert pos.action != "TAKE PROFIT"
+
+    def test_time_expiry_gives_review(self):
+        pos = _make_position(days_remaining=0)
+        _refresh(pos, pnl_pct=2.0)
+        assert pos.action == "REVIEW"
+
+    def test_one_day_remaining_not_expired(self):
+        pos = _make_position(days_remaining=1, hard_stop=80.0)
+        _refresh(pos, pnl_pct=2.0)
+        assert pos.action != "REVIEW"
+
+
+# ---------------------------------------------------------------------------
+# TestLifecycleSequence — multi-call sequence simulating a full trade
+# ---------------------------------------------------------------------------
+
+class TestLifecycleSequence:
+    def test_full_winning_trade(self):
+        """
+        Day 1: +4.5% → sl_at_breakeven fires (hard_stop moves to entry)
+        Day 2: +6.5% → trailing_stop_active fires
+        Day 3: +9.0% → pyramid fires
+        Day 4: price drops, trailing stop above price → EXIT
+        """
+        pos = _make_position(hard_stop=95.0)
+
+        # Day 1: breakeven
+        _refresh(pos, pnl_pct=4.5)
+        assert pos.sl_at_breakeven is True
+        assert pos.hard_stop_price == ENTRY
+
+        # Day 2: trailing activates
+        _refresh(pos, pnl_pct=6.5)
+        assert pos.trailing_stop_active is True
+
+        # Day 3: pyramid fires; sl_at_breakeven already True from Day 1 → HOLD
+        _refresh(pos, pnl_pct=9.0)
+        assert pos.pyramid_triggered is True
+        assert pos.action == "HOLD"  # sl_was_at_breakeven=True (set Day 1) → ADD skipped
+
+        # Day 4: trailing stop triggered (stop above current price)
+        _refresh(pos, pnl_pct=3.0, trail_stop_override=106.0)
+        assert pos.action == "EXIT"
+        assert "trailing" in pos.action_reason.lower()
+
+    def test_breakeven_then_reversal_exits(self):
+        """SL at breakeven → price drops to entry → EXIT with breakeven label."""
+        pos = _make_position(hard_stop=95.0)
+
+        # Trigger breakeven
+        _refresh(pos, pnl_pct=4.5)
+        assert pos.sl_at_breakeven is True
+        assert pos.hard_stop_price == ENTRY  # SL now at 100
+
+        # Price reverses below entry: buffer=1% → exit threshold=99
+        _refresh(pos, pnl_pct=-1.5)  # price=98.5 < 99
+        assert pos.action == "EXIT"
+        assert "breakeven" in pos.action_reason.lower()
+
+    def test_small_loss_then_recovery_stays_open(self):
+        """Minor dip then recovery — position stays open throughout."""
+        pos = _make_position(hard_stop=80.0)  # far stop
+
+        _refresh(pos, pnl_pct=-1.5)  # within noise, no exit
+        assert pos.action != "EXIT"
+
+        _refresh(pos, pnl_pct=2.0)  # recovered
+        assert pos.action == "HOLD"
+
+
+# ---------------------------------------------------------------------------
+# TestUpdateTrailingStops — ratchet-up behavior (never lowers stop)
+# ---------------------------------------------------------------------------
+
+class TestUpdateTrailingStops:
+    def _tracker_with(self, pos):
+        from src.trading.position_tracker import PositionTracker
+        tracker = PositionTracker.__new__(PositionTracker)
+        tracker.positions = [pos]
+        tracker.portfolio_name = "test"
+        return tracker
+
+    def _run_update(self, tracker, price, atr_val):
+        import pandas as pd
+        df = make_df([price] * 30)
+        mock_fetcher = MagicMock()
+        mock_fetcher.fetch_ohlcv.return_value = df
+
+        with (
+            patch("src.trading.position_tracker.StockDataFetcher", return_value=mock_fetcher),
+            patch("src.trading.position_tracker.yf") as mock_yf,
+            patch("src.core.indicators.volatility.calculate_atr",
+                  return_value=pd.Series([atr_val] * 30)),
+            patch.object(tracker, "_save"),
+        ):
+            mock_yf.Ticker.return_value.fast_info.last_price = price
+            return tracker.update_trailing_stops(atr_multiplier=1.5)
+
+    def test_stop_raises_when_new_stop_higher(self):
+        pos = _make_position(hard_stop=90.0)
+        pos.trailing_stop_price = 92.0
+        pos.trailing_stop_active = True
+        tracker = self._tracker_with(pos)
+
+        # new_stop = 110 - 4*1.5 = 104 > old=92 → ratchet up
+        results = self._run_update(tracker, price=110.0, atr_val=4.0)
+
+        updated = [r for r in results if r["status"] == "updated"]
+        assert len(updated) == 1
+        assert updated[0]["new_stop"] > updated[0]["old_stop"]
+        assert pos.trailing_stop_price == updated[0]["new_stop"]
+
+    def test_stop_not_lowered_when_new_stop_below_current(self):
+        pos = _make_position(hard_stop=90.0)
+        pos.trailing_stop_price = 108.0  # already high
+        pos.trailing_stop_active = True
+        tracker = self._tracker_with(pos)
+
+        # new_stop = 105 - 4*1.5 = 99 < old=108 → no change
+        results = self._run_update(tracker, price=105.0, atr_val=4.0)
+
+        unchanged = [r for r in results if r.get("status") == "unchanged"]
+        assert len(unchanged) == 1
+        assert pos.trailing_stop_price == 108.0

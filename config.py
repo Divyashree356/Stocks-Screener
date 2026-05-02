@@ -20,11 +20,12 @@ PORTFOLIO_LOOKBACK_DAYS = int(os.getenv("PORTFOLIO_LOOKBACK_DAYS", "45"))
 # ATR-Based Target Settings (stock-specific, data-driven)
 ATR_TARGET_MULTIPLIER = float(os.getenv("ATR_TARGET_MULTIPLIER", "0.15"))  # More conservative per-day multiplier
 
-# Legacy single caps (kept for backward compatibility)
-MAX_TARGET_LARGE_CAP = float(os.getenv("MAX_TARGET_LARGE_CAP", "4.0"))
-MAX_TARGET_MIDSMALL_CAP = float(os.getenv("MAX_TARGET_MIDSMALL_CAP", "6.0"))
+# Legacy single caps — used by screener.py and paper_trader.py (tiered caps below are defined but unused).
+# Deprecation: migrate callers to tiered caps once holding_days is threaded through to dynamic_target.
+MAX_TARGET_LARGE_CAP = float(os.getenv("MAX_TARGET_LARGE_CAP", "7.0"))      # simulation confirmed: 7% → better R:R vs 4%
+MAX_TARGET_MIDSMALL_CAP = float(os.getenv("MAX_TARGET_MIDSMALL_CAP", "10.0"))  # simulation confirmed: 10% → better R:R vs 6%
 
-# Target caps by holding period (tiered for better R:R on longer holds)
+# Target caps by holding period (tiered for better R:R on longer holds) — NOT YET WIRED UP
 MAX_TARGET_LARGE_CAP_SHORT = float(os.getenv("MAX_TARGET_LARGE_CAP_SHORT", "4.0"))   # 1-5 days
 MAX_TARGET_LARGE_CAP_MID = float(os.getenv("MAX_TARGET_LARGE_CAP_MID", "8.0"))      # 6-15 days
 MAX_TARGET_LARGE_CAP_LONG = float(os.getenv("MAX_TARGET_LARGE_CAP_LONG", "15.0"))   # 16-30 days

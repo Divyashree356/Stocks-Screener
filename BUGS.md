@@ -87,30 +87,6 @@ Other positions in loss — not ready yet:
 
 ran two differnt sets of commands, one saya avg , one says exit. 
 
-2. how are we writing test cases ? if after test cases are sucessful, we still get issues in commands like incorrect response even we have code bugs which were not caught in this 
 
 
 
-
-(⎈|arn:aws:eks:ap-south-1:701342709052:cluster/eks-mum-sbx-a02:autopilot-testing).venv ❯ btst scan --mode auto  
-NIFTY50 | NIFTYBANK | NIFTYIT | NIFTYNEXT50 | NIFTYMIDCAP150 | Auto (best tier) | 250 stocks (deduplicated)
-
-
-Market: SIDEWAYS  |  Nifty: 24,177.65  |  ADX: 17.6  RS gate active (>+2%→BUY, >0%→WATCH) | base confidence: 70  |  PCR: 0.87
-
-⚠ Sideways market — strong setups shown as WATCH. Good for watchlist building, not trading.
-
-VIX: 17.4 (moderate)  |  PCR: 0.87 (neutral)  |  Overnight risk: LOW
-
-S&P: +1.0%  Nasdaq: +0.9%  Dow: +1.7%  Nikkei: N/A  Crude: -1.4%  USD/INR: 94.9  |  Global: BULLISH
-
-Found 1 BUY signal(s) (showing top 1)
-New (first appearance): ENRIN
-                                         Signals (25d)                                          
-╭────────┬────────┬──────┬────────┬────────┬──────────┬───────┬─────────┬───────┬───────┬──────╮
-│ Symbol │ Signal │ Conf │ Alloc% │     RS │    Price │  Del% │ Target% │   SL% │   R:R │ Hold │
-├────────┼────────┼──────┼────────┼────────┼──────────┼───────┼─────────┼───────┼───────┼──────┤
-│ ENRIN  │ BUY    │   76 │   100% │ +14.2% │ ₹3278.80 │ 46.9% │  +13.0% │ -5.0% │ 1:2.6 │ 25d  │
-╰────────┴────────┴──────┴────────┴────────┴──────────┴───────┴─────────┴───────┴───────┴──────╯
-
-we are getting stale data /cp

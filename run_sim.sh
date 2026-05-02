@@ -1,6 +1,7 @@
 #!/bin/bash
 source .venv/bin/activate
-MAX_CAPITAL_PER_TRADE_PCT=8 MIN_CONFIDENCE_SWING=80 MAX_TARGET_LARGE_CAP=7.0 MAX_TARGET_MIDSMALL_CAP=10.0 btst simulate \
+# Weights: default 20/25/40/15 (Vol/Mom/Tech/Pat) — rebalance to 50/15/20/15 tested 2026-05-01, hurt win rate 55.2%→45.2%, reverted
+MAX_CAPITAL_PER_TRADE_PCT=8 MIN_CONFIDENCE_SWING=80 btst simulate \
   --indices nifty50,niftybank,niftyit,niftynext50,niftymidcap150 \
   --period 1y \
   --capital 500000 \

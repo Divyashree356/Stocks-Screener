@@ -121,6 +121,7 @@ class PaperTrader:
         self.lower_ext_gates = lower_ext_gates    # kept for CLI compat, no longer affects logic
         self.sl_grace_days = sl_grace_days if sl_grace_days is not None else config.SL_GRACE_DAYS
         self._closed_trades: List[dict] = []
+        self._recently_stopped: Dict[str, date] = {}  # symbol → SL exit date; skip re-entry for 5d
         self._stock_meta: Dict[str, dict] = {}
         self._capital: float = 0.0
         self._position_size: float = 0.0
@@ -136,6 +137,7 @@ class PaperTrader:
     ) -> SimulationResult:
         self._capital = capital
         self._position_size = 0.0  # will track avg
+        self._recently_stopped = {}  # reset each run — prevents stale cooldowns across sweep calls
         sizer = PositionSizer(total_capital=capital)
 
         with Progress(
@@ -173,6 +175,8 @@ class PaperTrader:
                     for sym in symbols:
                         deployed = sum(p.position_value for p in open_positions)
                         if sym in held_syms:
+                            continue
+                        if sym in self._recently_stopped and day < self._recently_stopped[sym] + timedelta(days=5):
                             continue
                         if deployed >= max_deployed:
                             break
@@ -503,6 +507,8 @@ class PaperTrader:
         self, pos: _OpenPosition, exit_date: date, exit_price: float, exit_reason: str, ret_pct: float
     ) -> None:
         outcome = "win" if ret_pct > 0 else ("breakeven" if ret_pct == 0 else "loss")
+        if exit_reason == "hit_stoploss":
+            self._recently_stopped[pos.symbol] = exit_date
         self._closed_trades.append({
             "id": pos.trade_id,
             "symbol": pos.symbol,

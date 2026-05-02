@@ -257,6 +257,11 @@ class PositionTracker:
             pyramid_trigger   = 4.0
             noise_floor       = -1.5
 
+        # Snapshot before any state changes — used for ADD action detection below.
+        # ADD fires the first time pyramid level is reached (sl_was_at_breakeven=False),
+        # not on subsequent calls (where sl_at_breakeven is already persisted as True).
+        sl_was_at_breakeven = pos.sl_at_breakeven
+
         # Activate trailing stop once gain >= 1.5×ATR (floor 3%)
         if pos.current_pnl_pct >= trailing_trigger:
             pos.trailing_stop_active = True
@@ -329,9 +334,9 @@ class PositionTracker:
             return
 
         # ── Still open — set daily action ──
-        if pos.pyramid_triggered and not pos.sl_at_breakeven:
+        if pos.pyramid_triggered and not sl_was_at_breakeven:
             pos.action = "ADD"
-            pos.action_reason = f"Up {pos.current_pnl_pct:+.1f}% — pyramid opportunity, move SL to breakeven"
+            pos.action_reason = f"Up {pos.current_pnl_pct:+.1f}% — pyramid triggered, SL moved to breakeven automatically"
         elif pos.current_pnl_pct >= pyramid_trigger:
             pos.action = "HOLD"
             pos.action_reason = f"Up {pos.current_pnl_pct:+.1f}% — trailing stop active at ₹{pos.trailing_stop_price:.0f}"

@@ -1,6 +1,6 @@
 # BTST Screener — TODO
 
-Last updated: 2026-05-01
+Last updated: 2026-05-02
 
 ---
 
@@ -13,21 +13,6 @@ Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
 
 
 ## Bugs to Fix
-
-- [x] **`VIX_SKIP_ENTRY_THRESHOLD` name misleads** — renamed to `VIX_HALVE_POSITION_THRESHOLD` in `config.py` and `paper_trader.py`.
-
-- [x] **Earnings date comparison silent bug** — normalized `datetime` → `date` via `.date()` before comparison in `_fetch_one`; earnings penalty now fires correctly.
-
-- [x] **SL grace no depth check** — three-tier depth check added: ≤3% breach → HOLD, 3-8% → WATCH, >8% → EXIT. Thresholds in `config.SL_GRACE_SOFT_BREACH`/`SL_GRACE_HARD_BREACH`.
-
-- [x] **`regime_exit` checks return from entry, not from peak** — added `peak_return_pct` field tracked daily in `_close_expired`; regime_exit now gates on `peak_return_pct < REGIME_EXIT_FLOAT_BAND` so positions that ran +5% and pulled back are not exited. Peak also tracked in `Position` model, `_refresh_single`, recovery_analyzer (EXIT→WAIT if peak ≥3%), and displayed in `btst positions` table.
-
-- [x] **VIX halving skipped when sizer=None** — moved `vix_high` halving outside `if sizer is not None` block; fallback path now also halves on high VIX.
-
-- [x] **`"TAKE PROFIT"` dead guard** — NOT dead. Tracker sets it at `position_tracker.py:272` (target 2 hit). Skip list in `_apply_regime_exit_flags` is correct; no change needed.
-
-- [x] **Recovery analyzer overrides EXIT in `btst positions`** — moved recovery fetch+assess before table render; stored in `assessments` dict; overrides `pos.action` if EXIT + not trailing/breakeven SL + recovery disagrees. Recovery table reuses stored assessments (no double fetch).
-
 ---
 
 ## To Discuss Before Changing
@@ -40,9 +25,17 @@ Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
 
 ## Feature Enhancements
 
-- [ ] 🟡 **Integration tests for signal pipeline** — unit tests don't catch caller bugs (e.g. wrong params to scoring, wrong field in display). Add integration tests: realistic OHLCV fixture → full `_generate_signal_from_df` → assert signal fields (confidence range, signal type, rs_value wired, delivery_zscore wired). Also snapshot test for `btst analyze` output shape to catch CLI regressions.
+- [x] 🟡 **Tests: swing + long scoring** — `TestSwing*` and `TestLong*` classes in `test_scoring.py`. All passing.
 
-- [ ] 🟡 **Fixture data design for integration tests** — before writing integration tests, design generated OHLCV fixtures (not CSV files). Use `np.linspace` / `pd.DataFrame` to build scenarios in code: bullish (trending up, RSI ~60, ADX > 30), bearish (below SMA200), sideways (low ATR, ADX < 20), 52w high breakout. Generated fixtures = deterministic, no real API calls, controllable indicator values. Store in `tests/fixtures.py`.
+- [x] 🟡 **Tests: recovery analyzer** — `tests/test_recovery_analyzer.py`: 26 tests covering all verdict paths, EXIT→WAIT override, volume/RSI/support scoring helpers. All passing.
+
+- [x] 🟡 **Tests: trailing stop + pyramid** — `tests/test_position_tracker.py`: 17 tests covering trailing hit, pyramid flag, ADD action, target2, expiry, lifecycle sequence, ratchet-up. All passing.
+
+- [ ] 🟢 **Tests: `_best_tier_signal` dispatch** — smart-days picks highest-ranked tier. Mock `_generate_signal_from_df` per tier, verify selection logic. ~3-4h.
+
+- [ ] 🟢 **Tests: futures premium scoring path** — mock `FuturesFetcher`, test 3 premium bands (+3pts, +1pt, -3pts impact on momentum_score). ~2h.
+
+- [ ] 🟢 **Tests: `record_average()` MFE reset** — after average-down, `peak_return_pct=0`, new entry price correct. ~2h.
 
 - [ ] 🟢 **Outcome weight retuning** — after 20–30 logged trades with component scores, use `btst outcomes` component correlation to decide if scoring weights (35/28/25/12) need rebalancing.
 
@@ -58,7 +51,21 @@ Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
 
 ## Simulator Improvements (simulation-confirmed findings, priority order)
 
-- [ ] 🟡 **Re-entry after SL** — stock hits SL on day 8, recovers to entry by day 12 — second setup missed. Flag symbol for re-scan 5 days after SL exit. Add `_recently_stopped` set in `PaperTrader`, skip symbol for 5 days after SL hit.
+- [x] 🟡 **Re-entry after SL** — `_recently_stopped` dict in `PaperTrader`, 5d cooldown after SL hit. Sim result: 55.2% win rate (baseline confirmed, marginal improvement).
+
+---
+
+## Algo Weak Spots (identified via full flow review 2026-05-02)
+
+These are structural issues visible in the code, not yet validated by outcome data. Pick only after sim or live trade data confirms the hypothesis.
+
+- [ ] 🟡 **Regime ADX gate is binary** — ADX=24 = sideways, ADX=26 = bull, no gradient. A stock in a strong uptrend with ADX=24 gets sideways penalty. Fix: graduated ADX scoring (e.g. ADX 20-25 = partial bull, not full sideways). *Pick if: sideways rejections cluster on days where ADX is 20-26.*
+
+- [ ] 🟡 **SL not anchored to support** — hard stop is `entry - ATR×1.5`, ignores actual support levels. SL may sit in the middle of a consolidation zone. Fix: use swing S/R to snap SL to nearest support below entry. *Pick if: SL hits cluster within 1 ATR of entry (too tight).*
+
+- [ ] 🟡 **Recovery AVERAGE requires avg_signals ≥ 3** — avg_signals counts recent scan BUY signals, which only exist if you ran `btst scan` that day. Stale or missing scan = AVERAGE never fires. Fix: decouple or cache last-known signal count per symbol. *Pick if: AVERAGE recommendation rarely appears despite high recovery score.*
+
+- [ ] 🟢 **No re-entry in live scan** — `_recently_stopped` cooldown exists in sim only. Live `btst scan` has no memory of past SL exits. Low-risk to add (stateless scan), but needs position tracker integration to know which symbols recently stopped out.
 
 ---
 
@@ -90,6 +97,9 @@ Each item below is a hypothesis. Pick it only if outcome data confirms the patte
   ATR × 1.5 alone. *Pick if: stop losses are hit within 1 ATR of entry (too tight).*
 
 - [x] **Smart-days misses 1d and 3d tiers** — resolved by `--mode auto` which evaluates all 9 tiers (1,3,5,7,10,15,20,25,30d). Pure BTST (1d) and 3d now scored.
+
+
+- [] should we add conversion of btst trades to swing or long in sim to check if it actually makes any impact 
 
 
   

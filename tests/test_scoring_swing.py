@@ -75,8 +75,8 @@ class TestSwingWeights:
     def test_technical_is_40(self): assert config.SWING_TECHNICAL_WEIGHT == 40
     def test_pattern_is_15(self):  assert config.SWING_PATTERN_WEIGHT   == 15
 
-    def test_swing_threshold_is_70(self):
-        assert config.MIN_CONFIDENCE_SWING == 70
+    def test_swing_threshold_is_80(self):
+        assert config.MIN_CONFIDENCE_SWING == 80
 
 
 # ---------------------------------------------------------------------------
@@ -522,12 +522,12 @@ class TestSwingModeThreshold:
 
     def test_swing_bull_threshold_is_min_confidence_swing(self):
         s = self._screener("bull", mode="swing")
-        # MIN_CONFIDENCE_SWING = 70
-        assert s._determine_signal_type(70, make_stock(), tier="medium", delivery_available=True) == "BUY"
+        # MIN_CONFIDENCE_SWING = 80 (raised from 70 after simulation: 80 → 55.1% win rate vs 47.1% at 70)
+        assert s._determine_signal_type(80, make_stock(), tier="medium", delivery_available=True) == "BUY"
 
-    def test_swing_bull_holds_at_69(self):
+    def test_swing_bull_holds_at_79(self):
         s = self._screener("bull", mode="swing")
-        assert s._determine_signal_type(69, make_stock(), tier="medium", delivery_available=True) == "HOLD"
+        assert s._determine_signal_type(79, make_stock(), tier="medium", delivery_available=True) == "HOLD"
 
     def test_swing_bull_does_not_use_btst_threshold(self):
         # BTST bull threshold is MIN_CONFIDENCE_BULL=65. Swing must NOT BUY at 65.
