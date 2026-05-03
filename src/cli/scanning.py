@@ -11,7 +11,6 @@ from src.core.screener import BTSTScreener
 from src.data.client import StockClient
 from src.data import StockDataFetcher
 from src.market.events_calendar import EventsCalendar
-from src.analysis.market_regime import RegimeDetector
 from src.trading.position_sizer import PositionSizer
 from src.storage.profile import get_effective_capital, get_lookback_days
 from src import helpers as utils
@@ -73,7 +72,6 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         if not open_pos:
             console.print(f"[yellow]No open positions in '{portfolio}' portfolio.[/yellow]")
             return
-        from datetime import date, timedelta
         from src.storage.profile import UserProfile
         lookback_days = get_lookback_days()
         default_holding_days = UserProfile().get("default_holding_days", config.DEFAULT_HOLDING_PERIOD)
@@ -487,7 +485,8 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 @click.option('--fresh', is_flag=True, help='Force fresh data fetch — bypasses cache')
 @click.option('--exact-days', 'exact_days', is_flag=True, help='Use exactly the specified holding days (disables smart-days)')
 @click.option('--portfolio', '-p', default=None, help='Show portfolio context for this symbol (bought date, days held)')
-def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: bool, exact_days: bool, portfolio: str):
+@click.option('--explain', 'run_explain', is_flag=True, help='Append LLM explanation after analysis')
+def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: bool, exact_days: bool, portfolio: str, run_explain: bool):
     """Deep analysis of a single stock.
 
     Examples:
@@ -564,55 +563,51 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
     stock = analysis["stock"]
     signal = analysis["signal"]
     
-    # Check data freshness
-    fetcher = StockDataFetcher()
-    df = fetcher.fetch_ohlcv([symbol], period="3mo", interval="1d", force_fresh=fresh)
-    if not df.empty:
-        freshness = check_data_freshness(df, symbol)
+    # Check data freshness using already-fetched df (no second network call)
+    _hist_df = analysis.get("df")
+    if _hist_df is not None and not _hist_df.empty:
+        freshness = check_data_freshness(_hist_df, symbol)
         if freshness['warning']:
             console.print(f"[yellow]{freshness['warning']}[/yellow]")
         console.print(f"[dim]Data as of: {freshness['last_date']} ({freshness['hours_old']}h ago)[/dim]\n")
     
-    # Display stock info
+    # ── Compact stock header ───────────────────────────────────────
     from rich.table import Table
     from rich import box
-    info_table = Table(title=f"{stock.company_name} ({symbol})", box=box.ROUNDED)
-    info_table.add_column("Metric", style="cyan")
-    info_table.add_column("Value", style="green")
-    
-    info_table.add_row("Current Price", f"₹{stock.current_price:.2f}")
-    info_table.add_row("Change", f"{stock.change:+.2f} ({stock.change_percent:+.2f}%)")
-    info_table.add_row("Day Range", f"₹{stock.day_low:.2f} - ₹{stock.day_high:.2f}")
-    info_table.add_row("Volume", utils.format_number(stock.volume))
-    if stock.volume_spike:
-        info_table.add_row("Volume Spike", f"{stock.volume_spike:.2f}x")
-    info_table.add_row("Market Cap", utils.format_currency(stock.market_cap))
-    if stock.pe_ratio:
-        info_table.add_row("P/E Ratio", f"{stock.pe_ratio:.2f}")
-    if stock.sector:
-        info_table.add_row("Sector", stock.sector)
-    
-    console.print(info_table)
-    
-    # Display signal
-    if signal:
-        # Apply regime threshold to analyze command (same as scan)
-        regime = RegimeDetector().get_regime()
-        effective_threshold = config.MIN_CONFIDENCE_THRESHOLD + regime.get("confidence_adjustment", 0)
+    chg_color = "green" if stock.change_percent >= 0 else "red"
+    vol_str = utils.format_number(stock.volume)
+    spike_str = f" ({stock.volume_spike:.1f}×)" if stock.volume_spike else ""
+    mcap_str = utils.format_currency(stock.market_cap) if stock.market_cap else "—"
+    pe_str = f"  |  PE {stock.pe_ratio:.1f}" if stock.pe_ratio else ""
+    sector_str = f"  |  Sector {stock.sector}" if stock.sector else ""
+    console.print(f"\n[bold]{stock.company_name}[/bold] [dim]({symbol})[/dim]")
+    console.print(
+        f"Price ₹{stock.current_price:.2f}  [{chg_color}]{stock.change_percent:+.2f}%[/{chg_color}]"
+        f"  |  Range ₹{stock.day_low:.2f}–{stock.day_high:.2f}"
+        f"  |  Vol {vol_str}{spike_str}  |  MCap {mcap_str}{pe_str}{sector_str}"
+    )
 
-        # signal_type is already regime-aware (WATCH in sideways/bear, BUY in bull)
-        regime_note = None
+    # ── Signal ────────────────────────────────────────────────────
+    _eff_mode = mode
+    if signal:
+        regime = screener.get_market_regime()
+        regime_name = regime.get("regime", "unknown").upper()
+
         if signal.signal_type == "BUY":
             display_type = "[green]BUY[/green]"
+            regime_note = None
         elif signal.signal_type == "WATCH":
             display_type = "[yellow]WATCH[/yellow]"
-            regime_note = f"Strong setup — capped to WATCH in {regime.get('regime', 'unknown').upper()} market. Monitor, do not trade."
+            regime_note = f"Strong setup — capped to WATCH in {regime_name} market. Monitor, do not trade."
         elif signal.signal_type == "AVOID":
             display_type = "[red]AVOID[/red]"
+            regime_note = None
         else:
             display_type = "[dim]HOLD[/dim]"
+            regime_note = None
 
-        # Suggested allocation for analyze (single stock — absolute tier-based)
+        # Allocation
+        alloc_str = ""
         if signal.signal_type in ("BUY", "WATCH"):
             from src.market.vix_pcr import fetch_market_context
             from src.market.global_cues import fetch_global_cues
@@ -622,34 +617,26 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
             _glob_m = _gcues.allocation_multiplier
             _base = 10 if signal.confidence >= 85 else 7 if signal.confidence >= 75 else 5 if signal.confidence >= 65 else 3
             _alloc = round(_base * _vix_m * _glob_m)
-            _alloc_note = f"  [dim](VIX ×{_vix_m} · Global {_gcues.sentiment} ×{_glob_m})[/dim]" if _vix_m < 1.0 or _glob_m < 1.0 else ""
-            console.print(f"\n[bold]Signal:[/bold] {display_type} (Confidence: {signal.confidence}/100)  |  Suggested allocation: [cyan]{_alloc}% of capital[/cyan]{_alloc_note}")
-        else:
-            console.print(f"\n[bold]Signal:[/bold] {display_type} (Confidence: {signal.confidence}/100)")
-        holding_line = f"{signal.holding_period_days}d"
-        if days_explicitly_set and signal.suggested_holding_days and signal.suggested_holding_days != holding_days:
-            holding_line += f"  [dim](you asked {holding_days}d — algo recommends {signal.suggested_holding_days}d)[/dim]"
-        console.print(f"[bold]Holding:[/bold] {holding_line}")
+            _alloc_note = f" [dim](VIX ×{_vix_m} · {_gcues.sentiment} ×{_glob_m})[/dim]" if _vix_m < 1.0 or _glob_m < 1.0 else ""
+            alloc_str = f"  |  Alloc [cyan]{_alloc}%[/cyan]{_alloc_note}"
 
-        # Show regime note if applicable
+        holding_note = ""
+        if days_explicitly_set and signal.suggested_holding_days and signal.suggested_holding_days != holding_days:
+            holding_note = f" [dim](asked {holding_days}d → algo {signal.suggested_holding_days}d)[/dim]"
+
+        console.print(
+            f"\n{display_type} [bold]{signal.confidence}/100[/bold]"
+            f"  |  {signal.holding_period_days}d · [dim]{regime_name}[/dim]{holding_note}{alloc_str}"
+        )
+
         if regime_note:
-            console.print(f"\n[yellow]{regime_note}[/yellow]")
-        
-        score_table = Table(box=box.SIMPLE)
-        score_table.add_column("Component", style="cyan")
-        score_table.add_column("Score", style="green")
-        
-        # For auto mode, derive effective mode from signal's actual holding period
+            console.print(f"[yellow]{regime_note}[/yellow]")
+
+        # Scores inline
         from src.core.scoring import holding_tier as _holding_tier
-        _eff_mode = mode
         if mode == "auto" and signal.holding_period_days:
             _tier = _holding_tier(signal.holding_period_days)
-            if _tier == "short":
-                _eff_mode = "btst"
-            elif _tier == "medium":
-                _eff_mode = "swing"
-            else:
-                _eff_mode = "long"
+            _eff_mode = "btst" if _tier == "short" else "swing" if _tier == "medium" else "long"
 
         if _eff_mode == "swing":
             v_max, m_max, t_max, p_max = config.SWING_VOLUME_WEIGHT, config.SWING_MOMENTUM_WEIGHT, config.SWING_TECHNICAL_WEIGHT, config.SWING_PATTERN_WEIGHT
@@ -657,55 +644,96 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
             v_max, m_max, t_max, p_max = config.LONG_VOLUME_WEIGHT, config.LONG_MOMENTUM_WEIGHT, config.LONG_TECHNICAL_WEIGHT, config.LONG_FUNDAMENTALS_WEIGHT
         else:
             v_max, m_max, t_max, p_max = config.VOLUME_WEIGHT, config.MOMENTUM_WEIGHT, config.TECHNICAL_WEIGHT, config.PATTERN_WEIGHT
-        # When delivery data unavailable, max achievable = spike_max(17) + accum_max(10) = 27
-        if not signal.delivery_available and _eff_mode not in ("swing", "long"):
-            v_display_max = (config.VOLUME_WEIGHT // 2) + 10  # spike + accumulation only
-            delivery_note = " (no delivery data)"
-        else:
-            v_display_max = v_max
-            delivery_note = ""
-        score_table.add_row("Volume Score", f"{signal.volume_score}/{v_display_max}{delivery_note}")
-        score_table.add_row("Momentum Score", f"{signal.momentum_score}/{m_max}")
-        score_table.add_row("Technical Score", f"{signal.technical_score}/{t_max}")
-        if _eff_mode == "long":
-            fund_score = signal.fundamentals_score if signal.fundamentals_score is not None else 0
-            score_table.add_row("Fundamentals Score", f"{fund_score}/{p_max}")
-        else:
-            score_table.add_row("Pattern Score", f"{signal.pattern_score}/{p_max}")
-        
-        console.print(score_table)
-        
-        if signal.rsi:
-            console.print(f"\nRSI(14): {signal.rsi:.2f}")
 
+        v_display_max = (config.VOLUME_WEIGHT // 2) + 10 if not signal.delivery_available and _eff_mode not in ("swing", "long") else v_max
+        no_del = " [dim](no delivery)[/dim]" if not signal.delivery_available and _eff_mode not in ("swing", "long") else ""
+
+        if _eff_mode == "long":
+            fund_score = min(signal.fundamentals_score or 0, p_max)
+            last_score = f"Fundamentals {fund_score}/{p_max}"
+        else:
+            last_score = f"Pattern {signal.pattern_score}/{p_max}"
+
+        console.print(
+            f"[dim]Volume[/dim] {signal.volume_score}/{v_display_max}{no_del}  "
+            f"[dim]Momentum[/dim] {signal.momentum_score}/{m_max}  "
+            f"[dim]Technical[/dim] {signal.technical_score}/{t_max}  "
+            f"[dim]{last_score}[/dim]"
+        )
+
+        # Market context — 2 lines
+        rsi_str = ""
+        if signal.rsi is not None:
+            if signal.rsi >= 70:
+                rsi_str = f"RSI [yellow]{signal.rsi:.1f} ⚠ overbought[/yellow]"
+            elif signal.rsi <= 30:
+                rsi_str = f"RSI [cyan]{signal.rsi:.1f} ⚠ oversold[/cyan]"
+            else:
+                rsi_str = f"RSI {signal.rsi:.1f}"
+
+        rs_str = ""
         if signal.rs_value is not None:
             rs_color = "green" if signal.rs_value >= 2.0 else "yellow" if signal.rs_value >= 0 else "red"
-            console.print(f"RS ({signal.rs_lookback_days}d vs Nifty): [{rs_color}]{signal.rs_value:+.2f}%[/{rs_color}]")
-        
-        if signal.suggested_entry:
-            console.print(f"\nSuggested Entry: ₹{signal.suggested_entry:.2f}")
-            console.print(f"Stop Loss: ₹{signal.suggested_stop_loss:.2f}")
-            console.print(f"Target: ₹{signal.suggested_target:.2f}")
-            console.print(f"Risk/Reward: 1:{signal.risk_reward_ratio:.2f}")
-        
-        if signal.reasoning:
-            console.print(f"\n[bold]Reasoning:[/bold]")
-            for reason in signal.reasoning:
-                console.print(f"  • {reason}")
+            rs_str = f"RS [{rs_color}]{signal.rs_value:+.1f}%[/{rs_color}]"
 
-    # ── Fundamentals ──────────────────────────────────────────────
+        adx_str = ""
+        if signal.adx is not None:
+            adx_label = "strong" if signal.adx >= 25 else "weak"
+            adx_str = f"ADX {signal.adx:.0f} [dim]({adx_label})[/dim]"
+
+        del_str = ""
+        if signal.delivery_percent is not None:
+            z = f" [dim](z={signal.delivery_zscore:+.2f})[/dim]" if signal.delivery_zscore is not None else ""
+            del_str = f"Del {signal.delivery_percent:.1f}%{z}"
+
+        line1_parts = [p for p in [rsi_str, rs_str, adx_str, del_str] if p]
+
+        sr_str = ""
+        if signal.support_level and signal.resistance_level:
+            sr_str = f"S ₹{signal.support_level:.2f} · R ₹{signal.resistance_level:.2f}"
+
+        range_str = ""
+        if signal.week_52_low and signal.week_52_high:
+            yr = signal.week_52_high - signal.week_52_low
+            pos = round((signal.current_price - signal.week_52_low) / yr * 100) if yr > 0 else 0
+            range_str = f"52w ₹{signal.week_52_low:.0f}–{signal.week_52_high:.0f} [dim]({pos}%)[/dim]"
+
+        earn_str = ""
+        if signal.earnings_days_away is not None:
+            e_color = "red" if signal.earnings_days_away <= signal.holding_period_days else "yellow" if signal.earnings_days_away <= signal.holding_period_days + 3 else "dim"
+            earn_str = f"Earnings [{e_color}]{signal.earnings_days_away}d[/{e_color}]"
+
+        line2_parts = [p for p in [sr_str, range_str, earn_str] if p]
+
+        if line1_parts:
+            console.print("  " + "  |  ".join(line1_parts))
+        if line2_parts:
+            console.print("  " + "  |  ".join(line2_parts))
+
+        # Entry / levels
+        if signal.suggested_entry:
+            console.print(
+                f"\n[bold]Entry[/bold] ₹{signal.suggested_entry:.2f}"
+                f"  [bold]Stop[/bold] ₹{signal.suggested_stop_loss:.2f}"
+                f"  [bold]Target[/bold] ₹{signal.suggested_target:.2f}"
+                f"  [dim]R:R 1:{signal.risk_reward_ratio:.2f}[/dim]"
+            )
+
+        # Reasoning — strip boilerplate
+        _boilerplate = ("Positional trade:", "Short-term swing:", "Medium-term swing:", "BTST:", "ATR:", "Target:")
+        filtered_reasoning = [r for r in signal.reasoning if not any(r.startswith(b) for b in _boilerplate)]
+        if filtered_reasoning:
+            console.print()
+            for reason in filtered_reasoning:
+                console.print(f"  [dim]•[/dim] {reason}")
+
+    # ── Fundamentals — single line ─────────────────────────────────
     from src.analysis.fundamentals_fetcher import fetch_fundamentals
     fund = fetch_fundamentals(symbol)
-    console.print(f"\n[bold]Fundamentals[/bold] [dim](source: {fund.source})[/dim]")
     if fund.score is None:
-        console.print("  [dim]Unavailable[/dim]")
+        console.print(f"\n[dim]Fundamentals: unavailable[/dim]")
     else:
-        fund_table = Table(box=box.SIMPLE, show_header=True, header_style="dim")
-        fund_table.add_column("Metric")
-        fund_table.add_column("Value", justify="right")
-        fund_table.add_column("", justify="center")  # ✓/✗
-
-        labels = ["PE", "D/E", "Rev Growth", "Profit Margin", "ROE"]
+        labels = ["PE", "D/E", "RevGrowth", "Margin", "ROE"]
         raw = fund.metrics
         values = [
             f"{raw.get('pe'):.1f}" if raw.get("pe") is not None else "—",
@@ -715,15 +743,20 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
             f"{raw.get('roe'):.1f}%" if raw.get("roe") is not None else "—",
         ]
         detail_tokens = fund.detail.split()
+        parts = []
         for i, label in enumerate(labels):
             tok = detail_tokens[i] if i < len(detail_tokens) else ""
             passed = tok.endswith("✓")
-            check_str = "[green]✓[/green]" if passed else "[red]✗[/red]"
-            fund_table.add_row(label, values[i], check_str)
-
-        console.print(fund_table)
+            check = "[green]✓[/green]" if passed else "[red]✗[/red]"
+            parts.append(f"{label} {values[i]}{check}")
         score_color = "green" if fund.score >= 4 else "yellow" if fund.score >= 2 else "red"
-        console.print(f"  Score: [{score_color}]{fund.score}/5[/{score_color}]")
+        score_str = f"[{score_color}]{fund.score}/5[/{score_color}]"
+        console.print(f"\n[dim]Fundamentals ({fund.source}):[/dim]  " + "  ".join(parts) + f"  → {score_str}")
+
+    if run_explain and signal:
+        from src.analysis.llm_explainer import explain as llm_explain
+        console.print()
+        llm_explain(signal, _eff_mode, console)
 
 
 @cli.command()
@@ -942,3 +975,48 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
         console.print(rej_table)
 
     console.print(f"\n[dim]Full trade log: btst outcomes --source simulation[/dim]")
+
+
+@cli.command()
+@click.argument('symbol')
+@click.option('--mode', '-m', default='btst', type=click.Choice(['btst', 'swing', 'long', 'auto']), help='Mode: btst (1-5d), swing (7-15d), long (20-30d), auto (best tier)')
+@click.option('--holding-days', '-d', default=None, type=int, help='Holding period in days (1-30)')
+@click.option('--exact-days', 'exact_days', is_flag=True, help='Use exactly the specified holding days (disables smart-days)')
+def explain(symbol: str, mode: str, holding_days: Optional[int], exact_days: bool):
+    """Explain a signal in plain English using Groq LLM.
+
+    Examples:
+      btst explain INFY
+      btst explain TCS --mode swing --holding-days 10
+    """
+    from src.analysis.llm_explainer import explain as llm_explain
+
+    symbol = utils.validate_symbol(symbol)
+    holding_days = max(1, min(holding_days or config.DEFAULT_HOLDING_PERIOD, 30))
+
+    screener = BTSTScreener(holding_days=holding_days, mode=mode)
+
+    with console.status(f"[dim]Analysing {symbol.replace('.NS', '').replace('.BO', '')}...[/dim]"):
+        analysis = screener.analyze_stock(symbol, exact_days=exact_days)
+
+    if "error" in analysis:
+        console.print(f"[red]{analysis['error']}[/red]")
+        return
+
+    signal = analysis.get("signal")
+    if not signal:
+        console.print(f"[dim]No signal for {symbol.replace('.NS', '').replace('.BO', '')}[/dim]")
+        return
+
+    # Summary header line
+    regime = signal.market_regime or {}
+    regime_name = regime.get("regime", "unknown").upper()
+    sig_color = {"BUY": "green", "WATCH": "yellow", "AVOID": "red"}.get(signal.signal_type, "dim")
+    console.print(
+        f"\n[bold]{symbol.replace('.NS','').replace('.BO','')}[/bold]  "
+        f"[{sig_color}]{signal.signal_type}[/{sig_color}]  "
+        f"[bold]{signal.confidence}/100[/bold]  "
+        f"[dim]{mode} · {signal.holding_period_days}d · {regime_name}[/dim]\n"
+    )
+
+    llm_explain(signal, mode, console)

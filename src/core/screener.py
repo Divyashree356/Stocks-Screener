@@ -117,7 +117,7 @@ class BTSTScreener:
         else:
             return "long"
 
-    def scan_stock(self, symbol: str, holding_days: int = None) -> Optional[BTSTSignal]:
+    def scan_stock(self, symbol: str, holding_days: int = None, exact_days: bool = False) -> Optional[BTSTSignal]:
         """Scan a single stock and generate trading signal.
 
         Always fetches 3mo of data for accurate indicator calculation
@@ -306,6 +306,16 @@ class BTSTScreener:
 
         latest = df.iloc[-1]
         support, resistance = indicators.calculate_swing_support_resistance(df)
+
+        # Market structure fields for LLM enrichment (ADX already computed by calculate_all_indicators)
+        _adx_raw = df.iloc[-1].get('ADX')
+        adx_value = round(float(_adx_raw), 1) if _adx_raw is not None and not pd.isna(_adx_raw) else None
+        if len(df) >= 252:
+            week_52_high = round(float(df['High'].tail(252).max()), 2)
+            week_52_low = round(float(df['Low'].tail(252).min()), 2)
+        else:
+            week_52_high = None
+            week_52_low = None
 
         # --- Relative Strength vs Nifty ---
         rs_value = None
@@ -571,6 +581,9 @@ class BTSTScreener:
             reasoning.append(f"ATR: ₹{risk_metrics['atr']:.2f} (daily move: {risk_metrics['daily_move_pct']:.1f}%)")
             reasoning.append(f"Target: {risk_metrics['target_pct']:.1f}% | SL: {risk_metrics['stop_loss_pct']:.1f}%")
 
+        _macd_raw = latest.get('MACD')
+        _macd_val = None if _macd_raw is None or pd.isna(_macd_raw) else float(_macd_raw)
+
         return BTSTSignal(
             symbol=stock.symbol,
             signal_type=signal_type,
@@ -587,6 +600,7 @@ class BTSTScreener:
             suggested_target=target,
             risk_reward_ratio=risk_reward,
             rsi=rsi_value,
+            macd=_macd_val,
             holding_period_days=holding_days,
             expected_exit_date=expected_exit,
             delivery_percent=delivery_pct,
@@ -597,6 +611,20 @@ class BTSTScreener:
             rs_lookback_days=rs_lookback,
             delivery_zscore=delivery_zscore,
             futures_premium=futures_premium,
+            market_regime=regime,
+            market_cap_category=(
+                "large_cap" if (stock.market_cap or 0) >= 2e12
+                else "mid_cap" if (stock.market_cap or 0) >= 20e9
+                else "small_cap"
+            ),
+            sector=stock.sector,
+            support_level=round(support, 2) if support else None,
+            resistance_level=round(resistance, 2) if resistance else None,
+            adx=adx_value,
+            week_52_high=week_52_high,
+            week_52_low=week_52_low,
+            earnings_days_away=earnings_days_away,
+            atr_value=risk_metrics["atr"] if risk_metrics.get("atr", 0) > 0 else None,
         )
 
     def _determine_signal_type(
@@ -720,6 +748,24 @@ class BTSTScreener:
                 except Exception as e:
                     logger.warning(f"Delivery fetch error: {e}")
 
+        # 3b. Parallel fundamentals fetch for long/auto mode
+        fundamentals_map: dict = {}
+        if self.mode in ("long", "auto"):
+            from src.analysis.fundamentals_fetcher import fetch_fundamentals
+
+            def _fetch_fund(sym):
+                clean = sym.replace(".NS", "").replace(".BO", "")
+                return sym, fetch_fundamentals(clean)
+
+            with ThreadPoolExecutor(max_workers=10) as executor:
+                fund_futures = {executor.submit(_fetch_fund, sym): sym for sym in ns_symbols}
+                for future in as_completed(fund_futures):
+                    try:
+                        sym, fund = future.result()
+                        fundamentals_map[sym] = fund
+                    except Exception as e:
+                        logger.warning(f"Fundamentals fetch error: {e}")
+
         # 4. Build Stock objects from OHLCV + cached meta (no per-symbol ticker.info call)
         metadata: dict = {}
         for sym in ns_symbols:
@@ -752,7 +798,7 @@ class BTSTScreener:
                 if clean not in self.delivery_unavailable_symbols:
                     self.delivery_unavailable_symbols.append(clean)
 
-            sig = self._best_tier_signal(stock, history, delivery_pct, earnings_date, self.holding_days)
+            sig = self._best_tier_signal(stock, history, delivery_pct, earnings_date, self.holding_days, fundamentals_map.get(sym))
             if sig:
                 sig.market_regime = regime
                 signals.append(sig)
@@ -825,5 +871,6 @@ class BTSTScreener:
             "avg_price": avg_close,
             "volatility": volatility,
             "indicators": df.iloc[-1].to_dict(),
-            "signal": signal
+            "signal": signal,
+            "df": history,
         }

@@ -13,6 +13,10 @@ Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
 
 
 ## Bugs to Fix
+- [ ] 🟡 **Fundamentals fallback: add Trendlyne/Moneycontrol scraper** — when screener.in fails, yfinance D/E and ROE are unreliable for Indian companies (different balance sheet format). Add a second scraping fallback (Trendlyne or Moneycontrol) before yfinance fallback. ~3-4h.
+
+- [ ] 🟢 **Fundamentals source warning in analyze** — when yfinance is used as fundamentals source (not screener.in), show a dim warning in `btst analyze` output: "D/E and ROE from yfinance — verify manually for Indian cos." ~30min.
+
 ---
 
 ## To Discuss Before Changing
@@ -25,11 +29,9 @@ Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
 
 ## Feature Enhancements
 
-- [x] 🟡 **Tests: swing + long scoring** — `TestSwing*` and `TestLong*` classes in `test_scoring.py`. All passing.
+- [ ] 🟡 **Tests: integration — `_generate_signal_from_df` end-to-end** — OHLCV fixture → full signal generation → assert signal fields (signal_type, confidence, component scores, support_level, adx, week_52_high). Catches scoring regressions no unit test covers. ~4-6h.
 
-- [x] 🟡 **Tests: recovery analyzer** — `tests/test_recovery_analyzer.py`: 26 tests covering all verdict paths, EXIT→WAIT override, volume/RSI/support scoring helpers. All passing.
-
-- [x] 🟡 **Tests: trailing stop + pyramid** — `tests/test_position_tracker.py`: 17 tests covering trailing hit, pyramid flag, ADD action, target2, expiry, lifecycle sequence, ratchet-up. All passing.
+- [ ] 🟢 **Tests: edge case fixtures** — known patterns as OHLCV fixtures: overbought RSI (>75), no delivery data, earnings tomorrow, bear regime penalty, consolidation breakout. Assert correct signal_type + confidence change. ~3h.
 
 - [ ] 🟢 **Tests: `_best_tier_signal` dispatch** — smart-days picks highest-ranked tier. Mock `_generate_signal_from_df` per tier, verify selection logic. ~3-4h.
 
@@ -51,11 +53,13 @@ Backtest on Nifty50/100 over 6mo revealed 3 structural issues. Fix in order.
 
 ## Simulator Improvements (simulation-confirmed findings, priority order)
 
-- [x] 🟡 **Re-entry after SL** — `_recently_stopped` dict in `PaperTrader`, 5d cooldown after SL hit. Sim result: 55.2% win rate (baseline confirmed, marginal improvement).
-
 ---
 
 ## Algo Weak Spots (identified via full flow review 2026-05-02)
+
+- [ ] 🟡 **Fundamentals as filter in BTST/swing** — currently fundamentals only score in long mode. For short holds they add noise as a scorer, but stocks with terrible fundamentals (high debt, negative ROE) carry extra gap-down risk on bad news. Proposal: add a hard filter (not score) in BTST/swing — if fundamentals_score < threshold (e.g. 1/5), apply confidence penalty or downgrade to WATCH. *Pick if: BTST losses cluster on stocks with weak fundamentals.*
+
+
 
 These are structural issues visible in the code, not yet validated by outcome data. Pick only after sim or live trade data confirms the hypothesis.
 
@@ -101,5 +105,5 @@ Each item below is a hypothesis. Pick it only if outcome data confirms the patte
 
 - [] should we add conversion of btst trades to swing or long in sim to check if it actually makes any impact 
 
-
+- [] can we check how reliable is data provided by yfin
   

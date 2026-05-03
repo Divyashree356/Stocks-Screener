@@ -64,6 +64,18 @@ class BTSTSignal(BaseModel):
     # Market regime at signal time
     market_regime: Optional[Dict] = Field(default=None, description="Market regime dict with regime, confidence_adjustment, etc.")
 
+    # Earnings proximity (enriches LLM payload)
+    earnings_days_away: Optional[int] = Field(None, description="Days until next earnings (negative = past)")
+
+    # Market structure context (enriches LLM payload)
+    support_level: Optional[float] = Field(None, description="Key support level")
+    resistance_level: Optional[float] = Field(None, description="Key resistance level")
+    adx: Optional[float] = Field(None, description="ADX trend strength (14-period)")
+    week_52_high: Optional[float] = Field(None, description="52-week high")
+    week_52_low: Optional[float] = Field(None, description="52-week low")
+    sector: Optional[str] = Field(None, description="Stock sector")
+    atr_value: Optional[float] = Field(None, description="ATR in rupees (14-period)")
+
     # Timestamp
     timestamp: datetime = Field(default_factory=datetime.now)
 

@@ -276,13 +276,20 @@ class StockDataFetcher:
             return None
 
     def fetch_earnings_date(self, symbol: str) -> Optional[date]:
-        """Fetch the next scheduled earnings/results date for a stock.
-
-        Uses yfinance calendar data. Returns None if unavailable or in the past.
-        """
+        """Fetch next scheduled earnings/results date. NSE event-calendar first, yfinance fallback."""
         if not symbol.startswith("^") and not symbol.endswith((".NS", ".BO")):
             symbol = f"{symbol}.NS"
 
+        # NSE official board meeting dates — more reliable for Indian stocks
+        try:
+            from src.data.earnings_fetcher import fetch_earnings_date_nse
+            nse_date = fetch_earnings_date_nse(symbol)
+            if nse_date is not None:
+                return nse_date
+        except Exception as e:
+            logger.debug("NSE earnings fetch error for %s: %s", symbol, e)
+
+        # yfinance fallback — often wrong/missing for Indian stocks, but better than nothing
         try:
             calendar = yf.Ticker(symbol).calendar
             if not calendar:
@@ -293,12 +300,18 @@ class StockDataFetcher:
                 return None
 
             today = date.today()
-            # calendar returns a list; find the nearest future date
-            future_dates = [d for d in earnings_dates if isinstance(d, date) and d >= today]
+            future_dates = []
+            for d in earnings_dates:
+                try:
+                    nd = d.date() if hasattr(d, "date") and callable(d.date) else d
+                    if isinstance(nd, date) and nd >= today:
+                        future_dates.append(nd)
+                except (TypeError, AttributeError):
+                    continue
             if not future_dates:
                 return None
 
             return min(future_dates)
         except Exception as e:
-            logger.debug(f"Could not fetch earnings date for {symbol}: {e}")
+            logger.debug("yfinance earnings fallback failed for %s: %s", symbol, e)
             return None

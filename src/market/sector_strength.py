@@ -1,3 +1,4 @@
+
 """Sector strength filter — checks if a stock's NSE sector index is trending up."""
 
 import logging

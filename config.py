@@ -178,6 +178,11 @@ PYRAMID_TRIGGER_PCT = float(os.getenv("PYRAMID_TRIGGER_PCT", "4.0"))            
 PYRAMID_SIZE_PCT = float(os.getenv("PYRAMID_SIZE_PCT", "50.0"))                        # Pyramid = 50% of original position
 PYRAMID_MAX_POSITION_PCT = float(os.getenv("PYRAMID_MAX_POSITION_PCT", "25.0"))        # Max % of capital in one stock (incl. pyramid)
 
+# Groq LLM (btst explain command)
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3-32b")
+GROQ_MAX_TOKENS = int(os.getenv("GROQ_MAX_TOKENS", "800"))
+
 # File Paths
 DATA_DIR = os.getenv("DATA_DIR", "data")
 WATCHLIST_FILE = os.path.join(DATA_DIR, "watchlist.txt")
