@@ -183,6 +183,7 @@ def calculate_momentum_score(
     rs_value: Optional[float] = None,
     futures_premium: Optional[float] = None,
     consolidation_breakout: bool = False,
+    rs_delta_1d: Optional[float] = None,
 ) -> int:
     """Calculate momentum-based score (0-MOMENTUM_WEIGHT).
 
@@ -266,6 +267,14 @@ def calculate_momentum_score(
                 score += config.FUTURES_PREMIUM_BONUS_MID
             elif futures_premium < config.FUTURES_DISCOUNT_THRESHOLD:
                 score -= config.FUTURES_DISCOUNT_PENALTY
+        # RS delta 1d: today's alpha vs Nifty — differentiates genuine buying from beta riding
+        if rs_delta_1d is not None:
+            if rs_delta_1d > 3.0:
+                score += config.RS_DELTA_1D_BONUS_HIGH
+            elif rs_delta_1d > 1.0:
+                score += config.RS_DELTA_1D_BONUS_MID
+            elif rs_delta_1d < -1.0:
+                score -= config.RS_DELTA_1D_PENALTY
 
     elif tier == "medium":
         # Medium: daily change still matters but 5-day trend is key
@@ -335,6 +344,7 @@ def calculate_technical_score(
     tier: str = "short",
     period_rsi: float = None,
     df: pd.DataFrame = None,
+    regime: str = "unknown",
 ) -> int:
     """Calculate technical indicator score (0-TECHNICAL_WEIGHT).
 
@@ -539,17 +549,31 @@ def calculate_technical_score(
                 if pos < 0.2:                                        # deep lower zone — serious weakness
                     score -= int(config.TECHNICAL_WEIGHT * 0.15)
 
-    # --- ADX: binary trending gate ---
-    # ADX is backward-looking — it confirms that a trend existed, not that one
-    # will continue. Using it as a score multiplier distorts the technical score
-    # based on past momentum, not forward signal quality.
-    # Fix: gate only. ADX < 20 = choppy market, zero the technical score.
-    # ADX >= 20 = trending, score passes through unchanged.
+    # --- ADX: regime-aware choppiness filter ---
+    # Sideways: binary gate — backtest confirmed it correctly filters ranging stocks.
+    # Bull/Bear/Unknown: linear penalty — early trend entries are valid; Phase 7 + volume + RS validate.
     _adx_raw = indicators_data.get('ADX')
     adx = None if (_adx_raw is None or pd.isna(_adx_raw)) else float(_adx_raw)
-    if adx is not None and adx < 20:
-        return 0   # choppy — trend-based signals are noise
-
+    if adx is not None:
+        if regime == "sideways":
+            if adx < 20:
+                return 0
+        else:
+            capped = max(0, min(score, config.TECHNICAL_WEIGHT))
+            if adx < 20:
+                adx_rising = (
+                    tier == "short"
+                    and df is not None
+                    and "ADX" in df.columns
+                    and len(df) >= 6
+                    and (float(df["ADX"].iloc[-1]) - float(df["ADX"].iloc[-6])) > 2
+                )
+                multiplier = 0.5 if adx_rising else 1.0
+                if adx < 15:
+                    capped -= int(config.TECHNICAL_WEIGHT * (0.90 if tier == "long" else 0.75) * multiplier)
+                else:
+                    capped -= int(config.TECHNICAL_WEIGHT * (0.65 if tier == "long" else 0.40) * multiplier)
+            return max(0, capped)
     return max(0, min(score, config.TECHNICAL_WEIGHT))
 
 

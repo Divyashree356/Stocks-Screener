@@ -179,7 +179,7 @@ class PositionSizer:
             return None
         
         # Already pyramided once — don't add again
-        if original_position.pyramid_level >= 1:
+        if getattr(original_position, "pyramid_triggered", False) or getattr(original_position, "pyramid_level", 0) >= 1:
             return None
         
         # Pyramid size = 50% of original

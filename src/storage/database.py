@@ -9,20 +9,13 @@ from typing import List, Optional
 from src.core.models import BacktestRun, BacktestSignal
 
 _DEFAULT_DB_PATH = "data/btst.db"
-_db_initialized = False
+_initialized_paths: set = set()
 
 
 def get_db() -> sqlite3.Connection:
-    """Return an initialized btst.db connection (auto-creates tables).
-
-    initialize() runs at most once per process — subsequent calls skip the
-    CREATE TABLE IF NOT EXISTS sweep entirely.
-    """
-    global _db_initialized
+    """Return an initialized btst.db connection (auto-creates tables on first call only)."""
     db = DatabaseManager(_DEFAULT_DB_PATH)
-    if not _db_initialized:
-        db.initialize()
-        _db_initialized = True
+    db.initialize()
     return db.get_connection()
 
 
@@ -34,6 +27,8 @@ class DatabaseManager:
 
     def initialize(self) -> None:
         """Create all tables if they don't exist."""
+        if self.db_path in _initialized_paths:
+            return
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         conn = self.get_connection()
         cursor = conn.cursor()
@@ -78,6 +73,8 @@ class DatabaseManager:
                 actual_return_pct REAL,
                 outcome TEXT,
                 days_to_exit INTEGER,
+                adx_at_signal REAL,
+                atr_pct_at_signal REAL,
                 FOREIGN KEY (run_id) REFERENCES backtest_runs(id)
             )
         """)
@@ -89,6 +86,9 @@ class DatabaseManager:
         """)
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_bt_signals_outcome ON backtest_signals(outcome)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_bt_runs_run_date ON backtest_runs(run_date)
         """)
 
         # ── Delivery history ──────────────────────────────────────
@@ -190,6 +190,9 @@ class DatabaseManager:
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_signals_status ON signal_records(status)
         """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_signals_symbol_status ON signal_records(symbol, status)
+        """)
 
         # ── Watchlist (replaces watchlist.json) ───────────────────
         cursor.execute("""
@@ -245,11 +248,19 @@ class DatabaseManager:
             CREATE INDEX IF NOT EXISTS idx_stock_meta_cache_date ON stock_meta(cache_date)
         """)
 
+        # Migrate existing backtest_signals table — add columns if absent
+        existing = {row[1] for row in cursor.execute("PRAGMA table_info(backtest_signals)").fetchall()}
+        if "adx_at_signal" not in existing:
+            cursor.execute("ALTER TABLE backtest_signals ADD COLUMN adx_at_signal REAL")
+        if "atr_pct_at_signal" not in existing:
+            cursor.execute("ALTER TABLE backtest_signals ADD COLUMN atr_pct_at_signal REAL")
+
         conn.commit()
         conn.close()
+        _initialized_paths.add(self.db_path)
 
     def get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -297,15 +308,16 @@ class DatabaseManager:
             return
         conn = self.get_connection()
         cursor = conn.cursor()
-        for signal in signals:
-            cursor.execute("""
-                INSERT INTO backtest_signals (
-                    id, run_id, symbol, signal_date, holding_days, confidence_score,
-                    volume_score, technical_score, momentum_score, pattern_score,
-                    market_regime, market_cap_category, entry_price, target_price,
-                    stop_loss, exit_price, exit_date, actual_return_pct, outcome, days_to_exit
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
+        cursor.executemany("""
+            INSERT INTO backtest_signals (
+                id, run_id, symbol, signal_date, holding_days, confidence_score,
+                volume_score, technical_score, momentum_score, pattern_score,
+                market_regime, market_cap_category, entry_price, target_price,
+                stop_loss, exit_price, exit_date, actual_return_pct, outcome, days_to_exit,
+                adx_at_signal, atr_pct_at_signal
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, [
+            (
                 signal.id, signal.run_id, signal.symbol,
                 signal.signal_date.isoformat() if signal.signal_date else None,
                 signal.holding_days, signal.confidence_score,
@@ -316,7 +328,10 @@ class DatabaseManager:
                 signal.exit_price,
                 signal.exit_date.isoformat() if signal.exit_date else None,
                 signal.actual_return_pct, signal.outcome, signal.days_to_exit,
-            ))
+                signal.adx_at_signal, signal.atr_pct_at_signal,
+            )
+            for signal in signals
+        ])
         conn.commit()
         conn.close()
 
@@ -340,7 +355,7 @@ class DatabaseManager:
             total_signals=row["total_signals"],
             win_rate=row["win_rate"],
             avg_return_pct=row["avg_return_pct"],
-            avg_loss_pct=row["avg_loss_pct"] or 0.0,
+            avg_loss_pct=row["avg_loss_pct"],
             risk_reward_ratio=row["risk_reward_ratio"] or 0.0,
             best_holding_days=row["best_holding_days"],
             notes=row["notes"],
@@ -368,4 +383,6 @@ class DatabaseManager:
             actual_return_pct=row["actual_return_pct"],
             outcome=row["outcome"],
             days_to_exit=row["days_to_exit"],
+            adx_at_signal=row["adx_at_signal"] if "adx_at_signal" in row.keys() else None,
+            atr_pct_at_signal=row["atr_pct_at_signal"] if "atr_pct_at_signal" in row.keys() else None,
         )

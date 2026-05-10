@@ -443,6 +443,28 @@ class PositionTracker:
     def get_closed_positions(self) -> List[Position]:
         return [p for p in self.positions if not p.is_open]
 
+    def get_recently_stopped_symbols(self, cooldown_days: int = 5, stop_tolerance: float = 0.02) -> set:
+        """Return symbols stopped out via SL within cooldown_days.
+
+        SL detection: exit_reason contains 'stop'/'sl' OR exit_price within
+        stop_tolerance of hard_stop_price (handles free-text reason entries).
+        """
+        cutoff = date.today() - timedelta(days=cooldown_days)
+        stopped = set()
+        for p in self.get_closed_positions():
+            if p.exit_date is None or p.exit_date < cutoff:
+                continue
+            reason = (p.exit_reason or "").lower()
+            reason_is_sl = any(kw in reason for kw in ("stop", "sl", "trailing", "breakeven"))
+            price_is_sl = (
+                p.exit_price is not None
+                and p.hard_stop_price
+                and p.exit_price <= p.hard_stop_price * (1 + stop_tolerance)
+            )
+            if reason_is_sl or price_is_sl:
+                stopped.add(p.symbol.replace(".NS", "").replace(".BO", "").upper())
+        return stopped
+
     def get_position_by_id(self, position_id: str) -> Optional[Position]:
         for p in self.positions:
             if p.id == position_id:
@@ -478,6 +500,8 @@ class PositionTracker:
             max_stop_loss_large_cap=config.MAX_STOP_LOSS_LARGE_CAP,
             max_stop_loss_midsmall_cap=config.MAX_STOP_LOSS_MIDSMALL_CAP,
         )
+        if risk is None:
+            return "HOLD", "ATR computation invalid — no actionable signal"
         profit_threshold_pct = risk["target_pct"]    # e.g. 4–6% — ATR-based "full move"
         exit_threshold_pct = -risk["stop_loss_pct"]  # e.g. -2.5% to -4% — negative
 

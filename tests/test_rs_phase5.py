@@ -174,6 +174,63 @@ class TestBTSTMomentumRSBonus:
 
 
 # ---------------------------------------------------------------------------
+# RS delta 1d — today's alpha vs Nifty (BTST short tier only)
+# ---------------------------------------------------------------------------
+
+class TestRSDelta1d:
+    def _base(self):
+        return calculate_momentum_score(
+            make_stock(change_pct=1.5), make_indicators(),
+            make_df([100 + i for i in range(25)]), tier="short",
+            rs_value=None, rs_delta_1d=None,
+        )
+
+    def _score(self, rs_delta_1d, tier="short"):
+        return calculate_momentum_score(
+            make_stock(change_pct=1.5), make_indicators(),
+            make_df([100 + i for i in range(25)]), tier=tier,
+            rs_value=None, rs_delta_1d=rs_delta_1d,
+        )
+
+    def test_strong_alpha_adds_high_bonus(self):
+        # delta > +3% → RS_DELTA_1D_BONUS_HIGH
+        assert self._score(4.0) == self._base() + config.RS_DELTA_1D_BONUS_HIGH
+
+    def test_moderate_alpha_adds_mid_bonus(self):
+        # delta +1–3% → RS_DELTA_1D_BONUS_MID
+        assert self._score(2.0) == self._base() + config.RS_DELTA_1D_BONUS_MID
+
+    def test_beta_rider_no_bonus(self):
+        # delta 0–1% → no change
+        assert self._score(0.5) == self._base()
+
+    def test_slight_underperform_no_penalty(self):
+        # delta -1–0% → no change
+        assert self._score(-0.5) == self._base()
+
+    def test_underperform_applies_penalty(self):
+        # delta < -1% → RS_DELTA_1D_PENALTY
+        assert self._score(-2.0) == self._base() - config.RS_DELTA_1D_PENALTY
+
+    def test_none_delta_no_change(self):
+        assert self._score(None) == self._base()
+
+    def test_ignored_for_medium_tier(self):
+        base_med = self._score(None, tier="medium")
+        assert self._score(5.0, tier="medium") == base_med
+
+    def test_ignored_for_long_tier(self):
+        base_long = self._score(None, tier="long")
+        assert self._score(5.0, tier="long") == base_long
+
+    def test_score_bounded_by_momentum_weight(self):
+        assert self._score(10.0) <= config.MOMENTUM_WEIGHT
+
+    def test_score_non_negative(self):
+        assert self._score(-10.0) >= 0
+
+
+# ---------------------------------------------------------------------------
 # RS scoring component — Swing momentum score
 # ---------------------------------------------------------------------------
 

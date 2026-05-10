@@ -4,8 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Active Plan
 
-Signal quality improvements (Phases 5–9): RS gate, delivery z-score, consolidation breakout, swing S/R, futures premium.
-Plan: `/Users/divyashree.agrawal/.claude/plans/can-we-implement-above-golden-bonbon.md`
+~~Signal quality improvements (Phases 5–9)~~ — **All complete.** ~~RS gate~~ ✓5, ~~delivery z-score~~ ✓6, ~~consolidation breakout~~ ✓7, ~~swing pivot S/R~~ ✓8, ~~futures premium~~ ✓9.
 
 ---
 
@@ -74,10 +73,12 @@ No automated test suite exists. Validation is done via the CLI commands above (e
 - `analyze_stock` uses `_best_tier_signal` unless `--exact-days` — matches scan logic exactly
 - Dynamic targets/stop-losses calculated from ATR × market-cap-based multipliers
 - Pure scoring functions in `scoring.py` (stateless); orchestration in `screener.py`
-- RS gate: stock must outperform Nifty (>+2% for BUY, >0% for WATCH in sideways/bear) — timezone-normalized before comparison
+- RS gate (Phase 5 ✓): stock must outperform Nifty (>+2% for BUY, >0% for WATCH in sideways/bear) — timezone-normalized before comparison
+- RS delta 1d (BTST short tier only): `stock_change_1d - nifty_change_1d` scored as momentum bonus (+2/+1/-1 pts); differentiates alpha from beta riding
 - Earnings penalty: −10 confidence if earnings within `hold_gate + 2` days; force HOLD if earnings inside holding window
-- Delivery z-score (Phase 6): z-score of delivery % vs per-stock 60d rolling baseline
-- Futures premium (Phase 9, BTST only): front-month futures premium over spot
+- Delivery z-score (Phase 6 ✓): z-score of delivery % vs per-stock 60d rolling baseline
+- Consolidation breakout (Phase 7 ✓): ATR 10d avg < 0.7× ATR 20d avg = consolidation; close > 10d range high = breakout; +3 pts momentum bonus (BTST + swing)
+- Futures premium (Phase 9 ✓, BTST only): front-month futures premium over spot
 
 **Smart-tiers by mode:**
 - btst: `[1, 3, 5]`

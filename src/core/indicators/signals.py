@@ -25,6 +25,19 @@ def calculate_close_position(df: pd.DataFrame) -> float:
     return (latest["Close"] - latest["Low"]) / day_range
 
 
+def _empty_risk_metrics() -> dict:
+    return {
+        "target_pct": 2.0,
+        "stop_loss_pct": 1.5,
+        "entry": 0,
+        "target_price": 0,
+        "stop_loss_price": 0,
+        "atr": 0,
+        "daily_move_pct": 0,
+        "risk_reward": 1.33,
+    }
+
+
 def get_dynamic_target(
     historical_df: pd.DataFrame,
     holding_days: int = 1,
@@ -36,21 +49,13 @@ def get_dynamic_target(
     atr_stop_loss_multiplier: float = 1.5,
     max_stop_loss_large_cap: float = 3.0,
     max_stop_loss_midsmall_cap: float = 5.0,
+    support_level: float | None = None,
 ) -> dict:
     """Calculate dynamic target and stop loss based on stock's own ATR."""
     # Drop NaN rows from tail (e.g. weekend/holiday partial candles from yfinance)
     historical_df = historical_df.dropna(subset=["Close", "Low", "High"])
     if historical_df.empty or len(historical_df) < atr_period + 1:
-        return {
-            "target_pct": 2.0,
-            "stop_loss_pct": 1.5,
-            "entry": 0,
-            "target_price": 0,
-            "stop_loss_price": 0,
-            "atr": 0,
-            "daily_move_pct": 0,
-            "risk_reward": 1.33,
-        }
+        return _empty_risk_metrics()
 
     atr_series = calculate_atr(
         historical_df["High"],
@@ -62,16 +67,7 @@ def get_dynamic_target(
     current_price = historical_df["Close"].iloc[-1]
 
     if pd.isna(current_price) or current_price == 0:
-        return {
-            "target_pct": 2.0,
-            "stop_loss_pct": 1.5,
-            "entry": 0,
-            "target_price": 0,
-            "stop_loss_price": 0,
-            "atr": 0,
-            "daily_move_pct": 0,
-            "risk_reward": 1.33,
-        }
+        return _empty_risk_metrics()
 
     if atr is None or pd.isna(atr) or atr == 0:
         logger.debug(f"ATR unavailable, using 1.5% fallback")
@@ -130,16 +126,39 @@ def get_dynamic_target(
         target_pct = daily_move_pct * holding_days * multiplier_per_day
         target_pct = min(target_pct, max_target)
         raw_stop_loss_pct = (atr * atr_stop_loss_multiplier / current_price) * 100
-        # Floor: SL must be at least 0.8× ATR — never tighter than daily noise
-        sl_floor = daily_move_pct * 0.8
+        # Floor: SL must be at least 1× ATR — never tighter than daily noise.
+        # 0.8× was too loose: when ATR×1.5 > cap (2.5%), cap won and SL < 1×ATR.
+        sl_floor = daily_move_pct * 1.0
         if market_cap_category == "large_cap":
-            stop_loss_pct = max(min(raw_stop_loss_pct, max_stop_loss_large_cap), sl_floor)
+            atr_cap = max_stop_loss_large_cap
         else:
-            stop_loss_pct = max(min(raw_stop_loss_pct, max_stop_loss_midsmall_cap), sl_floor)
+            atr_cap = max_stop_loss_midsmall_cap
+        stop_loss_pct = max(min(raw_stop_loss_pct, atr_cap), sl_floor)
+
+        # Support-anchored SL: when swing support is below entry, place SL just
+        # below it. This avoids tight caps causing SL < 1×ATR (H2 root cause).
+        # Only applies when support gives a wider (safer) SL, up to cap×multiplier.
+        if support_level is not None and 0 < support_level < current_price:
+            try:
+                import config as _cfg
+                _buf = _cfg.SUPPORT_SL_BUFFER_PCT
+                _max_mult = _cfg.SUPPORT_SL_MAX_MULTIPLIER
+            except (ImportError, AttributeError):
+                _buf = 0.3
+                _max_mult = 1.5
+            support_sl_pct = (current_price - support_level) / current_price * 100 + _buf
+            hard_ceiling = atr_cap * _max_mult
+            if stop_loss_pct < support_sl_pct <= hard_ceiling:
+                stop_loss_pct = support_sl_pct
+
         # Minimum R:R guard — target must be at least 1.3× the SL.
         # Prevents scenarios where the SL floor pushes SL above the ATR-based target.
         if target_pct < stop_loss_pct * 1.3:
             target_pct = min(stop_loss_pct * 1.3, max_target)
+        # If max_target cap is tighter than SL (mismatched caps), the trade has no
+        # viable R:R — signal is invalid. Return None-equivalent so caller skips it.
+        if target_pct <= stop_loss_pct:
+            return None
 
     entry = current_price
     target_price = entry * (1 + target_pct / 100)

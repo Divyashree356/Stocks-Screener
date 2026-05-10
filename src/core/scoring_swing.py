@@ -293,8 +293,14 @@ def calculate_swing_technical_score(
     # --- ADX gate: choppy market = no swing signals ---
     _adx_raw = indicators_data.get('ADX')
     adx = None if (_adx_raw is None or pd.isna(_adx_raw)) else float(_adx_raw)
-    if adx is not None and adx < 20:
-        return 0
+    if adx is not None:
+        if adx < 20:
+            return 0  # binary gate — swing needs confirmed trend
+        if df is not None and "ADX" in df.columns and len(df) >= 6:
+            adx_5ago = float(df["ADX"].iloc[-6])
+            if adx_5ago < 20 and (adx - adx_5ago) > 2:
+                # ADX just crossed 20 — trend freshly confirmed, sweet spot swing entry
+                score += 3
 
     return max(0, min(score, config.SWING_TECHNICAL_WEIGHT))
 

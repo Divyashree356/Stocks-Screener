@@ -25,6 +25,9 @@ def regime(days: int):
     color = {"BULL": "green", "SIDEWAYS": "yellow", "BEAR": "red"}.get(regime_name, "dim")
 
     console.print(f"\n[bold {color}]Market Regime: {regime_name}[/bold {color}]")
+    if r.get("is_stale"):
+        stale_min = r.get("stale_seconds", 0) // 60
+        console.print(f"  [bold yellow]⚠ Stale data — yfinance unavailable, last fetch {stale_min}m ago[/bold yellow]")
     console.print(f"  Nifty 50 : ₹{r.get('nifty_price', 0):,.2f}")
     console.print(f"  EMA 50   : ₹{r.get('ema_50', 0):,.2f}")
     console.print(f"  EMA 200  : ₹{r.get('ema_200', 0):,.2f}")
@@ -53,6 +56,7 @@ def regime(days: int):
 
 @cli.command()
 @click.option("--index", "-i", default="nifty50", help="Index to backtest: nifty50, nifty100, niftybank, or 'all'")
+@click.option("--indices", default=None, help="Comma-separated indices, e.g. nifty50,niftybank — runs each sequentially")
 @click.option("--period", "-p", default="6mo", help="Historical period: 6mo, 1y, 2y, 3y (min 6mo)")
 @click.option("--holding-days", "-d", default="1", help="Comma separated e.g. 1,3,5 — each value 1-30")
 @click.option("--min-confidence", "-c", default=60, help="Minimum confidence threshold")
@@ -61,14 +65,15 @@ def regime(days: int):
 @click.option("--run-id", default=None, help="Run ID for --report (default: latest)")
 @click.option("--compare-weights", "compare_weights", is_flag=True,
               help="Run twice — current weights (35/28/25/12) vs old (25/25/25/25) — and show side-by-side comparison.")
-@click.option("--mode", "-m", default="btst", type=click.Choice(["btst", "swing", "long"]),
-              help="Scoring mode: btst (1-5d), swing (7-15d), long (20-30d). Default: btst")
-def backtest(index: str, period: str, holding_days: str, min_confidence: int,
+@click.option("--mode", "-m", default="btst", type=click.Choice(["btst", "swing", "long", "auto"]),
+              help="Scoring mode: btst (1-5d), swing (7-15d), long (20-30d), auto (all tiers). Default: btst")
+def backtest(index: str, indices: str, period: str, holding_days: str, min_confidence: int,
              show_report: bool, show_history: bool, run_id: str, compare_weights: bool, mode: str):
     """Run backtesting on historical data.
 
     Examples:
       btst backtest -i nifty50 -p 1y -d 1,3,5
+      btst backtest --indices nifty50,niftybank --period 6mo
       btst backtest --compare-weights -i nifty50 -p 6mo
       btst backtest --report
       btst backtest --report --run-id <uuid>
@@ -124,6 +129,8 @@ def backtest(index: str, period: str, holding_days: str, min_confidence: int,
             holding_days = "7,10,15"
         elif mode == "long":
             holding_days = "20,25,30"
+        elif mode == "auto":
+            holding_days = "1,3,5,7,10,15,20,25,30"
     try:
         holding_days_list = [int(d.strip()) for d in holding_days.split(",")]
     except ValueError:
@@ -140,11 +147,20 @@ def backtest(index: str, period: str, holding_days: str, min_confidence: int,
         return
 
     client = StockClient()
-    if index != "all" and index not in client.get_available_indices():
-        console.print(f"[red]Invalid index: {index}. Use 'all' or one of: {', '.join(client.get_available_indices())}[/red]")
-        return
+    available = client.get_available_indices()
 
-    index_display = index.upper() if index != "all" else "All Indices"
+    # Resolve index list — --indices takes priority over --index
+    if indices:
+        index_list = [i.strip() for i in indices.split(",")]
+        invalid = [i for i in index_list if i not in available]
+        if invalid:
+            console.print(f"[red]Invalid indices: {', '.join(invalid)}. Available: {', '.join(available)}[/red]")
+            return
+    else:
+        if index != "all" and index not in available:
+            console.print(f"[red]Invalid index: {index}. Use 'all' or one of: {', '.join(available)}[/red]")
+            return
+        index_list = available if index == "all" else [index]
 
     # ── Compare weights mode ──────────────────────────────────────────────────
     if compare_weights:
@@ -152,17 +168,28 @@ def backtest(index: str, period: str, holding_days: str, min_confidence: int,
         console.print("[dim]Scoring now uses live scoring.py functions (config weights only). Per-run weight overrides were removed.[/dim]")
         return
 
-    # ── Normal run ────────────────────────────────────────────────────────────
-    console.print(f"\n[bold]Starting backtest:[/bold] {index_display} | {period} | Mode: {mode} | Holding: {', '.join(map(str, holding_days_list))} days")
-    console.print(f"[dim]Minimum confidence: {min_confidence}[/dim]")
-    console.print("[yellow]This may take 3-5 minutes for large indices...[/yellow]\n")
+    # ── Run backtest for each index ───────────────────────────────────────────
+    run_ids = []
+    for idx in index_list:
+        console.print(f"\n[bold]Starting backtest:[/bold] {idx.upper()} | {period} | Mode: {mode} | Holding: {', '.join(map(str, holding_days_list))} days")
+        console.print(f"[dim]Minimum confidence: {min_confidence}[/dim]")
+        if len(index_list) > 1:
+            console.print(f"[dim]({index_list.index(idx) + 1}/{len(index_list)})[/dim]")
+        console.print("[yellow]This may take 3-5 minutes...[/yellow]\n")
+        try:
+            runner = BacktestRunner(idx, period, holding_days_list, min_confidence, mode=mode)
+            run = runner.run()
+            run_ids.append(run.id)
+            if len(index_list) == 1:
+                _display_backtest_report(run.id)
+        except Exception as e:
+            console.print(f"[red]Backtest failed for {idx}: {e}[/red]")
 
-    try:
-        runner = BacktestRunner(index, period, holding_days_list, min_confidence, mode=mode)
-        run = runner.run()
-        _display_backtest_report(run.id)
-    except Exception as e:
-        console.print(f"[red]Backtest failed: {e}[/red]")
+    if len(run_ids) > 1:
+        console.print(f"\n[green]✓ Completed {len(run_ids)}/{len(index_list)} indices.[/green]")
+        console.print(f"[dim]Run IDs: {', '.join(r[:8] for r in run_ids)}[/dim]")
+        console.print(f"[dim]To analyze: btst hypothesis --run-ids {','.join(run_ids)}[/dim]")
+        _display_backtest_report(run_ids[-1])
 
 
 def _display_backtest_report(run_id: str, show_holding_breakdown: bool = False):

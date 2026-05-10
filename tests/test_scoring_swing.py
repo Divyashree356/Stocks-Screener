@@ -300,6 +300,68 @@ class TestSwingTechnicalScore:
         s_already = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df_already)
         assert s_cross >= s_already
 
+    def test_adx_slope_crossing_20_adds_bonus(self):
+        """ADX crossed 20 in last 5 days → +3 bonus vs ADX already above 20."""
+        def make_df_with_adx(adx_values):
+            closes = [100.0] * len(adx_values)
+            df = make_df(closes)
+            df["ADX"] = adx_values
+            return df
+
+        # ADX was 15 five days ago, now 22 — delta=7 > 2, crossed 20
+        adx_cross = [15.0] * 10
+        adx_cross[-1] = 22.0
+        df_cross = make_df_with_adx(adx_cross)
+        ind_cross = make_indicators({"ADX": 22.0, "RSI": 55.0, "EMA_20": None, "SMA_50": None})
+
+        # ADX already above 20 for all 10 days — no crossing bonus
+        adx_flat = [25.0] * 10
+        df_flat = make_df_with_adx(adx_flat)
+        ind_flat = make_indicators({"ADX": 25.0, "RSI": 55.0, "EMA_20": None, "SMA_50": None})
+
+        s_cross = calculate_swing_technical_score(ind_cross, 95.0, 110.0, period_rsi=55.0, df=df_cross)
+        s_flat  = calculate_swing_technical_score(ind_flat,  95.0, 110.0, period_rsi=55.0, df=df_flat)
+        assert s_cross == s_flat + 3
+
+    def test_adx_slope_bonus_not_applied_when_already_above_20(self):
+        """ADX been above 20 the whole time → no bonus even if still rising."""
+        def make_df_with_adx(adx_values):
+            closes = [100.0] * len(adx_values)
+            df = make_df(closes)
+            df["ADX"] = adx_values
+            return df
+
+        # ADX was 22 five days ago, now 28 — rising but already above 20
+        adx_vals = [22.0] * 10
+        adx_vals[-1] = 28.0
+        df = make_df_with_adx(adx_vals)
+        ind_now = make_indicators({"ADX": 28.0, "RSI": 55.0, "EMA_20": None, "SMA_50": None})
+
+        # ADX flat at 28 (no slope at all)
+        adx_flat = [28.0] * 10
+        df_flat  = make_df_with_adx(adx_flat)
+        ind_flat = make_indicators({"ADX": 28.0, "RSI": 55.0, "EMA_20": None, "SMA_50": None})
+
+        s_rising = calculate_swing_technical_score(ind_now,  95.0, 110.0, period_rsi=55.0, df=df)
+        s_flat   = calculate_swing_technical_score(ind_flat, 95.0, 110.0, period_rsi=55.0, df=df_flat)
+        assert s_rising == s_flat  # no bonus — was already above 20
+
+    def test_adx_slope_bonus_capped_at_swing_technical_weight(self):
+        """Bonus must not push score above SWING_TECHNICAL_WEIGHT."""
+        def make_df_with_adx(adx_values):
+            closes = [100.0] * len(adx_values)
+            df = make_df(closes)
+            df["ADX"] = adx_values
+            return df
+
+        adx_cross = [15.0] * 10
+        adx_cross[-1] = 22.0
+        df = make_df_with_adx(adx_cross)
+        # Ideal conditions → high base score; bonus must not breach cap
+        ind = make_indicators({"ADX": 22.0, "EMA_20": 99.5, "SMA_50": 95.0, "Close": 100.0})
+        score = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df)
+        assert score <= config.SWING_TECHNICAL_WEIGHT
+
     def test_score_capped_at_swing_technical_weight(self):
         # Ideal conditions: RSI 45, pullback to EMA20, MACD positive, ADX 28
         ind = make_indicators({"ADX": 28.0, "EMA_20": 99.5, "SMA_50": 95.0,

@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import date, datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 from statistics import mean
 
 import yfinance as yf
@@ -29,6 +29,7 @@ import config
 # Theoretical max confidence in backtest — delivery always 0 so volume max = spike+accum only.
 # spike(VOLUME_WEIGHT//2) + accum(10) + momentum(MOMENTUM_WEIGHT) + technical(TECHNICAL_WEIGHT) + pattern(PATTERN_WEIGHT)
 # = 17 + 10 + 25 + 28 + 12 = 92  (live max = 100 with delivery)
+# ADX uses linear penalty (not binary gate) so technical_score is always 0-28; denominator is always achievable.
 _BACKTEST_MAX_SCORE = (config.VOLUME_WEIGHT // 2) + 10 + config.MOMENTUM_WEIGHT + config.TECHNICAL_WEIGHT + config.PATTERN_WEIGHT
 
 # Long mode: fundamentals unavailable historically → max = V + M + T only (no fundamentals 30pts)
@@ -36,6 +37,14 @@ _LONG_BACKTEST_MAX_SCORE = config.LONG_VOLUME_WEIGHT + config.LONG_MOMENTUM_WEIG
 
 # Nifty 50 ticker for regime detection from historical data
 NIFTY_TICKER = "^NSEI"
+
+
+def _mcap_category(mcap: Optional[float]) -> str:
+    if mcap is None or mcap >= 2e12:
+        return "large_cap"
+    if mcap >= 20e9:
+        return "mid_cap"
+    return "small_cap"
 
 
 class BacktestRunner:
@@ -65,9 +74,12 @@ class BacktestRunner:
         self.mode = mode
 
         self.db = DatabaseManager()
+        self.db.initialize()
         self.all_signals: List[BacktestSignal] = []
         self.all_data: Optional[pd.DataFrame] = None
         self.symbols: List[str] = []
+        self._market_caps: Dict[str, Optional[float]] = {}
+        self._current_prices: Dict[str, Optional[float]] = {}  # for historical mcap scaling
     
     def run(self) -> BacktestRun:
         """Execute backtest and return results."""
@@ -112,8 +124,9 @@ class BacktestRunner:
                 total=100
             )
             self._fetch_historical_data()
+            self._fetch_market_caps()
             progress.update(task_data, completed=100)
-            
+
             # Step 3: Get trading days
             trading_days = self._get_trading_days()
             
@@ -165,6 +178,23 @@ class BacktestRunner:
             fetcher = IndexFetcher()
             self.symbols = fetcher.get_index_symbols(self.index_name)
     
+    def _fetch_market_caps(self) -> None:
+        """Fetch current market caps and prices for all symbols (once per run).
+
+        Historical mcap is approximated as: current_mcap × (historical_price / current_price).
+        Shares outstanding changes slowly (<10% over 3y for most NSE stocks) so price
+        ratio captures the dominant source of mcap change between signal date and today.
+        """
+        tickers = yf.Tickers(" ".join(self.symbols))
+        for sym in self.symbols:
+            try:
+                fi = tickers.tickers[sym].fast_info
+                self._market_caps[sym] = fi.market_cap
+                self._current_prices[sym] = fi.last_price
+            except Exception:
+                self._market_caps[sym] = None
+                self._current_prices[sym] = None
+
     def _fetch_historical_data(self) -> None:
         """Fetch full OHLCV history for all symbols."""
         # Calculate extended period for indicators (add 30 days buffer)
@@ -274,23 +304,26 @@ class BacktestRunner:
             signal = self._generate_signal_from_data(symbol, day, latest, prev, df, nifty_regime)
             
             # Apply regime-based confidence adjustment (same logic as live screener)
-            # Filter both bear and unknown regimes (insufficient history)
             # Mirror live screener regime rules:
-            # sideways → block entirely (live scan returns early with no signals)
-            # bear/unknown → raise threshold (effectively filters most signals)
-            if nifty_regime == "sideways":
-                continue
+            # sideways → raise threshold by REGIME_SIDEWAYS_ADJUSTMENT (not block — live scan doesn't block)
+            # bear/unknown → raise threshold by REGIME_BEAR_ADJUSTMENT
             effective_threshold = self.min_confidence
-            if nifty_regime in ["bear", "unknown"]:
+            if nifty_regime == "sideways":
+                effective_threshold = self.min_confidence + config.REGIME_SIDEWAYS_ADJUSTMENT
+            elif nifty_regime in ["bear", "unknown"]:
                 effective_threshold = self.min_confidence + config.REGIME_BEAR_ADJUSTMENT
                 if nifty_regime == "unknown":
                     logger.debug(f"Day {day}: insufficient history for regime — treating as bear")
 
             if signal and signal.confidence_score >= effective_threshold:
-                # Record signal for each holding period
-                for hd in self.holding_days:
-                    signal_copy = self._copy_signal_for_holding_days(signal, hd)
-                    self.all_signals.append(signal_copy)
+                if self.mode == "auto":
+                    # Auto mode already picked the best tier — save as-is, no copies
+                    self.all_signals.append(signal)
+                else:
+                    # Non-auto: copy signal for each requested holding period
+                    for hd in self.holding_days:
+                        signal_copy = self._copy_signal_for_holding_days(signal, hd)
+                        self.all_signals.append(signal_copy)
     
     def _calculate_historical_regime(self, nifty_slice: pd.DataFrame) -> str:
         """
@@ -339,15 +372,29 @@ class BacktestRunner:
         latest: pd.Series,
         prev: pd.Series,
         df: pd.DataFrame,
-        market_regime: str = "unknown"
+        market_regime: str = "unknown",
+        _mode: Optional[str] = None,
+        _holding_days: Optional[List[int]] = None,
     ) -> Optional[BacktestSignal]:
         """Generate signal from historical data using the same scoring functions as the live screener.
 
         Delivery % is always None in backtesting (no historical NSE data), so the raw
         confidence sum peaks at _BACKTEST_MAX_SCORE (92) instead of 100. We normalise
         to 0-100 so the threshold comparison is on the same scale as the live screener.
+
+        _mode/_holding_days: override self.mode/self.holding_days without mutation (thread-safe).
         """
-        primary_hd = max(self.holding_days)
+        assert df.index[-1].date() <= signal_date, (
+            f"Look-ahead bias: df ends at {df.index[-1].date()}, signal_date={signal_date}"
+        )
+
+        mode = _mode if _mode is not None else self.mode
+        holding_days = _holding_days if _holding_days is not None else self.holding_days
+
+        if mode == "auto":
+            return self._generate_best_tier_signal(symbol, signal_date, latest, prev, df, market_regime)
+
+        primary_hd = max(holding_days)
         tier = holding_tier(primary_hd)
 
         prev_close = float(prev['Close'])
@@ -377,13 +424,13 @@ class BacktestRunner:
             volume_spike=float(vol_spike_raw) if vol_spike_raw is not None and not pd.isna(vol_spike_raw) else None,
         )
 
-        support, resistance = indicators.calculate_support_resistance(df)
+        support, resistance = indicators.calculate_swing_support_resistance(df)
 
         rsi_period = 14 if tier == "short" else (21 if tier == "medium" else 28)
         close = df['Close']
         period_rsi = calculate_period_rsi(close, rsi_period) if len(close) >= rsi_period + 5 else None
 
-        if self.mode == "swing":
+        if mode == "swing":
             from src.core.scoring_swing import (
                 calculate_swing_volume_score,
                 calculate_swing_momentum_score,
@@ -399,7 +446,7 @@ class BacktestRunner:
             raw_confidence = volume_score + momentum_score + technical_score + pattern_score
             # No normalisation — swing max = 100 even without delivery
             confidence = min(raw_confidence, 100)
-        elif self.mode == "long":
+        elif mode == "long":
             from src.core.scoring_long import (
                 calculate_long_volume_score,
                 calculate_long_momentum_score,
@@ -423,7 +470,7 @@ class BacktestRunner:
             momentum_score = calculate_momentum_score(stock, latest, df, tier)
 
             # === 3. Technical (RSI, MACD, BB, S/R, VWAP, ADX gate) ===
-            technical_score = calculate_technical_score(latest, support, resistance, tier, period_rsi, df=df)
+            technical_score = calculate_technical_score(latest, support, resistance, tier, period_rsi, df=df, regime=market_regime)
 
             # === 4. Pattern (close position + trend alignment + candlestick bonus) ===
             pattern_score, _close_pos, _pattern = calculate_pattern_score(
@@ -438,7 +485,17 @@ class BacktestRunner:
         if confidence < self.min_confidence:
             return None
 
-        # Calculate risk metrics
+        # Calculate risk metrics — scale market cap to signal date using price ratio
+        # (shares outstanding changes slowly; price ratio captures most of the mcap change)
+        current_mcap = self._market_caps.get(symbol)
+        current_px = self._current_prices.get(symbol)
+        historical_px = float(df["Close"].iloc[-1]) if not df.empty else None
+        if current_mcap and current_px and historical_px and current_px > 0:
+            mcap_cat = _mcap_category(current_mcap * (historical_px / current_px))
+        else:
+            mcap_cat = _mcap_category(current_mcap)
+        _sl_large = config.MAX_STOP_LOSS_LARGE_CAP_LONG if tier == "long" else config.MAX_STOP_LOSS_LARGE_CAP
+        _sl_midsmall = config.MAX_STOP_LOSS_MIDSMALL_CAP_LONG if tier == "long" else config.MAX_STOP_LOSS_MIDSMALL_CAP
         risk_metrics = indicators.get_dynamic_target(
             historical_df=df,
             holding_days=primary_hd,
@@ -447,15 +504,24 @@ class BacktestRunner:
             max_target_large_cap=config.MAX_TARGET_LARGE_CAP,
             max_target_midsmall_cap=config.MAX_TARGET_MIDSMALL_CAP,
             atr_stop_loss_multiplier=config.ATR_STOP_LOSS_MULTIPLIER,
-            max_stop_loss_large_cap=config.MAX_STOP_LOSS_LARGE_CAP,
-            max_stop_loss_midsmall_cap=config.MAX_STOP_LOSS_MIDSMALL_CAP,
+            max_stop_loss_large_cap=_sl_large,
+            max_stop_loss_midsmall_cap=_sl_midsmall,
+            market_cap_category=mcap_cat,
+            support_level=round(float(support), 2) if support else None,
         )
+        if risk_metrics is None:
+            return None
 
         entry = current_price
         raw_target = risk_metrics.get('target_price')
         raw_sl = risk_metrics.get('stop_loss_price')
         target = float(raw_target) if raw_target is not None and pd.notna(raw_target) else entry * 1.04
         stop_loss = float(raw_sl) if raw_sl is not None and pd.notna(raw_sl) else entry * 0.98
+
+        _adx_raw = latest.get('ADX')
+        adx_at_signal = round(float(_adx_raw), 1) if _adx_raw is not None and not pd.isna(_adx_raw) else None
+        _atr_raw = latest.get('ATR')
+        atr_pct_at_signal = round(float(_atr_raw) / entry * 100, 3) if _atr_raw is not None and not pd.isna(_atr_raw) and entry > 0 else None
 
         return BacktestSignal(
             id=str(uuid.uuid4()),
@@ -469,12 +535,41 @@ class BacktestRunner:
             momentum_score=momentum_score,
             pattern_score=pattern_score,
             market_regime=market_regime,
-            market_cap_category="large_cap",
+            market_cap_category=mcap_cat,
             entry_price=entry,
             target_price=target,
-            stop_loss=stop_loss
+            stop_loss=stop_loss,
+            adx_at_signal=adx_at_signal,
+            atr_pct_at_signal=atr_pct_at_signal,
         )
     
+    def _generate_best_tier_signal(
+        self,
+        symbol: str,
+        signal_date: date,
+        latest: pd.Series,
+        prev: pd.Series,
+        df: pd.DataFrame,
+        market_regime: str = "unknown",
+    ) -> Optional[BacktestSignal]:
+        """Auto mode: score each tier independently, return highest-confidence signal."""
+        _AUTO_TIERS = [1, 3, 5, 7, 10, 15, 20, 25, 30]
+        _TIER_MODE = {
+            1: "btst", 3: "btst", 5: "btst",
+            7: "swing", 10: "swing", 15: "swing",
+            20: "long", 25: "long", 30: "long",
+        }
+        best: Optional[BacktestSignal] = None
+        for hd in _AUTO_TIERS:
+            sig = self._generate_signal_from_data(
+                symbol, signal_date, latest, prev, df, market_regime,
+                _mode=_TIER_MODE[hd],
+                _holding_days=[hd],
+            )
+            if sig is not None and (best is None or sig.confidence_score > best.confidence_score):
+                best = sig
+        return best
+
     def _copy_signal_for_holding_days(self, signal: BacktestSignal, hd: int) -> BacktestSignal:
         """Create a copy of signal with specific holding days."""
         return BacktestSignal(
@@ -492,7 +587,9 @@ class BacktestRunner:
             market_cap_category=signal.market_cap_category,
             entry_price=signal.entry_price,
             target_price=signal.target_price,
-            stop_loss=signal.stop_loss
+            stop_loss=signal.stop_loss,
+            adx_at_signal=signal.adx_at_signal,
+            atr_pct_at_signal=signal.atr_pct_at_signal,
         )
     
     def _resolve_outcomes(
@@ -700,7 +797,7 @@ class BacktestRunner:
                 run.avg_loss_pct = mean(losses_pct)
         
         # Calculate risk/reward ratio
-        if run.avg_loss_pct != 0:
+        if run.avg_return_pct is not None and run.avg_loss_pct not in (None, 0):
             run.risk_reward_ratio = abs(run.avg_return_pct / run.avg_loss_pct)
         
         # Find best holding period by win rate

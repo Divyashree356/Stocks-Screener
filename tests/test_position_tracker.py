@@ -1,5 +1,6 @@
 """Unit tests for trailing stop, pyramid, and lifecycle paths in PositionTracker._refresh_single."""
 
+import pytest
 from datetime import date, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -285,3 +286,119 @@ class TestUpdateTrailingStops:
         unchanged = [r for r in results if r.get("status") == "unchanged"]
         assert len(unchanged) == 1
         assert pos.trailing_stop_price == 108.0
+
+
+# ---------------------------------------------------------------------------
+# TestRecordAverage — averaging-down updates fields correctly
+# ---------------------------------------------------------------------------
+
+class TestRecordAverage:
+    def _tracker_with_pos(self, entry=100.0, shares=10, peak_return_pct=5.0):
+        from src.trading.position_tracker import PositionTracker
+        tracker = PositionTracker.__new__(PositionTracker)
+        tracker.portfolio_name = "test"
+        pos = _make_position(entry=entry)
+        pos.shares = shares
+        pos.peak_return_pct = peak_return_pct
+        pos.position_value = round(entry * shares, 2)
+        tracker.positions = [pos]
+        return tracker, pos
+
+    def test_peak_return_resets_to_zero(self):
+        tracker, _ = self._tracker_with_pos(peak_return_pct=5.0)
+        with patch.object(tracker, "_save"):
+            result = tracker.record_average("TEST.NS", 95.0, 5)
+        assert result.peak_return_pct == 0.0
+
+    def test_new_entry_price_weighted_average(self):
+        tracker, _ = self._tracker_with_pos(entry=100.0, shares=10)
+        with patch.object(tracker, "_save"):
+            result = tracker.record_average("TEST.NS", 90.0, 10)
+        expected = (10 * 100.0 + 10 * 90.0) / 20  # = 95.0
+        assert result.entry_price == pytest.approx(expected, abs=0.01)
+
+    def test_shares_updated(self):
+        tracker, _ = self._tracker_with_pos(shares=10)
+        with patch.object(tracker, "_save"):
+            result = tracker.record_average("TEST.NS", 95.0, 5)
+        assert result.shares == 15
+
+    def test_avg_count_increments(self):
+        tracker, _ = self._tracker_with_pos()
+        with patch.object(tracker, "_save"):
+            result = tracker.record_average("TEST.NS", 95.0, 5)
+        assert result.avg_count == 1
+
+    def test_avg_history_appended(self):
+        tracker, _ = self._tracker_with_pos()
+        with patch.object(tracker, "_save"):
+            result = tracker.record_average("TEST.NS", 95.0, 5)
+        assert len(result.avg_history) == 1
+        assert result.avg_history[0]["price"] == 95.0
+        assert result.avg_history[0]["shares"] == 5
+
+    def test_position_value_updated(self):
+        tracker, _ = self._tracker_with_pos(entry=100.0, shares=10)
+        with patch.object(tracker, "_save"):
+            result = tracker.record_average("TEST.NS", 90.0, 10)
+        assert result.position_value == pytest.approx(95.0 * 20, abs=0.1)
+
+    def test_returns_none_for_missing_symbol(self):
+        tracker, _ = self._tracker_with_pos()
+        with patch.object(tracker, "_save"):
+            result = tracker.record_average("MISSING.NS", 95.0, 5)
+        assert result is None
+
+
+# ---------------------------------------------------------------------------
+# TestRecentlyStopped — SL cooldown detection
+# ---------------------------------------------------------------------------
+
+class TestRecentlyStopped:
+    def _tracker_with_closed(self, exit_reason, exit_price, hard_stop, days_ago=1):
+        from src.trading.position_tracker import PositionTracker
+        tracker = PositionTracker.__new__(PositionTracker)
+        tracker.portfolio_name = "test"
+        pos = _make_position()
+        pos.status = "closed"
+        pos.exit_date = date.today() - timedelta(days=days_ago)
+        pos.exit_price = exit_price
+        pos.hard_stop_price = hard_stop
+        pos.exit_reason = exit_reason
+        pos.final_pnl_pct = (exit_price - ENTRY) / ENTRY * 100
+        tracker.positions = [pos]
+        return tracker
+
+    def test_detects_sl_by_reason_keyword(self):
+        tracker = self._tracker_with_closed("stop_loss", exit_price=96.0, hard_stop=95.0)
+        stopped = tracker.get_recently_stopped_symbols(cooldown_days=5)
+        assert "TEST" in stopped
+
+    def test_detects_sl_by_price_proximity(self):
+        # reason = "manual" but exit at hard stop → SL hit
+        tracker = self._tracker_with_closed("manual", exit_price=95.5, hard_stop=95.0)
+        stopped = tracker.get_recently_stopped_symbols(cooldown_days=5, stop_tolerance=0.02)
+        assert "TEST" in stopped
+
+    def test_no_cooldown_for_profitable_close(self):
+        tracker = self._tracker_with_closed("target", exit_price=110.0, hard_stop=95.0)
+        stopped = tracker.get_recently_stopped_symbols(cooldown_days=5)
+        assert "TEST" not in stopped
+
+    def test_expired_cooldown_not_returned(self):
+        tracker = self._tracker_with_closed("stop_loss", exit_price=95.0, hard_stop=95.0, days_ago=6)
+        stopped = tracker.get_recently_stopped_symbols(cooldown_days=5)
+        assert "TEST" not in stopped
+
+    def test_trailing_stop_keyword_detected(self):
+        tracker = self._tracker_with_closed("trailing", exit_price=96.0, hard_stop=95.0)
+        stopped = tracker.get_recently_stopped_symbols(cooldown_days=5)
+        assert "TEST" in stopped
+
+    def test_empty_when_no_closed_positions(self):
+        from src.trading.position_tracker import PositionTracker
+        tracker = PositionTracker.__new__(PositionTracker)
+        tracker.portfolio_name = "test"
+        tracker.positions = [_make_position()]  # open only
+        stopped = tracker.get_recently_stopped_symbols(cooldown_days=5)
+        assert stopped == set()

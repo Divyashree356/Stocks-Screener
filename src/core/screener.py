@@ -91,7 +91,7 @@ class BTSTScreener:
         self.breadth_calculator = MarketBreadth()
         self.sector_strength = SectorStrength()
         # Track symbols where delivery % was unavailable (for CLI warnings)
-        self.delivery_unavailable_symbols: list[str] = []
+        self.delivery_unavailable_symbols: set[str] = set()
         # Store current market regime
         self.current_regime: dict = None
         # Mode-specific smart tiers (override class-level default)
@@ -139,10 +139,12 @@ class BTSTScreener:
         delivery_pct = self.delivery_fetcher.get_delivery_percent(symbol)
         earnings_date = self.client.fetch_earnings_date(symbol)
 
-        fundamentals_result = None
         if self.mode in ("long", "auto"):
             from src.analysis.fundamentals_fetcher import fetch_fundamentals
             fundamentals_result = fetch_fundamentals(symbol)
+        else:
+            from src.analysis.fundamentals_fetcher import load_from_cache_only
+            fundamentals_result = load_from_cache_only(symbol)
 
         if exact_days:
             return self._generate_signal_from_df(stock, history, self.holding_days, delivery_pct, earnings_date, fundamentals_result)
@@ -184,14 +186,18 @@ class BTSTScreener:
             delivery_pct = self.delivery_fetcher.get_delivery_percent(symbol)
         if not _earnings_prefetched:
             earnings_date = self.client.fetch_earnings_date(symbol)
-        if self.mode in ("long", "auto") and not _fundamentals_prefetched:
-            from src.analysis.fundamentals_fetcher import fetch_fundamentals
-            fundamentals_result = fetch_fundamentals(symbol)
+        if not _fundamentals_prefetched:
+            if self.mode in ("long", "auto"):
+                from src.analysis.fundamentals_fetcher import fetch_fundamentals
+                fundamentals_result = fetch_fundamentals(symbol)
+            else:
+                from src.analysis.fundamentals_fetcher import load_from_cache_only
+                fundamentals_result = load_from_cache_only(symbol)
 
         if delivery_pct is None:
             clean = symbol.replace(".NS", "").replace(".BO", "")
             if clean not in self.delivery_unavailable_symbols:
-                self.delivery_unavailable_symbols.append(clean)
+                self.delivery_unavailable_symbols.add(clean)
 
         if exact_days:
             return self._generate_signal_from_df(stock, df, holding_days, delivery_pct, earnings_date, fundamentals_result)
@@ -226,9 +232,27 @@ class BTSTScreener:
 
         allowed_tiers = [d for d in self._smart_tiers if d <= max_days]
 
+        # Compute indicators + S/R once — reused across all tier iterations
+        pre_df = indicators.calculate_all_indicators(df)
+        pre_support, pre_resistance = indicators.calculate_swing_support_resistance(pre_df)
+
+        # Pre-compute RSI for all three periods — avoids 9× EWM on same data in auto mode
+        close = pre_df["Close"]
+        _rsi_cache = {
+            p: (calculate_period_rsi(close, p) if len(close) >= p + 5 else None)
+            for p in (14, 21, 28)
+        }
+        _tier_rsi = {"short": _rsi_cache[14], "medium": _rsi_cache[21], "long": _rsi_cache[28]}
+
         candidates = []
         for days in allowed_tiers:
-            sig = self._generate_signal_from_df(stock, df, days, delivery_pct, earnings_date, fundamentals_result)
+            sig = self._generate_signal_from_df(
+                stock, df, days, delivery_pct, earnings_date, fundamentals_result,
+                precomputed_df=pre_df,
+                precomputed_support=pre_support,
+                precomputed_resistance=pre_resistance,
+                precomputed_rsi=_tier_rsi[holding_tier(days)],
+            )
             if sig is None:
                 continue
             # Filter: skip tiers where target is too small to be worth the trade
@@ -238,7 +262,16 @@ class BTSTScreener:
             candidates.append((sig, target_pct))
 
         if not candidates:
-            return self._generate_signal_from_df(stock, df, requested_days, delivery_pct, earnings_date, fundamentals_result)
+            # Clamp to nearest valid tier — requested_days may be outside this mode's tiers
+            # (e.g. btst mode + --holding-days 7 would use swing-tier days with btst weights)
+            clamped_days = min(allowed_tiers, key=lambda d: abs(d - requested_days)) if allowed_tiers else requested_days
+            return self._generate_signal_from_df(
+                stock, df, clamped_days, delivery_pct, earnings_date, fundamentals_result,
+                precomputed_df=pre_df,
+                precomputed_support=pre_support,
+                precomputed_resistance=pre_resistance,
+                precomputed_rsi=_tier_rsi[holding_tier(clamped_days)],
+            )
 
         def _score(item):
             sig, _ = item
@@ -281,17 +314,27 @@ class BTSTScreener:
         delivery_pct: Optional[float] = None,
         earnings_date: Optional[date] = None,
         fundamentals_result=None,
+        precomputed_df: Optional[pd.DataFrame] = None,
+        precomputed_support: Optional[float] = None,
+        precomputed_resistance: Optional[float] = None,
+        precomputed_rsi: Optional[float] = None,
     ) -> BTSTSignal:
         """Generate trading signal from a single DataFrame.
 
         All indicator calculations and scoring use this ONE DataFrame.
         No internal fetch calls.
+
+        Pass precomputed_df / precomputed_support / precomputed_resistance to skip
+        redundant recomputation when called in a tight loop (e.g. _best_tier_signal).
         """
         tier = holding_tier(holding_days)
         eff_mode = self._effective_mode(holding_days) if self.mode == "auto" else self.mode
 
-        # Calculate all indicators on the provided df
-        df = indicators.calculate_all_indicators(history_df)
+        # Reuse pre-computed indicators when available (avoids 9× redundant work in auto mode)
+        if precomputed_df is not None:
+            df = precomputed_df
+        else:
+            df = indicators.calculate_all_indicators(history_df)
 
         # Compute holding-period-appropriate RSI
         close = df['Close']
@@ -302,10 +345,15 @@ class BTSTScreener:
         else:
             rsi_period = 28
 
-        period_rsi = calculate_period_rsi(close, rsi_period) if len(close) >= rsi_period + 5 else None
+        period_rsi = precomputed_rsi if precomputed_rsi is not None else (
+            calculate_period_rsi(close, rsi_period) if len(close) >= rsi_period + 5 else None
+        )
 
         latest = df.iloc[-1]
-        support, resistance = indicators.calculate_swing_support_resistance(df)
+        if precomputed_support is not None:
+            support, resistance = precomputed_support, precomputed_resistance
+        else:
+            support, resistance = indicators.calculate_swing_support_resistance(df)
 
         # Market structure fields for LLM enrichment (ADX already computed by calculate_all_indicators)
         _adx_raw = df.iloc[-1].get('ADX')
@@ -334,6 +382,17 @@ class BTSTScreener:
                 rs_result = indicators.calculate_relative_strength(stock_tail, nifty_tail, period=rs_lookback)
                 if "error" not in rs_result:
                     rs_value = round(rs_result["stock_return_pct"] - rs_result["benchmark_return_pct"], 2)
+
+        # RS delta 1d: today's stock change minus today's Nifty change (BTST only)
+        rs_delta_1d = None
+        if nifty_history is not None and len(nifty_history) >= 2:
+            try:
+                nifty_chg_1d = (
+                    float(nifty_history['Close'].iloc[-1]) - float(nifty_history['Close'].iloc[-2])
+                ) / float(nifty_history['Close'].iloc[-2]) * 100
+                rs_delta_1d = round(stock.change_percent - nifty_chg_1d, 2)
+            except Exception:
+                pass
 
         confidence = 0
         reasoning = []
@@ -372,15 +431,15 @@ class BTSTScreener:
             if not delivery_available:
                 clean = stock.symbol.replace('.NS', '').replace('.BO', '')
                 if clean not in self.delivery_unavailable_symbols:
-                    self.delivery_unavailable_symbols.append(clean)
+                    self.delivery_unavailable_symbols.add(clean)
             # Compute separately for reasoning line below (swing volume fn uses same internally)
             accumulation_score = calculate_volume_accumulation_score(df, tier)
             confidence += volume_score
 
-            momentum_score = calculate_swing_momentum_score(stock, latest, df, rs_value=rs_value, consolidation_breakout=is_cb)
+            momentum_score = calculate_swing_momentum_score(stock, completed_row, df, rs_value=rs_value, consolidation_breakout=is_cb)
             confidence += momentum_score
 
-            technical_score = calculate_swing_technical_score(latest, support, resistance, period_rsi, df=df)
+            technical_score = calculate_swing_technical_score(completed_row, support, resistance, period_rsi, df=df)
             confidence += technical_score
 
             pattern_score, close_pos, detected_pattern = calculate_swing_pattern_score(
@@ -403,11 +462,11 @@ class BTSTScreener:
             if not delivery_available:
                 clean = stock.symbol.replace('.NS', '').replace('.BO', '')
                 if clean not in self.delivery_unavailable_symbols:
-                    self.delivery_unavailable_symbols.append(clean)
+                    self.delivery_unavailable_symbols.add(clean)
 
             volume_score = calculate_long_volume_score(stock, completed_row, df)
-            momentum_score = calculate_long_momentum_score(stock, latest, df, period_rsi, rs_value=rs_value)
-            technical_score = calculate_long_technical_score(latest, df)
+            momentum_score = calculate_long_momentum_score(stock, completed_row, df, period_rsi, rs_value=rs_value)
+            technical_score = calculate_long_technical_score(completed_row, df)
             fundamentals_score = calculate_long_fundamentals_score(fundamentals_result)
             pattern_score = 0   # replaced by fundamentals in long mode
             confidence += volume_score + momentum_score + technical_score + fundamentals_score
@@ -424,7 +483,7 @@ class BTSTScreener:
             if not delivery_available:
                 clean = stock.symbol.replace('.NS', '').replace('.BO', '')
                 if clean not in self.delivery_unavailable_symbols:
-                    self.delivery_unavailable_symbols.append(clean)
+                    self.delivery_unavailable_symbols.add(clean)
 
             accumulation_score = calculate_volume_accumulation_score(df, tier)
             volume_score = min(volume_spike_score + delivery_score + accumulation_score, config.VOLUME_WEIGHT)
@@ -432,11 +491,11 @@ class BTSTScreener:
 
             # 2. Price Momentum (0-MOMENTUM_WEIGHT points)
             futures_premium = self.futures_fetcher.get_futures_premium(stock.symbol)
-            momentum_score = calculate_momentum_score(stock, latest, df, tier, rs_value=rs_value, futures_premium=futures_premium, consolidation_breakout=is_cb)
+            momentum_score = calculate_momentum_score(stock, completed_row, df, tier, rs_value=rs_value, futures_premium=futures_premium, consolidation_breakout=is_cb, rs_delta_1d=rs_delta_1d)
             confidence += momentum_score
 
             # 3. Technical Indicators (0-TECHNICAL_WEIGHT points)
-            technical_score = calculate_technical_score(latest, support, resistance, tier, period_rsi, df=df)
+            technical_score = calculate_technical_score(completed_row, support, resistance, tier, period_rsi, df=df, regime=regime.get("regime", "unknown"))
             confidence += technical_score
 
             # 4. Pattern/Setup Score (0-PATTERN_WEIGHT points)
@@ -459,7 +518,10 @@ class BTSTScreener:
             atr_stop_loss_multiplier=config.ATR_STOP_LOSS_MULTIPLIER,
             max_stop_loss_large_cap=_sl_large,
             max_stop_loss_midsmall_cap=_sl_midsmall,
+            support_level=round(support, 2) if support else None,
         )
+        if risk_metrics is None:
+            return None
 
         entry = risk_metrics["entry"] or stock.current_price
         stop_loss = risk_metrics["stop_loss_price"] or entry * 0.98
@@ -544,7 +606,28 @@ class BTSTScreener:
         if is_cb:
             reasoning.append(f"Consolidation breakout: ATR compressed to {cb_compression_ratio:.0%} of 20d avg — quality squeeze breakout (+{config.CONSOLIDATION_BREAKOUT_BONUS}pts)")
 
-        # Determine signal type — confidence gate first, then R:R gate
+        # Weak fundamentals gap-down risk filter (btst/swing only — long uses full scorer)
+        if eff_mode in ("btst", "swing"):
+            if (fundamentals_result is not None
+                    and fundamentals_result.score is not None
+                    and fundamentals_result.score <= config.FUNDAMENTALS_WEAK_THRESHOLD):
+                confidence -= config.FUNDAMENTALS_WEAK_PENALTY
+                reasoning.append(
+                    f"Weak fundamentals ({fundamentals_result.score}/5: {fundamentals_result.detail}) — elevated gap-down risk (-{config.FUNDAMENTALS_WEAK_PENALTY}pts)"
+                )
+
+        # R:R penalty — poor risk/reward reduces confidence proportionally instead of
+        # hard-blocking the signal. Allows RS gate and other quality signals to compensate;
+        # genuinely bad setups still fall below threshold naturally.
+        # risk_reward=0 means risk=0 (stop at entry price) — get_dynamic_target returns None
+        # before reaching here when target<=SL, so rr=0 is not reachable in practice.
+        if risk_reward < config.MIN_RISK_REWARD:
+            rr_penalty = min(round((config.MIN_RISK_REWARD - risk_reward) * 10), 15)
+            if rr_penalty > 0:
+                confidence -= rr_penalty
+                reasoning.append(f"R:R {risk_reward:.2f} below {config.MIN_RISK_REWARD:.1f} — reduced confidence (-{rr_penalty}pts)")
+
+        # Determine signal type from updated confidence
         signal_type = self._determine_signal_type(confidence, stock, tier=tier, delivery_available=delivery_available, mode=eff_mode, rs_value=rs_value)
 
         # Force HOLD if earnings fall inside the holding window (done after signal_type
@@ -553,9 +636,6 @@ class BTSTScreener:
                 and 0 <= earnings_days_away <= min(holding_days, 7)
                 and signal_type in ("BUY", "WATCH")):
             signal_type = "HOLD"
-        if signal_type in ("BUY", "WATCH") and risk_reward < config.MIN_RISK_REWARD:
-            signal_type = "HOLD"
-            reasoning.append(f"R:R {risk_reward:.2f} below minimum {config.MIN_RISK_REWARD:.1f} — downgraded to HOLD")
 
         expected_exit = datetime.now() + timedelta(days=holding_days)
 
@@ -734,37 +814,34 @@ class BTSTScreener:
         #    All subsequent scans same day: instant DB read, no API calls.
         bulk_meta = self.client.fetch_meta_bulk(ns_symbols)
 
-        # 3. Parallel delivery fetch only (NSE, per-symbol IO — can't bulk this)
-        def _fetch_delivery(sym):
-            return sym, self.delivery_fetcher.get_delivery_percent(sym)
+        # 3. Parallel delivery + fundamentals fetch (merged into one executor)
+        # btst/swing: fundamentals are cache-only (no network) — quarterly data, 24h TTL sufficient
+        # long/auto: full fetch (needed for long scoring)
+        from src.analysis.fundamentals_fetcher import fetch_fundamentals, load_from_cache_only as _fund_from_cache
+
+        _full_fund_fetch = self.mode in ("long", "auto")
+
+        def _fetch_delivery_and_fund(sym):
+            clean = sym.replace(".NS", "").replace(".BO", "")
+            delivery = self.delivery_fetcher.get_delivery_percent(sym)
+            if _full_fund_fetch:
+                fund = fetch_fundamentals(clean)
+            else:
+                fund = _fund_from_cache(clean)  # cache-only, no network
+            return sym, delivery, fund
 
         delivery_map: dict = {}
-        with ThreadPoolExecutor(max_workers=10) as executor:
-            futures = {executor.submit(_fetch_delivery, sym): sym for sym in ns_symbols}
+        fundamentals_map: dict = {}
+        with ThreadPoolExecutor(max_workers=15) as executor:
+            futures = {executor.submit(_fetch_delivery_and_fund, sym): sym for sym in ns_symbols}
             for future in as_completed(futures):
                 try:
-                    sym, delivery = future.result()
+                    sym, delivery, fund = future.result()
                     delivery_map[sym] = delivery
-                except Exception as e:
-                    logger.warning(f"Delivery fetch error: {e}")
-
-        # 3b. Parallel fundamentals fetch for long/auto mode
-        fundamentals_map: dict = {}
-        if self.mode in ("long", "auto"):
-            from src.analysis.fundamentals_fetcher import fetch_fundamentals
-
-            def _fetch_fund(sym):
-                clean = sym.replace(".NS", "").replace(".BO", "")
-                return sym, fetch_fundamentals(clean)
-
-            with ThreadPoolExecutor(max_workers=10) as executor:
-                fund_futures = {executor.submit(_fetch_fund, sym): sym for sym in ns_symbols}
-                for future in as_completed(fund_futures):
-                    try:
-                        sym, fund = future.result()
+                    if fund is not None:
                         fundamentals_map[sym] = fund
-                    except Exception as e:
-                        logger.warning(f"Fundamentals fetch error: {e}")
+                except Exception as e:
+                    logger.warning(f"delivery/fund fetch error for {futures[future]}: {e}")
 
         # 4. Build Stock objects from OHLCV + cached meta (no per-symbol ticker.info call)
         metadata: dict = {}
@@ -796,7 +873,7 @@ class BTSTScreener:
             if delivery_pct is None:
                 clean = sym.replace(".NS", "").replace(".BO", "")
                 if clean not in self.delivery_unavailable_symbols:
-                    self.delivery_unavailable_symbols.append(clean)
+                    self.delivery_unavailable_symbols.add(clean)
 
             sig = self._best_tier_signal(stock, history, delivery_pct, earnings_date, self.holding_days, fundamentals_map.get(sym))
             if sig:

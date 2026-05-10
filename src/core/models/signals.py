@@ -189,6 +189,8 @@ class BacktestSignal(BaseModel):
     actual_return_pct: Optional[float] = Field(None, description="Actual return percentage")
     outcome: Optional[str] = Field(None, description="win, loss, or expired")
     days_to_exit: Optional[int] = Field(None, description="Days taken to exit")
+    adx_at_signal: Optional[float] = Field(None, description="ADX at signal time (14-period)")
+    atr_pct_at_signal: Optional[float] = Field(None, description="ATR as % of entry price at signal time")
 
     def __str__(self) -> str:
         return f"{self.symbol}: {self.outcome} ({self.actual_return_pct:+.2f}%)"
@@ -205,9 +207,9 @@ class BacktestRun(BaseModel):
     min_confidence: int = Field(..., description="Minimum confidence threshold used")
     total_signals: int = Field(default=0, description="Total signals generated")
     win_rate: float = Field(default=0.0, description="Percentage of winning trades")
-    avg_return_pct: float = Field(default=0.0, description="Average return across all trades")
-    avg_loss_pct: float = Field(default=0.0, description="Average loss on losing trades")
-    risk_reward_ratio: float = Field(default=0.0, description="Risk/Reward ratio")
+    avg_return_pct: Optional[float] = Field(default=None, description="Average return across all trades")
+    avg_loss_pct: Optional[float] = Field(default=None, description="Average loss on losing trades")
+    risk_reward_ratio: Optional[float] = Field(default=None, description="Risk/Reward ratio")
     best_holding_days: Optional[int] = Field(None, description="Optimal holding period found")
     notes: Optional[str] = Field(None, description="Additional notes")
 

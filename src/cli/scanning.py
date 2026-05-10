@@ -54,9 +54,10 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         else:
             min_confidence = config.MIN_CONFIDENCE_THRESHOLD
 
-    # holding_days default
+    # holding_days default — mode-aware so requested_days aligns with the mode's tiers
     if holding_days is None:
-        holding_days = config.DEFAULT_HOLDING_PERIOD
+        _mode_defaults = {"btst": 5, "swing": 10, "long": 25, "auto": 30}
+        holding_days = _mode_defaults.get(mode, config.DEFAULT_HOLDING_PERIOD)
     holding_days = max(1, min(holding_days, 30))
 
     # per-symbol holding days map (populated for watchlist mode)
@@ -328,9 +329,30 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         console.print(debug_table)
         console.print()
 
+    # Re-entry cooldown: suppress BUY for symbols stopped out in last N days
+    stopped_symbols: set = set()
+    suppressed_buys: list = []
+    try:
+        from src.trading.position_tracker import PositionTracker
+        tracker = PositionTracker(portfolio=portfolio or "paper")
+        stopped_symbols = tracker.get_recently_stopped_symbols(
+            cooldown_days=config.SL_REENTRY_COOLDOWN_DAYS,
+            stop_tolerance=config.SL_REENTRY_STOP_TOLERANCE,
+        )
+    except Exception:
+        pass  # position tracker unavailable — skip filter silently
+
     # Filter by effective confidence threshold (raw score, not percentile)
-    buy_signals   = [s for s in signals if s.signal_type == "BUY"   and s.confidence >= effective_threshold]
+    buy_signals   = []
     watch_signals = [s for s in signals if s.signal_type == "WATCH" and s.confidence >= min_confidence]
+    for s in signals:
+        if s.signal_type != "BUY" or s.confidence < effective_threshold:
+            continue
+        sym = s.symbol.replace(".NS", "").replace(".BO", "").upper()
+        if sym in stopped_symbols:
+            suppressed_buys.append(sym)
+        else:
+            buy_signals.append(s)
 
 
     if buy_signals:
@@ -456,6 +478,10 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
             unavail = ", ".join(s.replace(".NS", "") for s in screener.delivery_unavailable_symbols[:5])
             extra = f" (+{n_unavail - 5} more)" if n_unavail > 5 else ""
             console.print(f"[dim]ℹ Delivery data unavailable for: {unavail}{extra}[/dim]")
+
+    if suppressed_buys:
+        syms = ", ".join(suppressed_buys)
+        console.print(f"[dim]⛔ SL cooldown ({config.SL_REENTRY_COOLDOWN_DAYS}d): BUY suppressed for {syms}[/dim]")
 
     if not buy_signals and not watch_signals:
         if portfolio:
@@ -752,6 +778,8 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
         score_color = "green" if fund.score >= 4 else "yellow" if fund.score >= 2 else "red"
         score_str = f"[{score_color}]{fund.score}/5[/{score_color}]"
         console.print(f"\n[dim]Fundamentals ({fund.source}):[/dim]  " + "  ".join(parts) + f"  → {score_str}")
+        if fund.source == "yfinance":
+            console.print("[dim]  ⚠ D/E and ROE from yfinance — verify manually for Indian cos[/dim]")
 
     if run_explain and signal:
         from src.analysis.llm_explainer import explain as llm_explain
@@ -811,6 +839,24 @@ def stocks(index_name: str):
         table.add_row(str(i), symbol)
     
     console.print(table)
+
+@cli.command()
+@click.option("--run-id", default=None, help="Single backtest run ID (default: latest run)")
+@click.option("--run-ids", default=None, help="Comma-separated run IDs to combine (from btst backtest --indices)")
+@click.option("--latest", type=int, default=None, help="Use N most recent runs (e.g. --latest 2 after running 2 indices)")
+def hypothesis(run_id, run_ids, latest):
+    """Check algo weak-spot hypotheses against backtest data.
+
+    H1: Are ADX 20-25 signals (sideways-penalised) actually winning? → graduated ADX scoring worth it?
+    H2: Do losses cluster on tight stops (SL < 1× ATR)? → SL anchoring to support worth it?
+
+    Requires a recent backtest run with ADX/ATR data:
+      btst backtest --indices nifty50,niftybank --period 6mo
+      btst hypothesis --latest 2
+    """
+    from src.analysis.hypothesis_checker import run as run_hypothesis
+    run_hypothesis(run_id=run_id, run_ids=run_ids, latest=latest)
+
 
 @cli.command()
 @click.option("--index", "-i", default=None, help="NSE index (default: profile default_index)")

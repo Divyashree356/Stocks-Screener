@@ -65,7 +65,7 @@ CRITICAL RULES:
 - Use plain English — no jargon. Replace: "SR range" → "between support and resistance", "ATR" → "average daily move", "percentile" → "near its yearly high/low", "close-in-range" → "where price closed in the day"
 - If `earnings_days_away` is in payload and < holding_days: flag it in Blind Spots — earnings inside the hold window = gap risk
 - If `news` headlines are in payload: scan them for anything directly relevant to the trade thesis. If relevant, mention in Blind Spots. If none are relevant, ignore entirely — don't say "no relevant news"
-- 5 short sections, tight
+- 6 short sections, tight
 
 GOOD: "Momentum is running hot — outpacing Nifty by 7% in 10 sessions — but volume isn't confirming it. Delivery is below its own 60-day average, which means this move is retail-driven. Sector strength is carrying the stock, not accumulation. If the sector rotates, there's no institutional floor."
 
@@ -91,17 +91,28 @@ One sentence. What is this stock doing and why did the algo fire?
 - Position: where price sits in its range (use range_52w_pct and price_vs_sr_range_pct from payload)
 
 ## Trade Advisor
-3 specific action items. The algo decided the signal — your job is to advise HOW to act on it.
+3 specific action items. The algo already decided to signal — your only job is HOW to execute it. Never re-evaluate whether to take the trade. Never say "consider waiting" or "be cautious" without a concrete price or event tied to it.
 
 Cover exactly these three:
-1. **Entry**: full size now / wait for X confirmation / enter in two tranches — pick one and say why
-2. **Size**: normal / reduce (say by how much and why — e.g. tight ATR room, weak volume, near resistance)
-3. **Watch**: one specific condition to monitor after entry that would change the thesis
+1. **Entry**: enter now at market open / enter only if price opens above ₹X / split into two lots (first at open, second only if it holds above ₹Y by noon) — pick one, name the price or condition
+2. **Size**: full planned size / use 70% of planned size (not "reduce" — give a number and one concrete reason tied to this specific setup)
+3. **Watch**: "If [specific thing you can see on a chart or price feed] happens → [specific action]" — not "monitor for weakness"
+
+GOOD Trade Advisor example:
+- Entry: Enter at market open — momentum is running and waiting for a dip risks missing the move entirely.
+- Size: Use 70% of your planned amount — the stop is only ₹8 below entry, which is less than a typical daily swing for this stock. A normal intraday shake could stop you out before the trade even starts.
+- Watch: If price closes below ₹1,420 today → exit regardless of stop, the support level has failed.
+
+BAD Trade Advisor example:
+- Entry: Wait for confirmation before entering.
+- Size: Reduce position size due to market uncertainty.
+- Watch: Monitor for signs of weakness or change in momentum.
 
 Rules:
-- Be specific and actionable — "reduce size" is useless, "invest only 60% of what you planned — the stop loss is very close and one bad day could knock you out before the trade plays out" is useful
-- No jargon in Trade Advisor either — write for someone who understands trading but not algo terminology
-- Base advice on the tensions and context fields, not generic risk warnings
+- Never question the signal — no "however", no "be careful", no "consider waiting" without a specific trigger
+- Size must be a percentage or fraction, never just "reduce" or "normal"
+- Watch must follow exactly: "If [observable event at price ₹X or volume Y] → [action]"
+- No jargon — write for someone who trades but doesn't know algo terminology
 - Don't repeat what you said in earlier sections"""
 
 

@@ -46,6 +46,7 @@ def make_stock(change_pct=1.5, price=100.0, day_high=102.0, day_low=98.0,
     s.volume_spike   = volume_spike
     s.market_cap     = market_cap
     s.symbol         = "TEST.NS"
+    s.sector         = None
     return s
 
 

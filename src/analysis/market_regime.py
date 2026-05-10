@@ -8,75 +8,138 @@ import pandas as pd
 from src.core.indicators import calculate_ema, calculate_adx
 import config
 
+_DISK_CACHE_TTL = 5 * 60  # 5 minutes — cross-process consistency
+_DISK_CACHE_KEY = "regime:nifty"
+
+
+_DISK_STRIP_KEYS = {"is_stale", "stale_seconds", "_fetched_at"}
+
+
+def _regime_to_disk(result: dict) -> dict:
+    """Serialize regime result for JSON storage (converts DataFrame → lists)."""
+    hist = result.get("nifty_history")
+    if hist is not None and not hist.empty:
+        nifty_hist_data = {
+            "dates": [str(d.date()) for d in hist.index],
+            "closes": [float(c) for c in hist["Close"]],
+        }
+    else:
+        nifty_hist_data = None
+    return {
+        k: v for k, v in {**result, "nifty_history": nifty_hist_data}.items()
+        if k not in _DISK_STRIP_KEYS
+    }
+
+
+def _regime_from_disk(data: dict) -> dict:
+    """Deserialize regime result from JSON storage (converts lists → DataFrame)."""
+    hist_data = data.get("nifty_history")
+    if hist_data and hist_data.get("dates"):
+        nifty_history = pd.DataFrame(
+            {"Close": hist_data["closes"]},
+            index=pd.to_datetime(hist_data["dates"]),
+        )
+    else:
+        nifty_history = pd.DataFrame()
+    return {**data, "nifty_history": nifty_history}
+
 
 class RegimeDetector:
     """Detects current market regime (bull/sideways/bear) using Nifty 50."""
-    
+
     # In-memory cache
     _cache: Optional[dict] = None
     _cache_time: float = 0
-    
+    # Last successful regime — returned as fallback when fresh fetch fails
+    _last_known: Optional[dict] = None
+
     def get_regime(self) -> dict:
         """Get current market regime with caching.
-        
+
         Returns:
             dict with regime, nifty_price, ema_50, ema_200, adx,
             confidence_adjustment, and message.
         """
-        # Check cache
+        # 1. In-memory cache (same process, fast)
         cache_seconds = config.REGIME_CACHE_MINUTES * 60
-        if (RegimeDetector._cache is not None and 
+        if (RegimeDetector._cache is not None and
                 time.time() - RegimeDetector._cache_time < cache_seconds):
             return RegimeDetector._cache
-        
-        # Fetch and compute
+
+        # 2. Disk cache (cross-process, 5-min TTL)
+        try:
+            from src.storage.cache_store import cache_store
+            disk_data = cache_store.get(_DISK_CACHE_KEY, _DISK_CACHE_TTL)
+            if (disk_data is not None
+                    and disk_data.get("nifty_price", 0) > 1000
+                    and disk_data.get("regime") in ("bull", "sideways", "bear")):
+                result = {**_regime_from_disk(disk_data), "is_stale": False, "stale_seconds": 0}
+                RegimeDetector._cache = result
+                RegimeDetector._cache_time = time.time()
+                RegimeDetector._last_known = {**result, "_fetched_at": time.time()}
+                return result
+        except Exception:
+            pass
+
+        # 3. Fresh fetch
         result = self._detect()
-        
-        # Cache the result
+
         RegimeDetector._cache = result
         RegimeDetector._cache_time = time.time()
-        
+
         return result
-    
+
     def _detect(self) -> dict:
         """Fetch Nifty 50 data and classify regime."""
         try:
             ticker = yf.Ticker("^NSEI")
             df = ticker.history(period="1y", interval="1d")
 
-            if df.empty or len(df) < 200:
+            # Need at least EMA50 worth of candles; EMA200 is best-effort
+            if df.empty or len(df) < 50:
                 return self._unknown_regime()
 
-            # Calculate indicators
+            # Calculate indicators — EMA200 needs 200 candles; fall back to EMA50-only when short history
             ema_50 = calculate_ema(df['Close'], 50)
-            ema_200 = calculate_ema(df['Close'], 200)
+            ema_200 = calculate_ema(df['Close'], 200) if len(df) >= 200 else None
             adx_series = calculate_adx(df, period=14)
 
             current_price = float(df['Close'].dropna().iloc[-1])
             try:
                 live = ticker.fast_info.last_price
-                if live and live > 0:
+                # Sanity check: reject live price if >50% off OHLCV close (yfinance returns garbage for ^NSEI)
+                if live and live > 0 and abs(live - current_price) / current_price < 0.5:
                     current_price = float(live)
             except Exception:
                 pass
             ema_50_val = float(ema_50.iloc[-1])
-            ema_200_val = float(ema_200.iloc[-1])
+            ema_200_val = float(ema_200.iloc[-1]) if ema_200 is not None else None
             adx_val = float(adx_series.iloc[-1])
 
             # Classify regime
-            if current_price > ema_50_val and current_price > ema_200_val and adx_val > 25:
+            if ema_200_val is not None:
+                above_200 = current_price > ema_200_val
+                below_200 = current_price < ema_200_val
+            else:
+                above_200 = below_200 = None  # unknown — use EMA50 only
+
+            above_50 = current_price > ema_50_val
+
+            if above_50 and (above_200 is None or above_200) and adx_val > 25:
                 regime = "bull"
                 adjustment = 0
-                message = f"Strong uptrend — Nifty above EMA 50 & 200, ADX {adx_val:.1f} confirms trend strength"
-            elif current_price < ema_50_val and current_price < ema_200_val and adx_val > 25:
+                ema_note = "EMA 50 & 200" if ema_200_val else "EMA 50"
+                message = f"Strong uptrend — Nifty above {ema_note}, ADX {adx_val:.1f} confirms trend strength"
+            elif not above_50 and (below_200 is None or below_200) and adx_val > 25:
                 regime = "bear"
                 adjustment = config.REGIME_BEAR_ADJUSTMENT
-                message = f"Confirmed downtrend — Nifty below EMA 50 & 200, ADX {adx_val:.1f} confirms trend. Threshold raised by +{adjustment}"
+                ema_note = "EMA 50 & 200" if ema_200_val else "EMA 50"
+                message = f"Confirmed downtrend — Nifty below {ema_note}, ADX {adx_val:.1f}. Threshold raised by +{adjustment}"
             else:
                 regime = "sideways"
                 adjustment = config.REGIME_SIDEWAYS_ADJUSTMENT
                 if adx_val > 25:
-                    message = f"Transitional market — mixed EMA signals (price between EMA 50 & 200), ADX {adx_val:.1f}. Threshold raised by +{adjustment}"
+                    message = f"Transitional market — mixed EMA signals, ADX {adx_val:.1f}. Threshold raised by +{adjustment}"
                 else:
                     message = f"Range-bound market — weak trend (ADX {adx_val:.1f}). Threshold raised by +{adjustment}"
 
@@ -86,23 +149,43 @@ class RegimeDetector:
             pcr_adj = pcr_threshold_adjustment(pcr)
             adjustment += pcr_adj
 
-            return {
+            nifty_hist = df[["Close"]].tail(15)
+            if nifty_hist.index.tz is not None:
+                nifty_hist = nifty_hist.tz_localize(None)
+
+            result = {
                 "regime": regime,
                 "nifty_price": round(current_price, 2),
                 "ema_50": round(ema_50_val, 2),
-                "ema_200": round(ema_200_val, 2),
+                "ema_200": round(ema_200_val, 2) if ema_200_val is not None else None,
                 "adx": round(adx_val, 1),
                 "confidence_adjustment": adjustment,
                 "pcr": pcr,
                 "pcr_adjustment": pcr_adj,
                 "pcr_label": pcr_label(pcr),
                 "message": message,
-                "nifty_history": df[["Close"]].tail(15).tz_localize(None) if df.index.tz is not None else df[["Close"]].tail(15),
+                "nifty_history": nifty_hist,
+                "is_stale": False,
+                "stale_seconds": 0,
             }
+            RegimeDetector._last_known = {**result, "_fetched_at": time.time()}
+
+            # Save to disk for cross-process consistency
+            try:
+                from src.storage.cache_store import cache_store
+                cache_store.set(_DISK_CACHE_KEY, _regime_to_disk(result))
+            except Exception:
+                pass
+
+            return result
 
         except Exception:
+            # Fresh fetch failed — return last known regime (preserves nifty_history for RS gate)
+            if RegimeDetector._last_known is not None:
+                stale_seconds = int(time.time() - RegimeDetector._last_known.get("_fetched_at", time.time()))
+                return {**RegimeDetector._last_known, "is_stale": True, "stale_seconds": stale_seconds}
             return self._unknown_regime()
-    
+
     @staticmethod
     def _unknown_regime() -> dict:
         """Return fallback when regime detection fails."""
@@ -118,4 +201,6 @@ class RegimeDetector:
             "pcr_label": "unavailable",
             "message": "Market regime unavailable — using default thresholds",
             "nifty_history": pd.DataFrame(),
+            "is_stale": False,
+            "stale_seconds": 0,
         }

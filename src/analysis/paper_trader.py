@@ -360,6 +360,9 @@ class PaperTrader:
             max_stop_loss_large_cap=_sl_large,
             max_stop_loss_midsmall_cap=_sl_midsmall,
         )
+        if risk is None:
+            _reject("invalid_rr:target_lte_sl")
+            return None
         daily_move_pct = risk.get("daily_move_pct", 0) or 0
         if daily_move_pct > 0:
             if tier == "short":

@@ -9,6 +9,7 @@ Returns a 0–5 score based on:
 """
 
 import logging
+import time as _time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -17,13 +18,25 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 _SCREENER_BASE = "https://www.screener.in/company/{symbol}/"
+
 _CACHE_TTL_SECONDS = 24 * 3600
+_UNAVAILABLE_CACHE_TTL_SECONDS = 3600  # retry unavailable after 1h, not 24h
+
+
+def load_from_cache_only(symbol: str) -> Optional["FundamentalsResult"]:
+    """Return cached fundamentals without any network fetch. Returns None if not cached."""
+    return _load_from_cache(symbol)
 
 
 def _load_from_cache(symbol: str) -> Optional["FundamentalsResult"]:
     from src.storage.cache_store import cache_store
+    # Always fetch with max TTL; per-entry TTL stored in payload to handle unavailable differently
     data = cache_store.get(f"fundamentals:{symbol.upper()}", _CACHE_TTL_SECONDS)
     if data is None:
+        return None
+    # Respect per-entry TTL (unavailable = 1h, real data = 24h)
+    entry_ttl = data.get("_ttl", _CACHE_TTL_SECONDS)
+    if _time.time() - data.get("_cached_at", _time.time()) > entry_ttl:
         return None
     return FundamentalsResult(
         score=data.get("score"),
@@ -35,11 +48,14 @@ def _load_from_cache(symbol: str) -> Optional["FundamentalsResult"]:
 
 def _save_to_cache(symbol: str, result: "FundamentalsResult") -> None:
     from src.storage.cache_store import cache_store
+    ttl = _UNAVAILABLE_CACHE_TTL_SECONDS if result.source == "unavailable" else _CACHE_TTL_SECONDS
     cache_store.set(f"fundamentals:{symbol.upper()}", {
         "score": result.score,
         "detail": result.detail,
         "source": result.source,
         "metrics": result.metrics,
+        "_ttl": ttl,
+        "_cached_at": _time.time(),
     })
 
 
@@ -219,13 +235,127 @@ def _fetch_from_yfinance(symbol: str) -> Optional[FundamentalsResult]:
         return None
 
 
+_TT_BASE = "https://api.tickertape.in"
+_TT_HEADERS = {
+    "Accept": "application/json",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+}
+_tt_sid_cache: dict[str, Optional[str]] = {}  # NSE symbol → Tickertape SID
+
+
+def _fetch_from_tickertape(symbol: str) -> Optional[FundamentalsResult]:
+    """Fetch fundamentals from Tickertape JSON API. Returns None on any failure.
+
+    Makes 5 parallel requests. Falls back gracefully if any metric is missing.
+    SID resolution: tries symbol directly first (works for most NSE symbols).
+    """
+    try:
+        import requests
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        sid = _tt_sid_cache.get(symbol, symbol)  # optimistic: try symbol as SID
+
+        session = requests.Session()
+        session.headers.update(_TT_HEADERS)
+
+        def _get(path: str, params: dict = {}) -> Optional[dict]:
+            try:
+                r = session.get(f"{_TT_BASE}{path}", params=params, timeout=5)
+                return r.json() if r.status_code == 200 else None
+            except Exception:
+                return None
+
+        # 5 parallel requests
+        tasks = {
+            "peers":    (f"/stocks/peers/{sid}", {"tab": "valuation"}),
+            "bs":       (f"/stocks/financials/balancesheet/{sid}/annual/normal", {"count": 1}),
+            "growth":   (f"/stocks/financials/income/{sid}/annual/growth", {"count": 4}),
+            "margin":   (f"/stocks/financials/income/{sid}/annual/margin", {"count": 2}),
+            "income":   (f"/stocks/financials/income/{sid}/annual/normal", {"count": 1}),
+        }
+        results: dict[str, Optional[dict]] = {}
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            futs = {ex.submit(_get, path, params): key for key, (path, params) in tasks.items()}
+            for fut in as_completed(futs):
+                results[futs[fut]] = fut.result()
+
+        # PE — from peers valuation tab; find row where sid matches
+        pe: Optional[float] = None
+        peers_data = (results.get("peers") or {}).get("data", [])
+        for item in peers_data:
+            if (item.get("sid") or "").upper() == sid.upper():
+                raw = item.get("ttmPe")
+                pe = float(raw) if raw is not None else None
+                break
+
+        # D/E + equity — from balance sheet
+        de: Optional[float] = None
+        equity: Optional[float] = None
+        bs_rows = (results.get("bs") or {}).get("data", [])
+        if bs_rows:
+            de_raw = bs_rows[0].get("balTcso")
+            de = float(de_raw) if de_raw is not None else None
+            eq_raw = bs_rows[0].get("balTeq")
+            equity = float(eq_raw) if eq_raw is not None else None
+
+        # Revenue growth — second-to-last row = most recent complete year
+        rev_growth: Optional[float] = None
+        growth_rows = (results.get("growth") or {}).get("data", [])
+        if len(growth_rows) >= 2:
+            raw = growth_rows[-2].get("incTrev")
+            rev_growth = float(raw) if raw is not None else None
+        elif growth_rows:
+            raw = growth_rows[-1].get("incTrev")
+            rev_growth = float(raw) if raw is not None else None
+
+        # OPM — EBIT margin % from margin endpoint
+        profit_margin: Optional[float] = None
+        margin_rows = (results.get("margin") or {}).get("data", [])
+        if margin_rows:
+            raw = margin_rows[0].get("incEbi")
+            profit_margin = float(raw) if raw is not None else None
+
+        # ROE — net income / equity (both in Cr from normal income + balance sheet)
+        roe: Optional[float] = None
+        income_rows = (results.get("income") or {}).get("data", [])
+        if income_rows and equity and equity > 0:
+            ni_raw = income_rows[0].get("incNinc")
+            if ni_raw is not None:
+                roe = float(ni_raw) / equity  # already a ratio (Cr / Cr)
+
+        if all(v is None for v in [pe, de, rev_growth, profit_margin, roe]):
+            # Wrong SID or API schema changed — clear optimistic cache
+            _tt_sid_cache.pop(symbol, None)
+            return None
+
+        # Cache the working SID
+        _tt_sid_cache[symbol] = sid
+
+        # Tickertape gives percentages as absolute % (15.5 = 15.5%) — convert to decimal
+        profit_margin_dec = (profit_margin / 100) if profit_margin is not None else None
+        rev_growth_dec = (rev_growth / 100) if rev_growth is not None else None
+
+        score, detail = _score_metrics(pe, de, rev_growth_dec, profit_margin_dec, roe)
+        return FundamentalsResult(
+            score=score,
+            detail=detail,
+            source="tickertape",
+            metrics={"pe": pe, "de": de, "rev_growth": rev_growth,
+                     "profit_margin": profit_margin, "roe": round(roe * 100, 1) if roe else None},
+        )
+
+    except Exception as e:
+        logger.debug("tickertape fetch failed for %s: %s", symbol, e)
+        return None
+
+
 # Module-level failure counter to detect broad screener.in outage
 _screener_consecutive_failures = 0
 _SCREENER_OUTAGE_THRESHOLD = 3
 
 
 def fetch_fundamentals(symbol: str) -> FundamentalsResult:
-    """Fetch fundamentals for a symbol. Cache first, then Screener.in, then yfinance.
+    """Fetch fundamentals for a symbol. Cache → Screener.in → Tickertape → yfinance.
 
     Args:
         symbol: NSE symbol without .NS suffix (e.g. "TCS")
@@ -249,12 +379,18 @@ def fetch_fundamentals(symbol: str) -> FundamentalsResult:
 
     _screener_consecutive_failures += 1
 
+    tt_result = _fetch_from_tickertape(clean)
+    if tt_result is not None:
+        _save_to_cache(clean, tt_result)
+        return tt_result
+
     yf_result = _fetch_from_yfinance(clean)
     if yf_result is not None:
         _save_to_cache(clean, yf_result)
         return yf_result
 
     unavailable = FundamentalsResult(score=None, detail="N/A", source="unavailable", metrics={})
+    _save_to_cache(clean, unavailable)  # cache miss result to avoid re-fetching every scan
     return unavailable
 
 

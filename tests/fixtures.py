@@ -85,3 +85,92 @@ def breakout_df() -> pd.DataFrame:
         {"Open": opens, "High": highs, "Low": lows, "Close": closes, "Volume": volumes},
         index=idx,
     )
+
+
+def overbought_rsi_df() -> pd.DataFrame:
+    """90 rows strong uptrend: 3 up (+0.7%) / 1 tiny down (-0.05%) → RSI > 90.
+
+    avg_gain >> avg_loss forces Wilder's RSI well into overbought zone (>70).
+    Technical score should be penalised vs bullish_df (RSI 50-65 ideal).
+    """
+    rng = np.random.default_rng(46)
+    n = 90
+    idx = pd.date_range("2024-01-01", periods=n, freq="B")
+    pattern = ([True] * 3 + [False]) * (n // 4) + [True] * (n % 4)
+    changes = np.where(
+        pattern[:n],
+        rng.uniform(0.006, 0.008, n),    # +0.6–0.8% strong up days
+        -rng.uniform(0.0003, 0.0008, n), # -0.03–0.08% tiny pullbacks
+    )
+    closes = 100.0 * np.cumprod(1 + changes)
+    opens = closes * (1 - rng.uniform(0, 0.001, n))
+    highs = closes * (1 + rng.uniform(0.001, 0.003, n))
+    lows = closes * (1 - rng.uniform(0.0005, 0.002, n))
+    volumes = np.full(n, 1_000_000, dtype=float)
+    return pd.DataFrame(
+        {"Open": opens, "High": highs, "Low": lows, "Close": closes, "Volume": volumes},
+        index=idx,
+    )
+
+
+def tight_consolidation_breakout_df() -> pd.DataFrame:
+    """65 bars volatile (H-L ~4%) + 24 bars tight (H-L ~0.1%) + 1 breakout bar (+2%).
+
+    Designed to trigger detect_consolidation_breakout():
+    - atr_10d / atr_20d ≈ 0.60 (< 0.7 threshold)
+    - close[-1] > max(high[-11:-1]) by 2% (breakout above range)
+    """
+    rng = np.random.default_rng(47)
+    n = 90
+    volatile_n, quiet_n = 65, 24
+    idx = pd.date_range("2024-01-01", periods=n, freq="B")
+
+    changes = np.concatenate([
+        rng.uniform(-0.015, 0.020, volatile_n),  # volatile
+        rng.uniform(-0.001, 0.001, quiet_n),     # tight
+        [0.020],                                  # breakout bar
+    ])
+    closes = 100.0 * np.cumprod(1 + changes)
+
+    highs = closes.copy()
+    lows = closes.copy()
+    highs[:volatile_n] = closes[:volatile_n] * (1 + rng.uniform(0.015, 0.025, volatile_n))
+    lows[:volatile_n]  = closes[:volatile_n] * (1 - rng.uniform(0.015, 0.025, volatile_n))
+    highs[volatile_n:-1] = closes[volatile_n:-1] * (1 + rng.uniform(0.0005, 0.001, quiet_n))
+    lows[volatile_n:-1]  = closes[volatile_n:-1] * (1 - rng.uniform(0.0005, 0.001, quiet_n))
+    highs[-1] = closes[-1] * 1.010
+    lows[-1]  = closes[-1] * 0.990
+
+    opens = closes * (1 - rng.uniform(0, 0.002, n))
+    volumes = np.full(n, 800_000, dtype=float)
+    volumes[-1] = 3_200_000  # volume surge on breakout day
+    return pd.DataFrame(
+        {"Open": opens, "High": highs, "Low": lows, "Close": closes, "Volume": volumes},
+        index=idx,
+    )
+
+
+def bullish_year_df() -> pd.DataFrame:
+    """252 rows moderate uptrend — same staircase as bullish_df but full year.
+
+    Required for week_52_high/low tests (screener only populates when len(df) >= 252).
+    """
+    rng = np.random.default_rng(42)
+    n = 252
+    idx = pd.date_range("2024-01-01", periods=n, freq="B")
+    pattern = ([True] * 3 + [False] * 2) * (n // 5) + [True] * (n % 5)
+    changes = np.where(
+        pattern,
+        rng.uniform(0.003, 0.005, n),
+        -rng.uniform(0.002, 0.004, n),
+    )
+    closes = 100.0 * np.cumprod(1 + changes)
+    opens = closes * (1 - rng.uniform(0, 0.002, n))
+    highs = closes * (1 + rng.uniform(0.001, 0.004, n))
+    lows = closes * (1 - rng.uniform(0.001, 0.004, n))
+    volumes = np.full(n, 1_000_000, dtype=float)
+    volumes[np.array(pattern[:n], dtype=bool)] = 2_000_000
+    return pd.DataFrame(
+        {"Open": opens, "High": highs, "Low": lows, "Close": closes, "Volume": volumes},
+        index=idx,
+    )

@@ -1061,7 +1061,8 @@ def outcomes(portfolio: str, source: str):
 @click.option("--confidence", "-c", type=int, default=75, help="Signal confidence 0-100")
 @click.option('--portfolio', '-p', default='paper',
     help='Portfolio name (default: paper). Use "real" for actual trades.')
-def position_add(symbol: str, entry_price: float, shares: int, sl: float, target1: float, target2: float, confidence: int, portfolio: str):
+@click.option('--update', is_flag=True, default=False, help="Update shares on existing position (corrects wrong quantity)")
+def position_add(symbol: str, entry_price: float, shares: int, sl: float, target1: float, target2: float, confidence: int, portfolio: str, update: bool):
     """Add a new tracked position.
 
     Omit --price to use current market price.
@@ -1071,6 +1072,7 @@ def position_add(symbol: str, entry_price: float, shares: int, sl: float, target
       btst position-add RELIANCE --price 1395.50 --shares 10
       btst position-add HDFCBANK --price 1720 --shares 5 --sl 1680
       btst position-add TCS --price 3500 --shares 3 -c 85 --portfolio real
+      btst position-add VBL --shares 45 --update      # correct wrong quantity
     """
     import pandas as pd
     from datetime import date as date_type
@@ -1079,8 +1081,16 @@ def position_add(symbol: str, entry_price: float, shares: int, sl: float, target
     # Check if already tracking this symbol
     existing = tracker.get_position_by_symbol(symbol)
     if existing:
+        if update:
+            new_shares = shares if shares is not None else click.prompt("  New share count", type=int)
+            existing.shares = new_shares
+            existing.position_value = round(existing.entry_price * new_shares, 2)
+            tracker._save()
+            console.print(f"[green]Updated {symbol}: {new_shares} shares @ ₹{existing.entry_price:.2f} = ₹{existing.position_value:,.2f}[/green]")
+            return
         console.print(f"[yellow]Already tracking {symbol} (entry ₹{existing.entry_price:.2f}) in '{portfolio}' portfolio[/yellow]")
         console.print("[dim]Close it first with: btst position-close {symbol} --portfolio {portfolio}[/dim]".format(symbol=symbol, portfolio=portfolio))
+        console.print("[dim]Or fix wrong quantity with: btst position-add {symbol} --shares <N> --update[/dim]".format(symbol=symbol))
         return
 
     # Fetch current price if not provided
@@ -1174,7 +1184,6 @@ def position_add(symbol: str, entry_price: float, shares: int, sl: float, target
     console.print(f"   Hard SL:     ₹{pos.hard_stop_price:,.2f}")
     console.print(f"   Target 1:    ₹{pos.first_target_price:,.2f} (+4%)")
     console.print(f"   Target 2:    ₹{pos.second_target_price:,.2f} (+8%)")
-    console.print(f"\n[dim]View positions: python main.py positions --portfolio {portfolio}[/dim]".format(portfolio=portfolio))
 
 
 @cli.command(name="import-portfolio")

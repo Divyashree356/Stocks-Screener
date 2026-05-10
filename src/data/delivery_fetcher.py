@@ -1,11 +1,16 @@
 """Delivery percentage fetching from NSE."""
 
 import logging
+import time
 from typing import Optional
 
 import requests
 
 logger = logging.getLogger(__name__)
+
+_DELIVERY_CACHE_TTL = 5 * 60  # 5 minutes — matches OHLCV cache, ensures same data on consecutive scans
+_DELIVERY_NONE_TTL = 60        # 60 seconds — retry sooner after transient NSE outage
+_delivery_cache: dict[str, tuple[Optional[float], float]] = {}  # symbol → (value, fetched_at)
 
 
 class DeliveryFetcher:
@@ -43,13 +48,40 @@ class DeliveryFetcher:
         """Get delivery percentage for a symbol."""
         clean_symbol = self._strip_suffix(symbol)
 
-        # Try nsemine first
-        result = self._fetch_via_nsemine(clean_symbol)
-        if result is not None:
-            return result
+        # 1. In-memory cache (same process, no disk I/O)
+        cached = _delivery_cache.get(clean_symbol)
+        if cached is not None:
+            value, fetched_at = cached
+            ttl = _DELIVERY_NONE_TTL if value is None else _DELIVERY_CACHE_TTL
+            if time.time() - fetched_at < ttl:
+                return value
 
-        # Fallback to NSE API
-        return self._fetch_via_nse_api(clean_symbol)
+        # 2. Disk cache (cross-process, survives restart)
+        try:
+            from src.storage.cache_store import cache_store
+            disk = cache_store.get(f"delivery:{clean_symbol}", _DELIVERY_CACHE_TTL)
+            if disk is not None:
+                result = disk.get("value")  # may be None (cached miss)
+                _delivery_cache[clean_symbol] = (result, time.time())
+                return result
+        except Exception:
+            pass
+
+        # 3. Live fetch from NSE
+        result = self._fetch_via_nsemine(clean_symbol)
+        if result is None:
+            result = self._fetch_via_nse_api(clean_symbol)
+
+        # Cache in memory always; skip disk when None so next process retries immediately
+        _delivery_cache[clean_symbol] = (result, time.time())
+        if result is not None:
+            try:
+                from src.storage.cache_store import cache_store
+                cache_store.set(f"delivery:{clean_symbol}", {"value": result})
+            except Exception:
+                pass
+
+        return result
 
     def _fetch_via_nsemine(self, symbol: str) -> Optional[float]:
         """Try fetching via nsemine library."""

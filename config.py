@@ -45,6 +45,11 @@ MAX_STOP_LOSS_MIDSMALL_CAP_LONG = float(os.getenv("MAX_STOP_LOSS_MIDSMALL_CAP_LO
 # Minimum Risk:Reward ratio — BUY signals below this are downgraded to HOLD
 MIN_RISK_REWARD = float(os.getenv("MIN_RISK_REWARD", "1.8"))
 
+# Support-anchored SL (medium/long tier): place SL just below nearest swing support
+# instead of capping at MAX_STOP_LOSS_*. Only applies when support is within range.
+SUPPORT_SL_BUFFER_PCT = float(os.getenv("SUPPORT_SL_BUFFER_PCT", "0.3"))      # % gap below support level
+SUPPORT_SL_MAX_MULTIPLIER = float(os.getenv("SUPPORT_SL_MAX_MULTIPLIER", "1.5"))  # cap = ATR_cap × this
+
 # ATR Volatility Filter — confidence penalty for excessively volatile stocks
 # Thresholds are ATR as % of price (daily_move_pct). Tier-aware defaults:
 #   Short (BTST):  warn > 4%, heavy > 5%
@@ -124,6 +129,11 @@ RS_SCORE_T0                  = int(os.getenv("RS_SCORE_T0",  "2"))   # rs > 0% �
 RS_SCORE_NEG1                = int(os.getenv("RS_SCORE_NEG1", "-2")) # rs < -1% → -2 pts
 RS_SCORE_NEG2                = int(os.getenv("RS_SCORE_NEG2", "-3")) # rs < -2% → -3 pts
 
+# RS delta 1d — today's stock change minus today's Nifty change (BTST short tier only)
+RS_DELTA_1D_BONUS_HIGH       = int(os.getenv("RS_DELTA_1D_BONUS_HIGH", "2"))  # delta > +3% → +2 pts
+RS_DELTA_1D_BONUS_MID        = int(os.getenv("RS_DELTA_1D_BONUS_MID",  "1"))  # delta > +1% → +1 pt
+RS_DELTA_1D_PENALTY          = int(os.getenv("RS_DELTA_1D_PENALTY",    "1"))  # delta < -1% → -1 pt
+
 # Phase 7 — Consolidation Breakout
 CONSOLIDATION_BREAKOUT_BONUS  = int(os.getenv("CONSOLIDATION_BREAKOUT_BONUS", "3"))
 CONSOLIDATION_ATR_THRESHOLD   = float(os.getenv("CONSOLIDATION_ATR_THRESHOLD", "0.7"))
@@ -139,6 +149,14 @@ FUTURES_DISCOUNT_THRESHOLD    = float(os.getenv("FUTURES_DISCOUNT_THRESHOLD", "-
 FUTURES_PREMIUM_BONUS_HIGH    = int(os.getenv("FUTURES_PREMIUM_BONUS_HIGH", "3"))
 FUTURES_PREMIUM_BONUS_MID     = int(os.getenv("FUTURES_PREMIUM_BONUS_MID",  "1"))
 FUTURES_DISCOUNT_PENALTY      = int(os.getenv("FUTURES_DISCOUNT_PENALTY",   "3"))
+
+# Fundamentals weak-stock filter (btst/swing modes)
+FUNDAMENTALS_WEAK_THRESHOLD   = int(os.getenv("FUNDAMENTALS_WEAK_THRESHOLD", "1"))   # score ≤ 1/5 = weak
+FUNDAMENTALS_WEAK_PENALTY     = int(os.getenv("FUNDAMENTALS_WEAK_PENALTY",   "10"))  # confidence pts deducted
+
+# Re-entry cooldown after SL exit (live scan)
+SL_REENTRY_COOLDOWN_DAYS      = int(os.getenv("SL_REENTRY_COOLDOWN_DAYS", "5"))
+SL_REENTRY_STOP_TOLERANCE     = float(os.getenv("SL_REENTRY_STOP_TOLERANCE", "0.02"))  # exit within 2% of hard stop = SL hit
 
 # Phase 6 — Delivery Z-Score
 DELIVERY_ZSCORE_HIGH    = float(os.getenv("DELIVERY_ZSCORE_HIGH", "1.5"))   # z > 1.5 → max pts
