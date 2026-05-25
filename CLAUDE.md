@@ -67,7 +67,7 @@ No automated test suite exists. Validation is done via the CLI commands above (e
 - `BTSTScreener` — multi-mode scoring with mode-specific weights:
   - BTST: Volume 35% + Momentum 25% + Technical 28% + Pattern 12%
   - Swing: Volume 20% + Momentum 25% + Technical 40% + Pattern 15%
-  - Long: Volume 15% + Momentum 25% + Technical 35% + Fundamentals 25%
+  - Long: Volume 15% + Momentum 20% + Technical 35% + Fundamentals 30%
 - Market regime adjustment: bull (+0%), sideways (−10%), bear (−25%)
 - Smart-days dispatch: `_best_tier_signal` tries tier representatives and picks the highest-ranked signal; used by both `scan` and `analyze` (consistent behavior)
 - `analyze_stock` uses `_best_tier_signal` unless `--exact-days` — matches scan logic exactly

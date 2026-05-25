@@ -37,6 +37,10 @@ class BTSTSignal(BaseModel):
     holding_period_days: int = Field(default=1, description="Expected holding period in days")
     expected_exit_date: Optional[datetime] = Field(None, description="Suggested exit date")
 
+    # Volume sub-component scores (for accuracy tracker correlation)
+    volume_spike_score: int = Field(default=0, ge=0, le=100)
+    volume_accum_score: int = Field(default=0, ge=0, le=100)
+
     # Delivery % data
     delivery_percent: Optional[float] = Field(None, description="Raw delivery % value")
     delivery_score: int = Field(default=0, ge=0, le=17, description="Delivery % score (0 to VOLUME_WEIGHT//2 pts)")
@@ -76,6 +80,9 @@ class BTSTSignal(BaseModel):
     sector: Optional[str] = Field(None, description="Stock sector")
     atr_value: Optional[float] = Field(None, description="ATR in rupees (14-period)")
 
+    # Scan mode that generated this signal
+    mode: str = Field(default="btst", description="btst, swing, long, or auto")
+
     # Timestamp
     timestamp: datetime = Field(default_factory=datetime.now)
 
@@ -112,6 +119,12 @@ class SignalRecord(BaseModel):
     # Source: 'live' (real trade logged via position-add) or 'simulation' (paper trader replay)
     source: str = Field(default="live", description="live or simulation")
 
+    # Scan mode that generated this signal
+    mode: Optional[str] = Field(default=None, description="btst, swing, long, or auto")
+
+    # Fundamentals score at signal time (0-5 scale)
+    fundamentals_score: Optional[int] = Field(None, ge=0, le=5)
+
     # Outcome tracking
     status: str = Field(default="pending", description="pending, hit_target, hit_stoploss, expired")
     exit_price: Optional[float] = Field(None, description="Actual exit price")
@@ -136,28 +149,19 @@ class SignalRecord(BaseModel):
         remaining = self.holding_days - self.days_elapsed
         return max(0, remaining)
 
-    def update_outcome(self, current_price: float) -> None:
-        """Update signal outcome based on current price."""
-        # Check if target hit
-        if current_price >= self.target_price:
-            self.status = "hit_target"
-            self.exit_price = current_price
-            self.exit_date = date.today()
-            self.actual_return_pct = ((current_price - self.entry_price) / self.entry_price) * 100
-            self.outcome = "win" if self.actual_return_pct > 0 else "breakeven"
-        # Check if stop loss hit
-        elif current_price <= self.stop_loss:
-            self.status = "hit_stoploss"
-            self.exit_price = current_price
-            self.exit_date = date.today()
-            self.actual_return_pct = ((current_price - self.entry_price) / self.entry_price) * 100
+    def update_outcome(self, exit_price: float, exit_date: date, status: str) -> None:
+        """Record resolved outcome. Caller is responsible for determining exit_price/date/status from OHLC."""
+        self.status = status
+        self.exit_price = exit_price
+        self.exit_date = exit_date
+        self.resolution_date = date.today()
+        self.actual_return_pct = ((exit_price - self.entry_price) / self.entry_price) * 100
+
+        if status == "hit_target":
+            self.outcome = "win"
+        elif status == "hit_stoploss":
             self.outcome = "loss" if self.actual_return_pct < 0 else "breakeven"
-        # Check if expired (holding period exceeded)
-        elif self.days_elapsed >= self.holding_days:
-            self.status = "expired"
-            self.exit_price = current_price
-            self.exit_date = date.today()
-            self.actual_return_pct = ((current_price - self.entry_price) / self.entry_price) * 100
+        else:  # expired
             if self.actual_return_pct > 0.5:
                 self.outcome = "win"
             elif self.actual_return_pct < -0.5:
@@ -213,11 +217,16 @@ class BacktestRun(BaseModel):
     best_holding_days: Optional[int] = Field(None, description="Optimal holding period found")
     notes: Optional[str] = Field(None, description="Additional notes")
 
-    # New fields for variable exit timing stats
+    # Variable exit timing stats
     avg_days_to_exit_wins: float = Field(default=0.0, description="Average days to exit for wins")
     avg_days_to_exit_losses: float = Field(default=0.0, description="Average days to exit for losses")
     early_exits: int = Field(default=0, description="Count of exits within < 10 days")
     full_runs: int = Field(default=0, description="Count of exits >= 25 days (near max hold)")
+
+    # Benchmark comparison
+    nifty_return_pct: Optional[float] = Field(default=None, description="Nifty % return over backtest period")
+    alpha_pct: Optional[float] = Field(default=None, description="Mean trade return minus Nifty equivalent hold (per-trade excess return)")
+    sharpe_ratio: Optional[float] = Field(default=None, description="Annualized Sharpe ratio of trade returns")
 
     def __str__(self) -> str:
         return f"Backtest {self.id[:8]}: {self.index_name} ({self.period}) - Win Rate: {self.win_rate:.1f}%"

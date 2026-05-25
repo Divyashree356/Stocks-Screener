@@ -266,13 +266,13 @@ class TestADXSlopeSwingBonus:
         support = float(df["Close"].min()) * 0.95
         resistance = float(df["Close"].max()) * 1.05
 
-        score_with = calculate_swing_technical_score(row, support, resistance, period_rsi=50.0, df=df)
+        score_with = calculate_swing_technical_score(row, support, resistance, period_rsi=50.0, df=df).total
 
         # Now build df where ADX was already above 20 five bars ago (no crossing)
         adx_flat = [25.0] * 6
         df_flat = self._make_swing_df_with_adx(adx_flat)
         row_flat = df_flat.iloc[-1]
-        score_flat = calculate_swing_technical_score(row_flat, support, resistance, period_rsi=50.0, df=df_flat)
+        score_flat = calculate_swing_technical_score(row_flat, support, resistance, period_rsi=50.0, df=df_flat).total
 
         assert score_with > score_flat, (
             f"ADX crossing-20 bonus not applied: crossing={score_with}, flat={score_flat}"
@@ -283,7 +283,7 @@ class TestADXSlopeSwingBonus:
         adx_hist = [14.0] * 6
         df = self._make_swing_df_with_adx(adx_hist)
         row = df.iloc[-1]
-        score = calculate_swing_technical_score(row, 95.0, 115.0, period_rsi=50.0, df=df)
+        score = calculate_swing_technical_score(row, 95.0, 115.0, period_rsi=50.0, df=df).total
         assert score == 0, f"ADX < 20 gate failed: score={score}"
 
     def test_adx_flat_above_20_no_bonus(self):
@@ -293,12 +293,12 @@ class TestADXSlopeSwingBonus:
         row = df.iloc[-1]
 
         # Score without crossing
-        score = calculate_swing_technical_score(row, 95.0, 115.0, period_rsi=50.0, df=df)
+        score = calculate_swing_technical_score(row, 95.0, 115.0, period_rsi=50.0, df=df).total
 
         # Score with crossing (adx_5ago < 20)
         adx_crossing = [17.0, 19.0, 20.0, 22.0, 24.0, 25.0]
         df_cross = self._make_swing_df_with_adx(adx_crossing)
         row_cross = df_cross.iloc[-1]
-        score_cross = calculate_swing_technical_score(row_cross, 95.0, 115.0, period_rsi=50.0, df=df_cross)
+        score_cross = calculate_swing_technical_score(row_cross, 95.0, 115.0, period_rsi=50.0, df=df_cross).total
 
         assert score_cross >= score, "Crossing-20 should give >= score vs flat"

@@ -35,13 +35,28 @@ from ._helpers import _print_regime_header, _display_signals_table, _display_cap
 @click.option('--exact-days', 'exact_days', is_flag=True, help='Use exactly the specified holding days (disables smart-days)')
 @click.option('--top', 'top_n', default=5, type=int, help='Max results to show (default: 5)')
 @click.option('--portfolio', '-p', default=None, help='Scan all open positions in a portfolio (e.g. divyashree-zerodha)')
-@click.option('--mode', '-m', default='btst', type=click.Choice(['btst', 'swing', 'long', 'auto']), help='Scan mode: btst (1-5d), swing (7-15d), long (20-30d), auto (best tier across all)')
+@click.option('--mode', '-m', default=None, type=click.Choice(['btst', 'swing', 'long', 'auto']), help='Scan mode: btst (1-5d), swing (7-15d), long (20-30d), auto (best tier across all). Default: profile default_scan_mode.')
 @click.option('--debug', is_flag=True, help='Show all stocks with confidence + RS values before filtering')
-def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], file: Optional[str], use_watchlist: bool, list_name: Optional[str], min_confidence: Optional[int], holding_days: Optional[int], export: Optional[str], export_format: str, capital: Optional[float], fresh: bool, exact_days: bool, top_n: int, portfolio: Optional[str], mode: str, debug: bool):
+def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], file: Optional[str], use_watchlist: bool, list_name: Optional[str], min_confidence: Optional[int], holding_days: Optional[int], export: Optional[str], export_format: str, capital: Optional[float], fresh: bool, exact_days: bool, top_n: int, portfolio: Optional[str], mode: Optional[str], debug: bool):
     utils.print_banner()
+
+    # Resolve mode from profile if not explicitly set
+    if mode is None:
+        from src.storage.profile import UserProfile
+        mode = UserProfile().get_default_scan_mode()
+
+    # Refresh full-market delivery history (1 HTTP call/day; 90-day backfill on first ever run)
+    try:
+        from src.data.delivery_history import bulk_refresh_delivery
+        bulk_refresh_delivery()
+    except Exception:
+        pass
 
     # Get effective capital from flag or profile
     effective_capital = get_effective_capital(capital)
+
+    # Track whether user explicitly set --min-confidence
+    user_set_confidence = min_confidence is not None
 
     # Apply mode-appropriate default threshold when user didn't explicitly set one
     if min_confidence is None:
@@ -248,28 +263,83 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     bulk_history = fetcher.fetch_ohlcv_bulk(ns_symbols, period=bulk_period)
 
     # 2. Parallel: stock info + earnings + delivery per symbol
+    # Each op submitted as independent future rather than bundled serial calls.
+    # yfinance semaphore (10) prevents rate limiting; pool stays at 20 so
+    # NSE/fundamentals tasks aren't blocked by yfinance throttle.
+    import threading as _threading
+    _yf_sem = _threading.Semaphore(10)
+
     client = screener.client
     delivery_fetcher = screener.delivery_fetcher
 
-    def _fetch_meta(sym):
-        stock = client.fetch_stock(sym)
-        earnings = client.fetch_earnings_date(sym)
-        delivery = delivery_fetcher.get_delivery_percent(sym)
-        fundamentals = None
-        if mode in ("long", "auto"):
-            from src.analysis.fundamentals_fetcher import fetch_fundamentals
-            fundamentals = fetch_fundamentals(sym)
-        return sym, stock, earnings, delivery, fundamentals
+    def _fetch_stock(sym):
+        with _yf_sem:
+            meta = bulk_meta.get(sym)
+            if meta:  # non-empty dict = fetch_meta_bulk succeeded
+                r = client.fetch_stock_fast(sym, meta)
+            else:  # empty dict or missing = fetch failed, full fetch for correctness
+                r = client.fetch_stock(sym)
+        return sym, "stock", r
 
-    metadata = {}
-    with ThreadPoolExecutor(max_workers=10) as executor:
-        futures = {executor.submit(_fetch_meta, sym): sym for sym in ns_symbols}
+    def _fetch_earnings(sym):
+        with _yf_sem:
+            r = client.fetch_earnings_date(sym)
+        return sym, "earnings", r
+
+    def _fetch_delivery(sym):
+        return sym, "delivery", delivery_fetcher.get_delivery_percent(sym)
+
+    def _fetch_fundamentals(sym):
+        from src.analysis.fundamentals_fetcher import fetch_fundamentals
+        return sym, "fundamentals", fetch_fundamentals(sym)
+
+    # Bulk sector/industry from DB cache (daily TTL). Populates DB on first daily run
+    # via ticker.info (10 workers). All subsequent same-day scans: zero ticker.info calls.
+    bulk_meta = client.fetch_meta_bulk(ns_symbols)
+
+    meta_stock: dict = {}
+    meta_earnings: dict = {}
+    meta_delivery: dict = {}
+    meta_fundamentals: dict = {sym: None for sym in ns_symbols}
+
+    from src.market.market_hours import is_market_open_simple
+    _market_open = is_market_open_simple()
+
+    task_fns = [_fetch_stock, _fetch_earnings]
+    if _market_open:
+        task_fns.append(_fetch_delivery)
+    if mode in ("long", "auto"):
+        task_fns.append(_fetch_fundamentals)
+
+    with ThreadPoolExecutor(max_workers=20) as executor:
+        futures = {
+            executor.submit(fn, sym): (fn.__name__, sym)
+            for sym in ns_symbols
+            for fn in task_fns
+        }
         for future in as_completed(futures):
             try:
-                sym, stock, earnings, delivery, fundamentals = future.result()
-                metadata[sym] = (stock, earnings, delivery, fundamentals)
+                sym, kind, result = future.result()
+                if kind == "stock":
+                    meta_stock[sym] = result
+                elif kind == "earnings":
+                    meta_earnings[sym] = result
+                elif kind == "delivery":
+                    meta_delivery[sym] = result
+                elif kind == "fundamentals":
+                    meta_fundamentals[sym] = result
             except Exception:
                 pass
+
+    metadata = {
+        sym: (
+            meta_stock.get(sym),
+            meta_earnings.get(sym),
+            meta_delivery.get(sym),
+            meta_fundamentals.get(sym),
+        )
+        for sym in ns_symbols
+    }
 
     # 3. Score each symbol sequentially (CPU-bound, no IO)
     signals = []
@@ -309,8 +379,10 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     signals.sort(key=lambda x: getattr(x, "_pct_rank", x.confidence), reverse=True)
 
     # _determine_signal_type already applies regime-aware thresholds internally.
-    # CLI filter uses min_confidence only — no double-dip on regime adjustment.
-    effective_threshold = min_confidence
+    # Only re-filter on confidence when user explicitly passed --min-confidence;
+    # otherwise trust the internal gating — avoids double-dip that silently drops
+    # valid RS-gate signals (e.g. swing WATCH at 75 in sideways killed by default 80).
+    effective_threshold = min_confidence if user_set_confidence else 0
 
     # Debug mode: show all stocks with confidence + RS before filtering
     if debug and signals:
@@ -344,7 +416,8 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 
     # Filter by effective confidence threshold (raw score, not percentile)
     buy_signals   = []
-    watch_signals = [s for s in signals if s.signal_type == "WATCH" and s.confidence >= min_confidence]
+    watch_floor   = min_confidence if user_set_confidence else 0
+    watch_signals = [s for s in signals if s.signal_type == "WATCH" and s.confidence >= watch_floor]
     for s in signals:
         if s.signal_type != "BUY" or s.confidence < effective_threshold:
             continue
@@ -475,7 +548,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         n_unavail = len(screener.delivery_unavailable_symbols)
         n_total = len(symbol_list)
         if n_unavail < n_total / 2:
-            unavail = ", ".join(s.replace(".NS", "") for s in screener.delivery_unavailable_symbols[:5])
+            unavail = ", ".join(s.replace(".NS", "") for s in list(screener.delivery_unavailable_symbols)[:5])
             extra = f" (+{n_unavail - 5} more)" if n_unavail > 5 else ""
             console.print(f"[dim]ℹ Delivery data unavailable for: {unavail}{extra}[/dim]")
 
@@ -491,9 +564,9 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                 console.print(f"[dim]{losing_count} position(s) in loss — run [bold]btst avg-candidates --portfolio {portfolio}[/bold] for averaging advice.[/dim]")
         else:
             if regime_name in ("sideways", "bear", "unknown"):
-                console.print(f"\n[dim]No signals — RS gate: needs RS >+2% (BUY) or >0% (WATCH) + confidence ≥{config.RS_WATCH_CONFIDENCE_SIDEWAYS}.[/dim]")
+                console.print(f"\n[dim]No signals — RS gate: needs RS >+2% (BUY) or >0% (WATCH); min confidence: {min_confidence}.[/dim]")
             else:
-                console.print(f"\n[dim]No signals met threshold ({effective_threshold}).[/dim]")
+                console.print(f"\n[dim]No signals met threshold ({min_confidence}).[/dim]")
     
     # Export if requested
     if export:
@@ -506,13 +579,13 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 @cli.command()
 @click.argument('symbol')
 @click.option('--holding-days', '-d', default=None, type=int, help='Holding period in days (1-30)')
-@click.option('--mode', '-m', default='btst', type=click.Choice(['btst', 'swing', 'long', 'auto']), help='Mode: btst (1-5d), swing (7-15d), long (20-30d), auto (best tier)')
+@click.option('--mode', '-m', default=None, type=click.Choice(['btst', 'swing', 'long', 'auto']), help='Mode: btst (1-5d), swing (7-15d), long (20-30d), auto (best tier). Default: profile default_scan_mode.')
 @click.option('--debug-rsi', is_flag=True, help='Show RSI calculation debug info')
 @click.option('--fresh', is_flag=True, help='Force fresh data fetch — bypasses cache')
 @click.option('--exact-days', 'exact_days', is_flag=True, help='Use exactly the specified holding days (disables smart-days)')
 @click.option('--portfolio', '-p', default=None, help='Show portfolio context for this symbol (bought date, days held)')
 @click.option('--explain', 'run_explain', is_flag=True, help='Append LLM explanation after analysis')
-def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: bool, exact_days: bool, portfolio: str, run_explain: bool):
+def analyze(symbol: str, holding_days: int, mode: Optional[str], debug_rsi: bool, fresh: bool, exact_days: bool, portfolio: str, run_explain: bool):
     """Deep analysis of a single stock.
 
     Examples:
@@ -524,6 +597,17 @@ def analyze(symbol: str, holding_days: int, mode: str, debug_rsi: bool, fresh: b
     from src.data import StockDataFetcher, check_data_freshness
 
     utils.print_banner()
+
+    # Resolve mode from profile if not explicitly set
+    if mode is None:
+        from src.storage.profile import UserProfile
+        mode = UserProfile().get_default_scan_mode()
+
+    try:
+        from src.data.delivery_history import bulk_refresh_delivery
+        bulk_refresh_delivery()
+    except Exception:
+        pass
 
     symbol = utils.validate_symbol(symbol)
     days_explicitly_set = holding_days is not None
@@ -861,15 +945,15 @@ def hypothesis(run_id, run_ids, latest):
 @cli.command()
 @click.option("--index", "-i", default=None, help="NSE index (default: profile default_index)")
 @click.option("--indices", default=None, help="Comma-separated indices, e.g. nifty50,niftybank")
-@click.option("--period", default="6mo", type=click.Choice(["3mo", "6mo", "1y"]), show_default=True,
+@click.option("--period", default="6mo", type=click.Choice(["3mo", "6mo", "1y", "2y"]), show_default=True,
               help="Lookback period for simulation")
-@click.option("--holding-days", "-d", default=5, type=int, show_default=True,
-              help="Holding period per trade in days")
+@click.option("--holding-days", "-d", default=None, type=int,
+              help="Holding period per trade in days (default: 5 btst / 10 swing / 25 long)")
 @click.option("--capital", "-C", default=None, type=float, help="Virtual capital (default: profile capital)")
 @click.option("--max-positions", default=10, type=int, show_default=True,
               help="Max concurrent positions")
-@click.option("--min-confidence", default=75, type=int, show_default=True,
-              help="Minimum confidence to enter a trade")
+@click.option("--min-confidence", default=None, type=int,
+              help="Minimum confidence to enter a trade (default: mode-specific from config)")
 @click.option("--mode", "-m", default="btst", type=click.Choice(["btst", "swing", "long", "auto"]),
               show_default=True, help="Scoring mode: btst (1-5d), swing (7-15d), long (20-30d), auto (best tier)")
 @click.option("--skip-bootstrap", is_flag=True, default=False,
@@ -884,7 +968,9 @@ def hypothesis(run_id, run_ids, latest):
               help="Option A: relaxed extension thresholds (bear>=65, sideways>=60, bull>=58)")
 @click.option("--sl-grace-days", default=None, type=int,
               help="Days to ignore stop-loss after entry (default: 3). Higher = more breathing room.")
-def simulate(index, indices, period, holding_days, capital, max_positions, min_confidence, mode, skip_bootstrap, sideways_adj, bear_adj, adaptive_holding, lower_ext_gates, sl_grace_days):
+@click.option("--no-cache", "no_cache", is_flag=True, default=False,
+              help="Force re-fetch OHLCV and stock metadata (ignore 24h disk cache).")
+def simulate(index, indices, period, holding_days, capital, max_positions, min_confidence, mode, skip_bootstrap, sideways_adj, bear_adj, adaptive_holding, lower_ext_gates, sl_grace_days, no_cache):
     """Paper-trade last N months historically to generate outcome data for weight retuning.
 
     Downloads NSE bhavcopy (delivery %) once, then replays OHLCV day-by-day with your
@@ -932,14 +1018,21 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
         return
 
     # Date range
-    period_days = {"3mo": 91, "6mo": 182, "1y": 365}[period]
+    period_days = {"3mo": 91, "6mo": 182, "1y": 365, "2y": 730}[period]
     start_date = date.today() - timedelta(days=period_days)
     end_date = date.today() - timedelta(days=1)
 
-    # Default holding_days by mode if user didn't override (5 is btst default)
-    mode_default_hd = {"btst": 5, "swing": 10, "long": 25, "auto": 5}
-    if holding_days == 5 and mode != "btst":
-        holding_days = mode_default_hd[mode]
+    # Default holding_days by mode
+    if holding_days is None:
+        holding_days = {"btst": 5, "swing": 10, "long": 25, "auto": 5}.get(mode, 5)
+
+    # Default min_confidence by mode
+    if min_confidence is None:
+        min_confidence = {
+            "long": config.MIN_CONFIDENCE_LONG,
+            "swing": config.MIN_CONFIDENCE_SWING,
+            "auto": min(config.MIN_CONFIDENCE_SWING, config.MIN_CONFIDENCE_LONG, config.MIN_CONFIDENCE_THRESHOLD),
+        }.get(mode, config.MIN_CONFIDENCE_THRESHOLD)
 
     console.print(f"\n[bold]Paper Trading Simulation[/bold]")
     console.print(f"Indices: {', '.join(index_list)}  |  Symbols: {len(all_symbols)}  |  Period: {start_date} → {end_date}")
@@ -954,17 +1047,26 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
         console.print(f"[dim]Delivery data: {stored} rows stored.[/dim]\n")
 
     # Run simulation
-    trader = PaperTrader(mode=mode, max_positions=max_positions, min_confidence=min_confidence, sideways_adj=sideways_adj, bear_adj=bear_adj, adaptive_holding=adaptive_holding, lower_ext_gates=lower_ext_gates, sl_grace_days=sl_grace_days)
+    trader = PaperTrader(mode=mode, max_positions=max_positions, min_confidence=min_confidence, sideways_adj=sideways_adj, bear_adj=bear_adj, adaptive_holding=adaptive_holding, lower_ext_gates=lower_ext_gates, sl_grace_days=sl_grace_days, use_cache=not no_cache)
     result = trader.run(
         symbols=all_symbols,
         holding_days=holding_days,
         start_date=start_date,
         end_date=end_date,
         capital=effective_capital,
+        fetch_period=period,
     )
 
     if result.total_trades == 0:
         console.print("[yellow]No trades generated. Try lowering --min-confidence or changing --period.[/yellow]")
+        if result.rejections:
+            total_rejected = sum(result.rejections.values())
+            rej_table = Table(title=f"Signal Rejection Breakdown ({total_rejected:,} rejected)", box=box.SIMPLE)
+            rej_table.add_column("Reason", style="yellow")
+            rej_table.add_column("Count", justify="right")
+            for reason, count in result.rejections.items():
+                rej_table.add_row(reason, str(count))
+            console.print(rej_table)
         return
 
     # Summary
@@ -979,9 +1081,9 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
     summary.add_row("Avg Position Size", f"₹{result.avg_position_size:,.0f}")
     summary.add_row("Wins / Losses", f"[green]{result.wins}[/green] / [red]{result.losses}[/red]")
     summary.add_row("Win Rate", f"[{wr_color}]{result.win_rate:.1f}%[/{wr_color}]")
-    summary.add_row("Avg Return", f"{result.avg_return_pct:+.2f}%")
-    summary.add_row("Avg Win", f"[green]{result.avg_win_pct:+.2f}%[/green]")
-    summary.add_row("Avg Loss", f"[red]{result.avg_loss_pct:+.2f}%[/red]")
+    summary.add_row("Avg Return", f"{result.avg_return_pct:+.2f}%" if result.avg_return_pct is not None else "N/A")
+    summary.add_row("Avg Win", f"[green]{result.avg_win_pct:+.2f}%[/green]" if result.avg_win_pct is not None else "N/A")
+    summary.add_row("Avg Loss", f"[red]{result.avg_loss_pct:+.2f}%[/red]" if result.avg_loss_pct is not None else "N/A")
     summary.add_row("─" * 20, "─" * 12)
     summary.add_row("Net P&L", f"[{pnl_color}]₹{result.total_pnl_amount:+,.0f}[/{pnl_color}]")
     summary.add_row("Starting Capital", f"₹{result.starting_capital:,.0f}")
@@ -992,21 +1094,55 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
     if result.component_avgs:
         weights = {"volume": config.VOLUME_WEIGHT, "momentum": config.MOMENTUM_WEIGHT,
                    "technical": config.TECHNICAL_WEIGHT, "pattern": config.PATTERN_WEIGHT}
+        sub_weights = {
+            "spike_score": config.VOLUME_WEIGHT // 2,
+            "accum_score": 10, "delivery_score": config.VOLUME_WEIGHT // 2,
+            "rsi_score": int(config.TECHNICAL_WEIGHT * 0.5),
+            "macd_score": int(config.TECHNICAL_WEIGHT * 0.38),
+            "bb_score": int(config.TECHNICAL_WEIGHT * 0.35),
+            "sr_score": int(config.TECHNICAL_WEIGHT * 0.3),
+            "vwap_score": int(config.TECHNICAL_WEIGHT * 0.1),
+            "price_score": int(config.MOMENTUM_WEIGHT * 0.9),
+            "breakout_score": int(config.MOMENTUM_WEIGHT * 0.3),
+            "rs_score": int(config.MOMENTUM_WEIGHT * 0.2),
+            "cb_score": config.CONSOLIDATION_BREAKOUT_BONUS,
+            "rs_delta_score": config.RS_DELTA_1D_BONUS_HIGH,
+        }
+        sub_parents = {
+            "spike_score": "volume", "accum_score": "volume", "delivery_score": "volume",
+            "rsi_score": "technical", "macd_score": "technical",
+            "bb_score": "technical", "sr_score": "technical", "vwap_score": "technical",
+            "price_score": "momentum", "breakout_score": "momentum",
+            "rs_score": "momentum", "cb_score": "momentum", "rs_delta_score": "momentum",
+        }
         comp_table = Table(title="Component → Win Correlation", box=box.SIMPLE)
         comp_table.add_column("Component", style="cyan")
         comp_table.add_column("Max", justify="right")
         comp_table.add_column("Wins avg", justify="right")
         comp_table.add_column("Losses avg", justify="right")
         comp_table.add_column("Signal", justify="left")
-        for comp, avgs in result.component_avgs.items():
-            w_avg = avgs["wins"]
-            l_avg = avgs["losses"]
+
+        top_level = ["volume", "momentum", "technical", "pattern"]
+        for comp in top_level:
+            avgs = result.component_avgs.get(comp, {})
+            w_avg = avgs.get("wins", 0)
+            l_avg = avgs.get("losses", 0)
             diff = w_avg - l_avg
-            sig = "[green]↑ winners score higher[/green]" if diff > 1 else "[red]↓ no clear signal[/red]" if diff < -1 else "[dim]→ neutral[/dim]"
-            comp_table.add_row(
-                comp.capitalize(), str(weights.get(comp, "?")),
-                f"{w_avg:.1f}", f"{l_avg:.1f}", sig,
-            )
+            sig = "[green]↑ winners score higher[/green]" if diff > 1 else "[red]↓ losses score higher[/red]" if diff < -1 else "[dim]→ neutral[/dim]"
+            comp_table.add_row(comp.capitalize(), str(weights.get(comp, "?")), f"{w_avg:.1f}", f"{l_avg:.1f}", sig)
+            # Sub-components
+            for sub, parent in sub_parents.items():
+                if parent != comp:
+                    continue
+                sub_avgs = result.component_avgs.get(sub, {})
+                sw = sub_avgs.get("wins", 0)
+                sl = sub_avgs.get("losses", 0)
+                if sw == 0 and sl == 0:
+                    continue  # skip if no data (non-btst mode)
+                sdiff = sw - sl
+                ssig = "[green]↑[/green]" if sdiff > 0.5 else "[red]↓[/red]" if sdiff < -0.5 else "[dim]→[/dim]"
+                label = sub.replace("_score", "").replace("_", " ")
+                comp_table.add_row(f"  ↳ {label}", str(sub_weights.get(sub, "?")), f"{sw:.1f}", f"{sl:.1f}", ssig)
         console.print(comp_table)
 
     # Rejection breakdown
@@ -1020,15 +1156,40 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
             rej_table.add_row(reason, str(count), f"{count/total_rejected*100:.1f}%")
         console.print(rej_table)
 
+    # Pattern breakdown (long mode only)
+    if result.pattern_breakdown:
+        base_wr = result.win_rate
+        pat_table = Table(title="Multi-week Pattern Validation", box=box.SIMPLE)
+        pat_table.add_column("Pattern", style="cyan")
+        pat_table.add_column("Trades", justify="right")
+        pat_table.add_column("Win%", justify="right")
+        pat_table.add_column("Avg Ret", justify="right")
+        pat_table.add_column("vs Base", justify="right")
+        pat_table.add_column("Without Win%", justify="right")
+        for pat, stats in sorted(result.pattern_breakdown.items()):
+            delta = stats["vs_base"]
+            delta_color = "green" if delta >= 5 else "red" if delta <= -5 else "yellow"
+            wr_color = "green" if stats["win_rate"] >= 55 else "red" if stats["win_rate"] < 40 else "yellow"
+            pat_table.add_row(
+                pat.replace("_", " ").title(),
+                str(stats["trades"]),
+                f"[{wr_color}]{stats['win_rate']:.1f}%[/{wr_color}]",
+                f"{stats['avg_return']:+.2f}%",
+                f"[{delta_color}]{delta:+.1f}pp[/{delta_color}]",
+                f"{stats['without_win_rate']:.1f}%",
+            )
+        pat_table.add_row("[dim]— no pattern —[/dim]", str(result.total_trades - sum(s["trades"] for s in result.pattern_breakdown.values())), f"[dim]{base_wr:.1f}%[/dim]", "", "[dim]baseline[/dim]", "")
+        console.print(pat_table)
+
     console.print(f"\n[dim]Full trade log: btst outcomes --source simulation[/dim]")
 
 
 @cli.command()
 @click.argument('symbol')
-@click.option('--mode', '-m', default='btst', type=click.Choice(['btst', 'swing', 'long', 'auto']), help='Mode: btst (1-5d), swing (7-15d), long (20-30d), auto (best tier)')
+@click.option('--mode', '-m', default=None, type=click.Choice(['btst', 'swing', 'long', 'auto']), help='Mode: btst (1-5d), swing (7-15d), long (20-30d), auto (best tier). Default: profile default_scan_mode.')
 @click.option('--holding-days', '-d', default=None, type=int, help='Holding period in days (1-30)')
 @click.option('--exact-days', 'exact_days', is_flag=True, help='Use exactly the specified holding days (disables smart-days)')
-def explain(symbol: str, mode: str, holding_days: Optional[int], exact_days: bool):
+def explain(symbol: str, mode: Optional[str], holding_days: Optional[int], exact_days: bool):
     """Explain a signal in plain English using Groq LLM.
 
     Examples:
@@ -1036,6 +1197,10 @@ def explain(symbol: str, mode: str, holding_days: Optional[int], exact_days: boo
       btst explain TCS --mode swing --holding-days 10
     """
     from src.analysis.llm_explainer import explain as llm_explain
+
+    if mode is None:
+        from src.storage.profile import UserProfile
+        mode = UserProfile().get_default_scan_mode()
 
     symbol = utils.validate_symbol(symbol)
     holding_days = max(1, min(holding_days or config.DEFAULT_HOLDING_PERIOD, 30))

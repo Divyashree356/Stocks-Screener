@@ -151,8 +151,9 @@ class TestVolumeAccumulationScore:
         assert calculate_volume_accumulation_score(df, "short") == 10
 
     def test_moderate_accumulation(self):
+        # ratio=1.3 → continuous formula gives 5 (was 6 with old buckets)
         df = self._df_with_pattern(up_vol=1_300_000, down_vol=1_000_000)
-        assert calculate_volume_accumulation_score(df, "short") == 6
+        assert calculate_volume_accumulation_score(df, "short") == 5
 
     def test_distribution(self):
         df = self._df_with_pattern(up_vol=500_000, down_vol=2_000_000)
@@ -221,18 +222,74 @@ class TestTechnicalScoreADX:
 
     def test_score_capped_at_technical_weight(self):
         ind = make_indicators({"ADX": 50.0, "RSI": 50.0})
-        score = calculate_technical_score(ind, 99.0, 110.0, "short")
+        score = calculate_technical_score(ind, 99.0, 110.0, "short").total
         assert score <= config.TECHNICAL_WEIGHT
 
     def test_score_non_negative(self):
         ind = make_indicators({"ADX": 5.0, "RSI": 80.0, "MACD": -5.0, "MACD_Signal": 0.0})
-        score = calculate_technical_score(ind, 50.0, 101.0, "short")
+        score = calculate_technical_score(ind, 50.0, 101.0, "short").total
         assert score >= 0
 
     def test_nan_adx_no_crash(self):
         ind = make_indicators({"ADX": float("nan")})
-        score = calculate_technical_score(ind, 95.0, 110.0, "short")
+        score = calculate_technical_score(ind, 95.0, 110.0, "short").total
         assert 0 <= score <= config.TECHNICAL_WEIGHT
+
+    def _make_adx_df(self, peak_adx: float, current_adx: float, n: int = 20) -> pd.DataFrame:
+        """Build df where ADX peaks at peak_adx then falls to current_adx."""
+        adx_vals = [25.0] * (n - 2) + [peak_adx, current_adx]
+        return pd.DataFrame({"ADX": adx_vals})
+
+    def test_adx_exhaustion_swing_fires(self):
+        # ADX peaked at 38, now 26 → drop=12 > 10, peak >= 35 → penalty
+        df = self._make_adx_df(peak_adx=38.0, current_adx=26.0)
+        ind = make_indicators({"ADX": 26.0})
+        base = calculate_technical_score(ind, 95.0, 110.0, "medium").total
+        # Without df: no penalty
+        base_no_df = calculate_technical_score(ind, 95.0, 110.0, "medium", df=None).total
+        assert base <= base_no_df  # penalty reduces score
+        score_with_df = calculate_technical_score(ind, 95.0, 110.0, "medium", df=df).total
+        assert score_with_df <= base_no_df - 3
+
+    def test_adx_exhaustion_long_fires(self):
+        # ADX peaked at 42, now 30 → drop=12 > 10, peak >= 40 → penalty
+        df = self._make_adx_df(peak_adx=42.0, current_adx=30.0, n=20)
+        ind = make_indicators({"ADX": 30.0})
+        base_no_df = calculate_technical_score(ind, 95.0, 110.0, "long", df=None).total
+        score_with_df = calculate_technical_score(ind, 95.0, 110.0, "long", df=df).total
+        assert score_with_df <= base_no_df - 3
+
+    def test_adx_exhaustion_swing_peak_too_low(self):
+        # ADX peaked at 33 (below 35 threshold for swing) → no penalty
+        df = self._make_adx_df(peak_adx=33.0, current_adx=21.0)
+        ind = make_indicators({"ADX": 21.0})
+        base_no_df = calculate_technical_score(ind, 95.0, 110.0, "medium", df=None).total
+        score_with_df = calculate_technical_score(ind, 95.0, 110.0, "medium", df=df).total
+        assert score_with_df == base_no_df
+
+    def test_adx_exhaustion_long_peak_too_low(self):
+        # ADX peaked at 37 (below 40 threshold for long) → no penalty
+        df = self._make_adx_df(peak_adx=37.0, current_adx=25.0, n=20)
+        ind = make_indicators({"ADX": 25.0})
+        base_no_df = calculate_technical_score(ind, 95.0, 110.0, "long", df=None).total
+        score_with_df = calculate_technical_score(ind, 95.0, 110.0, "long", df=df).total
+        assert score_with_df == base_no_df
+
+    def test_adx_exhaustion_drop_too_small(self):
+        # ADX peaked at 38, now 30 → drop=8 < 10 → no penalty
+        df = self._make_adx_df(peak_adx=38.0, current_adx=30.0)
+        ind = make_indicators({"ADX": 30.0})
+        base_no_df = calculate_technical_score(ind, 95.0, 110.0, "medium", df=None).total
+        score_with_df = calculate_technical_score(ind, 95.0, 110.0, "medium", df=df).total
+        assert score_with_df == base_no_df
+
+    def test_adx_exhaustion_no_penalty_short_tier(self):
+        # Short tier never gets exhaustion penalty
+        df = self._make_adx_df(peak_adx=45.0, current_adx=28.0)
+        ind = make_indicators({"ADX": 28.0})
+        base_no_df = calculate_technical_score(ind, 95.0, 110.0, "short", df=None).total
+        score_with_df = calculate_technical_score(ind, 95.0, 110.0, "short", df=df).total
+        assert score_with_df == base_no_df
 
 
 # ---------------------------------------------------------------------------
@@ -255,7 +312,7 @@ class TestDetectCandlestickPattern:
         ]
         pts, name = detect_candlestick_pattern(self._df_from_candles(candles), "short")
         assert name == "Bullish engulfing"
-        assert pts == 4
+        assert pts == 8
 
     def test_hammer(self):
         # Long lower wick, small body, bullish close
@@ -266,7 +323,7 @@ class TestDetectCandlestickPattern:
         ]
         pts, name = detect_candlestick_pattern(self._df_from_candles(candles), "short")
         assert name == "Hammer"
-        assert pts == 3
+        assert pts == 6
 
     def test_morning_star_medium_tier(self):
         candles = [
@@ -276,7 +333,7 @@ class TestDetectCandlestickPattern:
         ]
         pts, name = detect_candlestick_pattern(self._df_from_candles(candles), "medium")
         assert name == "Morning star"
-        assert pts == 3
+        assert pts == 6
 
     def test_morning_star_not_for_short_tier(self):
         candles = [
@@ -299,10 +356,11 @@ class TestDetectCandlestickPattern:
         assert name == "Doji at support"
 
     def test_no_pattern(self):
+        # Last candle breaks outside prev range (no inside bar) + no engulfing/hammer/doji
         candles = [
-            self._candle(100, 102, 98, 101),
-            self._candle(100, 102, 98, 101),
-            self._candle(100, 102, 98, 101),
+            self._candle(100, 103, 97, 101),
+            self._candle(100, 103, 97, 101),
+            self._candle(100, 105, 95, 101),  # wider range than prev — not inside bar
         ]
         pts, name = detect_candlestick_pattern(self._df_from_candles(candles), "short")
         assert pts == 0
@@ -315,15 +373,98 @@ class TestDetectCandlestickPattern:
         assert name is None
 
     def test_highest_pattern_wins(self):
-        # Engulfing (4pts) should beat doji (2pts) if both fire
+        # Engulfing (8pts) should beat doji (4pts) if both fire
         candles = [
             self._candle(100, 101, 99, 100),
             self._candle(101, 102, 98,  99),  # bearish
             self._candle( 98, 104, 97, 103),  # engulfs + could be doji-like
         ]
         pts, name = detect_candlestick_pattern(self._df_from_candles(candles), "short")
-        assert pts == 4
+        assert pts == 8
         assert name == "Bullish engulfing"
+
+
+# ---------------------------------------------------------------------------
+# _detect_bearish_pattern
+# ---------------------------------------------------------------------------
+
+class TestDetectBearishPattern:
+    from src.core.scoring import _detect_bearish_pattern
+
+    def _make_df(self, candles):
+        """candles: list of (open, high, low, close) tuples, oldest first."""
+        idx = pd.date_range("2024-01-01", periods=len(candles), freq="D")
+        return pd.DataFrame(
+            [{"Open": o, "High": h, "Low": l, "Close": c} for o, h, l, c in candles],
+            index=idx,
+        )
+
+    def _uptrend_prefix(self):
+        """3 rising closes before the signal candle."""
+        return [(98, 99, 97, 98.5), (98.5, 100, 98, 99.5), (99.5, 101, 99, 100.5)]
+
+    def test_shooting_star_fires_near_resistance(self):
+        from src.core.scoring import _detect_bearish_pattern
+        # Small body near low, large upper wick, near resistance
+        candles = self._uptrend_prefix() + [(100, 106, 100, 100.5)]
+        df = self._make_df(candles)
+        pts, name = _detect_bearish_pattern(df, current_price=100.5, resistance=103.0)
+        assert pts == -3
+        assert name == "Shooting star"
+
+    def test_shooting_star_no_fire_away_from_resistance(self):
+        from src.core.scoring import _detect_bearish_pattern
+        candles = self._uptrend_prefix() + [(100, 106, 100, 100.5)]
+        df = self._make_df(candles)
+        # resistance far away (>3%)
+        pts, name = _detect_bearish_pattern(df, current_price=100.5, resistance=120.0)
+        assert pts == 0
+        assert name is None
+
+    def test_shooting_star_no_fire_without_uptrend(self):
+        from src.core.scoring import _detect_bearish_pattern
+        # Downtrend before signal
+        candles = [(103, 104, 102, 102), (102, 103, 101, 101), (101, 102, 100, 100),
+                   (100, 106, 100, 100.5)]
+        df = self._make_df(candles)
+        pts, _ = _detect_bearish_pattern(df, current_price=100.5, resistance=103.0)
+        assert pts == 0
+
+    def test_bearish_engulfing_fires(self):
+        from src.core.scoring import _detect_bearish_pattern
+        # prev bullish, curr bearish and engulfs prev body
+        candles = self._uptrend_prefix() + [(100, 102, 97, 97.5)]
+        # prev (c1) = (99.5, 101, 99, 100.5) — bullish; curr opens at 100 (>= cl1=100.5? no)
+        # build explicit engulfing
+        candles = [
+            (96, 97, 95, 96.5),   # c3
+            (96.5, 98, 96, 97.5), # c2
+            (97.5, 99, 97, 98.5), # c1 — bullish: open=97.5, close=98.5
+            (99, 101, 96, 96.5),  # c0 — bearish: open=99>=cl1=98.5, close=96.5<=o1=97.5
+        ]
+        df = self._make_df(candles)
+        pts, name = _detect_bearish_pattern(df, current_price=96.5, resistance=105.0)
+        assert pts == -4
+        assert name == "Bearish engulfing"
+
+    def test_bearish_engulfing_no_fire_without_uptrend(self):
+        from src.core.scoring import _detect_bearish_pattern
+        candles = [
+            (100, 101, 98, 98.5), # c3 falling
+            (99, 100, 97, 97.5),  # c2 falling
+            (97.5, 99, 97, 98.5), # c1 bullish
+            (99, 101, 96, 96.5),  # c0 bearish engulfing
+        ]
+        df = self._make_df(candles)
+        pts, _ = _detect_bearish_pattern(df, current_price=96.5, resistance=105.0)
+        assert pts == 0
+
+    def test_returns_zero_on_short_df(self):
+        from src.core.scoring import _detect_bearish_pattern
+        df = self._make_df([(100, 106, 100, 100.5)])
+        pts, name = _detect_bearish_pattern(df, current_price=100.5, resistance=103.0)
+        assert pts == 0
+        assert name is None
 
 
 # ---------------------------------------------------------------------------
@@ -375,7 +516,7 @@ class TestATRNaNGuard:
         df.loc[df.index[-1], "High"] = np.nan
         result = get_dynamic_target(df, holding_days=1)
         assert result["entry"] == pytest.approx(100.0)  # used row -2, not fallback 0
-        assert result["risk_reward"] >= 1.8  # R:R fix still applies
+        assert result["risk_reward"] >= 1.5  # short-tier target = SL × 1.5
 
     def test_zero_close_returns_fallback(self):
         from src.core.indicators.signals import get_dynamic_target
@@ -669,17 +810,17 @@ class TestRRFix:
     def test_rr_clears_min_rr_for_day1(self):
         from src.core.indicators.signals import get_dynamic_target
         r = get_dynamic_target(self._df(), holding_days=1)
-        assert r["risk_reward"] >= config.MIN_RISK_REWARD
+        assert r["risk_reward"] >= 1.5  # short-tier: target = SL × 1.5
 
     def test_rr_clears_min_rr_for_day3(self):
         from src.core.indicators.signals import get_dynamic_target
         r = get_dynamic_target(self._df(), holding_days=3)
-        assert r["risk_reward"] >= config.MIN_RISK_REWARD
+        assert r["risk_reward"] >= 1.5
 
     def test_rr_clears_min_rr_for_day5(self):
         from src.core.indicators.signals import get_dynamic_target
         r = get_dynamic_target(self._df(), holding_days=5)
-        assert r["risk_reward"] >= config.MIN_RISK_REWARD
+        assert r["risk_reward"] >= 1.5
 
     def test_sl_floor_1pct_when_price_equals_low(self):
         from src.core.indicators.signals import get_dynamic_target
@@ -693,11 +834,11 @@ class TestRRFix:
         r = get_dynamic_target(self._df(day_low_offset=80.0), holding_days=1)
         assert r["stop_loss_pct"] <= 3.5
 
-    def test_target_is_2x_sl(self):
+    def test_target_is_1_5x_sl(self):
         from src.core.indicators.signals import get_dynamic_target
         r = get_dynamic_target(self._df(day_low_offset=10.0), holding_days=1)
-        # target = min(sl * 2.0, max_target); if not capped, should be exactly 2×
-        expected = r["stop_loss_pct"] * 2.0
+        # target = min(sl * 1.5, max_target); if not capped, should be exactly 1.5×
+        expected = r["stop_loss_pct"] * 1.5
         import config as _c
         try:
             max_t = _c.MAX_TARGET_LARGE_CAP_SHORT
@@ -775,7 +916,7 @@ class TestLongVolumeScore:
             volumes=[2_000_000, 500_000] * 5,
         )
         ind = make_indicators({"Volume_Spike": 3.0})
-        score = calculate_long_volume_score(stock, ind, df)
+        score = calculate_long_volume_score(stock, ind, df).total
         assert 0 <= score <= config.LONG_VOLUME_WEIGHT
 
     def test_max_score_strong_accum_and_spike(self):
@@ -786,7 +927,7 @@ class TestLongVolumeScore:
         vols   = [2_000_000 if c > o else 500_000 for c, o in zip(closes, opens)]
         df = make_df(closes, opens=opens, volumes=vols)
         ind = make_indicators({"Volume_Spike": 3.0})
-        score = calculate_long_volume_score(stock, ind, df)
+        score = calculate_long_volume_score(stock, ind, df, delivery_trend_score=4).total
         assert score == config.LONG_VOLUME_WEIGHT
 
     def test_no_spike_no_accum_zero(self):
@@ -798,16 +939,47 @@ class TestLongVolumeScore:
             volumes=[2_000_000, 500_000] * 5,  # down days have higher vol → distribution
         )
         ind = make_indicators({"Volume_Spike": 0.5})
-        score = calculate_long_volume_score(stock, ind, df)
+        score = calculate_long_volume_score(stock, ind, df).total
         assert score == 0
 
-    def test_nan_spike_falls_back_to_one(self):
+    def test_flat_candles_in_bounds(self):
         from src.core.scoring_long import calculate_long_volume_score
         stock = make_stock()
-        df = make_df([100.0] * 10)
+        df = make_df([100.0] * 25)
         ind = make_indicators({"Volume_Spike": float("nan")})
-        score = calculate_long_volume_score(stock, ind, df)
+        score = calculate_long_volume_score(stock, ind, df).total
         assert 0 <= score <= config.LONG_VOLUME_WEIGHT
+
+    def test_20d_lookback_used(self):
+        # Accumulation pattern only in bars 1-20 (beyond 10d window).
+        # If lookback were 10, those bars would be excluded → score=0.
+        # With correct 20d lookback, strong accum bars are included → score>0.
+        from src.core.scoring_long import calculate_long_volume_score
+        closes = [101, 99] * 10 + [100.0] * 5   # strong accum in first 20, flat last 5
+        opens  = [100] * 25
+        vols   = [2_000_000 if c > o else 500_000 for c, o in zip(closes, opens)]
+        vols[-5:] = [1_000_000] * 5              # flat bars: equal vol, no signal
+        df = make_df(closes, opens=opens, volumes=vols)
+        stock = make_stock()
+        ind = make_indicators({"Volume_Spike": 1.0})
+        score = calculate_long_volume_score(stock, ind, df).total
+        assert score > 0
+
+    def test_volume_spike_ignored(self):
+        # Long mode ignores single-day spike — accum-only scoring.
+        # Same df, same delivery; only Volume_Spike differs → scores must be equal.
+        from src.core.scoring_long import calculate_long_volume_score
+        closes = [101, 99] * 15
+        opens  = [100] * 30
+        vols   = [2_000_000 if c > o else 500_000 for c, o in zip(closes, opens)]
+        df = make_df(closes, opens=opens, volumes=vols)
+        stock_lo = make_stock(volume_spike=0.5)
+        stock_hi = make_stock(volume_spike=5.0)
+        ind_lo = make_indicators({"Volume_Spike": 0.5})
+        ind_hi = make_indicators({"Volume_Spike": 5.0})
+        score_lo = calculate_long_volume_score(stock_lo, ind_lo, df).total
+        score_hi = calculate_long_volume_score(stock_hi, ind_hi, df).total
+        assert score_lo == score_hi
 
 
 class TestLongMomentumScore:
@@ -818,8 +990,8 @@ class TestLongMomentumScore:
         from src.core.scoring_long import calculate_long_momentum_score
         stock = make_stock()
         df = make_df([100 + i for i in range(30)])
-        s_ideal    = calculate_long_momentum_score(stock, self._ind(55), df)
-        s_overbought = calculate_long_momentum_score(stock, self._ind(80), df)
+        s_ideal      = calculate_long_momentum_score(stock, self._ind(55), df).total
+        s_overbought = calculate_long_momentum_score(stock, self._ind(80), df).total
         assert s_ideal > s_overbought
 
     def test_rsi_below_40_applies_penalty(self):
@@ -827,32 +999,34 @@ class TestLongMomentumScore:
         stock = make_stock()
         df_flat = make_df([100.0] * 30)
         # with no 20d trend bonus, RSI < 40 should score 0 (penalty zeroes it)
-        score = calculate_long_momentum_score(stock, self._ind(35), df_flat)
+        score = calculate_long_momentum_score(stock, self._ind(35), df_flat).total
         assert score == 0
 
     def test_bounds(self):
         from src.core.scoring_long import calculate_long_momentum_score
         stock = make_stock()
         df = make_df([100 + i * 0.5 for i in range(250)])
-        score = calculate_long_momentum_score(stock, self._ind(60), df)
+        score = calculate_long_momentum_score(stock, self._ind(60), df).total
         assert 0 <= score <= config.LONG_MOMENTUM_WEIGHT
 
     def test_no_df_no_rsi_returns_zero(self):
         from src.core.scoring_long import calculate_long_momentum_score
         stock = make_stock()
         ind = make_indicators({"RSI": float("nan")})
-        assert calculate_long_momentum_score(stock, ind, df=None, period_rsi=None) == 0
+        assert calculate_long_momentum_score(stock, ind, df=None, period_rsi=None).total == 0
 
     def test_52w_proximity_bonus_applied(self):
         from src.core.scoring_long import calculate_long_momentum_score
-        stock = make_stock(price=100.0)
-        # df: 200 rows where close is at all-time high (near 52w high)
-        df_at_high  = make_df([100.0] * 200, highs=[100.0] * 200)
-        df_far_high = make_df([90.0]  * 200, highs=[100.0] * 200)
-        s_near = calculate_long_momentum_score(stock, self._ind(55), df_at_high)
-        stock2 = make_stock(price=90.0)
-        s_far  = calculate_long_momentum_score(stock2, self._ind(55), df_far_high)
-        assert s_near >= s_far
+        # Best zone: 5-15% below 52w high (approaching breakout, room to run)
+        # At resistance (0-5% below): 0 pts — rejection risk
+        # Too far (>25% below): 0 pts — no near-term catalyst
+        stock_best = make_stock(price=90.0)
+        df_best    = make_df([90.0] * 200, highs=[100.0] * 200)   # 10% below → best zone
+        stock_at   = make_stock(price=100.0)
+        df_at_high = make_df([100.0] * 200, highs=[100.0] * 200)  # 0% below → at resistance, 0 pts
+        s_best = calculate_long_momentum_score(stock_best, self._ind(55), df_best).total
+        s_at   = calculate_long_momentum_score(stock_at,   self._ind(55), df_at_high).total
+        assert s_best > s_at
 
 
 class TestLongTechnicalScore:
@@ -863,18 +1037,28 @@ class TestLongTechnicalScore:
         closes = [sma200_level] * (n - 1) + [price]
         return make_df(closes)
 
-    def test_adx_below_20_returns_zero(self):
+    def test_adx_below_15_returns_zero(self):
         from src.core.scoring_long import calculate_long_technical_score
-        ind = self._ind(adx=15.0)
+        # < 15: truly choppy, no directional movement → hard zero
+        ind = self._ind(adx=14.9)
         df = self._df_with_sma200(price=110, sma200_level=100)
-        assert calculate_long_technical_score(ind, df) == 0
+        assert calculate_long_technical_score(ind, df).total == 0
 
-    def test_adx_20_to_30_applies_50pct_penalty(self):
+    def test_adx_15_to_20_applies_30pct_penalty(self):
         from src.core.scoring_long import calculate_long_technical_score
         df = self._df_with_sma200(price=110, sma200_level=100)
-        s_full    = calculate_long_technical_score(self._ind(adx=35), df)
-        s_forming = calculate_long_technical_score(self._ind(adx=25), df)
-        assert s_forming <= s_full // 2 + 1  # roughly half, allow rounding
+        s_full    = calculate_long_technical_score(self._ind(adx=35), df).total
+        s_weak    = calculate_long_technical_score(self._ind(adx=17), df).total
+        # 15-20: 30% penalty → weak scores ~70% of full
+        assert int(s_full * 0.60) <= s_weak <= int(s_full * 0.80) + 1
+
+    def test_adx_20_to_30_applies_20pct_penalty(self):
+        from src.core.scoring_long import calculate_long_technical_score
+        df = self._df_with_sma200(price=110, sma200_level=100)
+        s_full    = calculate_long_technical_score(self._ind(adx=35), df).total
+        s_forming = calculate_long_technical_score(self._ind(adx=25), df).total
+        # 20-30: 20% penalty → forming scores ~80% of full
+        assert int(s_full * 0.70) <= s_forming <= s_full
 
     def test_above_sma200_scores_higher_than_below(self):
         from src.core.scoring_long import calculate_long_technical_score
@@ -883,21 +1067,21 @@ class TestLongTechnicalScore:
         # Pass Close matching df last row so SMA200 comparison is valid
         ind_above = make_indicators({"ADX": 35.0, "SMA_50": 95.0, "Close": 110.0})
         ind_below = make_indicators({"ADX": 35.0, "SMA_50": 95.0, "Close": 90.0})
-        s_above = calculate_long_technical_score(ind_above, df_above)
-        s_below = calculate_long_technical_score(ind_below, df_below)
+        s_above = calculate_long_technical_score(ind_above, df_above).total
+        s_below = calculate_long_technical_score(ind_below, df_below).total
         assert s_above > s_below
 
     def test_bounds(self):
         from src.core.scoring_long import calculate_long_technical_score
         df = self._df_with_sma200(price=115, sma200_level=100)
-        score = calculate_long_technical_score(self._ind(adx=40), df)
+        score = calculate_long_technical_score(self._ind(adx=40), df).total
         assert 0 <= score <= config.LONG_TECHNICAL_WEIGHT
 
     def test_short_df_skips_sma200(self):
         from src.core.scoring_long import calculate_long_technical_score
         df = make_df([100.0] * 50)  # < 200 rows
         ind = self._ind(adx=35, sma_50=95.0)
-        score = calculate_long_technical_score(ind, df)
+        score = calculate_long_technical_score(ind, df).total
         assert 0 <= score <= config.LONG_TECHNICAL_WEIGHT
 
 
@@ -909,50 +1093,51 @@ class TestSwingVolumeScore:
     def _ind(self, vol_spike=2.0):
         return make_indicators({"Volume_Spike": vol_spike})
 
-    def test_returns_tuple(self):
+    def test_returns_named_breakdown(self):
         from src.core.scoring_swing import calculate_swing_volume_score
         stock = make_stock()
         df = make_df([100.0] * 10)
         result = calculate_swing_volume_score(stock, self._ind(), df)
-        assert isinstance(result, tuple) and len(result) == 3
+        assert hasattr(result, 'total') and hasattr(result, 'spike_score')
+        assert hasattr(result, 'accum_score') and hasattr(result, 'delivery_score')
+        assert hasattr(result, 'delivery_available')
 
     def test_bounds(self):
         from src.core.scoring_swing import calculate_swing_volume_score
         stock = make_stock(volume_spike=3.0)
         df = make_df([100.0] * 20)
-        total, _, _ = calculate_swing_volume_score(stock, self._ind(3.0), df, delivery_pct=65.0)
-        assert 0 <= total <= config.SWING_VOLUME_WEIGHT
+        result = calculate_swing_volume_score(stock, self._ind(3.0), df, delivery_pct=65.0)
+        assert 0 <= result.total <= config.SWING_VOLUME_WEIGHT
 
     def test_no_delivery_available_false(self):
         from src.core.scoring_swing import calculate_swing_volume_score
         stock = make_stock()
         df = make_df([100.0] * 10)
-        _, available, delivery_score = calculate_swing_volume_score(stock, self._ind(), df, delivery_pct=None)
-        assert available is False
-        assert delivery_score == 0
+        result = calculate_swing_volume_score(stock, self._ind(), df, delivery_pct=None)
+        assert result.delivery_available is False
+        assert result.delivery_score == 0
 
     def test_high_delivery_scores_delivery_max(self):
         from src.core.scoring_swing import calculate_swing_volume_score
         stock = make_stock()
         df = make_df([100.0] * 10)
-        _, available, delivery_score = calculate_swing_volume_score(
+        result = calculate_swing_volume_score(
             stock, self._ind(), df, delivery_pct=config.DELIVERY_HIGH_THRESHOLD
         )
-        assert available is True
-        assert delivery_score == config.SWING_VOLUME_WEIGHT // 2
+        assert result.delivery_available is True
+        assert result.delivery_score == config.SWING_VOLUME_WEIGHT // 2
 
     def test_no_spike_no_accum_no_delivery_zero(self):
         from src.core.scoring_swing import calculate_swing_volume_score
         stock = make_stock(volume_spike=0.5, day_high=101.0, day_low=100.0, price=100.2)
-        # closes=[99,101,...]: index 0 close=99 < open=100 → down day. volumes[0]=2M so down days dominate
         df = make_df(
             [99, 101] * 5,
             opens=[100] * 10,
-            volumes=[2_000_000, 500_000] * 5,  # down days get 2M, up days get 500K → distribution
+            volumes=[2_000_000, 500_000] * 5,
         )
         ind = make_indicators({"Volume_Spike": 0.5})
-        total, _, _ = calculate_swing_volume_score(stock, ind, df, delivery_pct=None)
-        assert total == 0
+        result = calculate_swing_volume_score(stock, ind, df, delivery_pct=None)
+        assert result.total == 0
 
 
 class TestSwingMomentumScore:
@@ -961,7 +1146,7 @@ class TestSwingMomentumScore:
         stock = make_stock(change_pct=2.0)
         df = make_df([100 + i * 0.5 for i in range(70)])
         ind = make_indicators({"ATR": 2.0})
-        score = calculate_swing_momentum_score(stock, ind, df)
+        score = calculate_swing_momentum_score(stock, ind, df).total
         assert 0 <= score <= config.SWING_MOMENTUM_WEIGHT
 
     def test_strong_5d_trend_scores_higher(self):
@@ -971,15 +1156,15 @@ class TestSwingMomentumScore:
         # Uptrend: last 6 closes rising >3%
         df_up   = make_df([100, 101, 102, 103, 104, 105])
         df_flat = make_df([100, 100, 100, 100, 100, 100])
-        s_up   = calculate_swing_momentum_score(stock, ind, df_up)
-        s_flat = calculate_swing_momentum_score(stock, ind, df_flat)
+        s_up   = calculate_swing_momentum_score(stock, ind, df_up).total
+        s_flat = calculate_swing_momentum_score(stock, ind, df_flat).total
         assert s_up > s_flat
 
     def test_no_df_no_crash(self):
         from src.core.scoring_swing import calculate_swing_momentum_score
         stock = make_stock(change_pct=2.0)
         ind = make_indicators({"ATR": float("nan")})
-        score = calculate_swing_momentum_score(stock, ind, df=None)
+        score = calculate_swing_momentum_score(stock, ind, df=None).total
         assert 0 <= score <= config.SWING_MOMENTUM_WEIGHT
 
     def test_negative_5d_trend_penalised(self):
@@ -988,8 +1173,8 @@ class TestSwingMomentumScore:
         ind = make_indicators({"ATR": 2.0})
         df_down = make_df([105, 104, 103, 102, 101, 100])
         df_up   = make_df([100, 101, 102, 103, 104, 105])
-        s_down = calculate_swing_momentum_score(stock, ind, df_down)
-        s_up   = calculate_swing_momentum_score(stock, ind, df_up)
+        s_down = calculate_swing_momentum_score(stock, ind, df_down).total
+        s_up   = calculate_swing_momentum_score(stock, ind, df_up).total
         assert s_down < s_up
 
 
@@ -1005,34 +1190,35 @@ class TestSwingTechnicalScore:
     def test_adx_below_20_returns_zero(self):
         from src.core.scoring_swing import calculate_swing_technical_score
         ind = self._ind(adx=15.0)
-        assert calculate_swing_technical_score(ind, 90.0, 110.0) == 0
+        assert calculate_swing_technical_score(ind, 90.0, 110.0).total == 0
 
     def test_ideal_rsi_zone_scores_highest(self):
         from src.core.scoring_swing import calculate_swing_technical_score
-        s_ideal   = calculate_swing_technical_score(self._ind(rsi=45), 90.0, 110.0)
-        s_high    = calculate_swing_technical_score(self._ind(rsi=75), 90.0, 110.0)
+        s_ideal = calculate_swing_technical_score(self._ind(rsi=60), 90.0, 110.0).total
+        s_high  = calculate_swing_technical_score(self._ind(rsi=76), 90.0, 110.0).total
         assert s_ideal > s_high
 
     def test_bounds(self):
         from src.core.scoring_swing import calculate_swing_technical_score
-        score = calculate_swing_technical_score(self._ind(), 90.0, 110.0)
+        score = calculate_swing_technical_score(self._ind(), 90.0, 110.0).total
         assert 0 <= score <= config.SWING_TECHNICAL_WEIGHT
 
     def test_nan_adx_no_gate(self):
         from src.core.scoring_swing import calculate_swing_technical_score
         ind = self._ind(adx=float("nan"))
-        score = calculate_swing_technical_score(ind, 90.0, 110.0)
+        score = calculate_swing_technical_score(ind, 90.0, 110.0).total
         assert 0 <= score <= config.SWING_TECHNICAL_WEIGHT
 
-    def test_ema20_pullback_setup_scores_higher(self):
+    def test_sma50_rising_above_scores_highest(self):
         from src.core.scoring_swing import calculate_swing_technical_score
-        # price AT ema_20 + above sma_50 = textbook setup
-        ind_pullback = self._ind(rsi=45, ema_20=100.0, sma_50=95.0)   # price=100 = ema20
-        ind_above    = self._ind(rsi=45, ema_20=90.0, sma_50=95.0)    # price far above ema20
-        df = make_df([100.0] * 60)
-        s_pullback = calculate_swing_technical_score(ind_pullback, 90.0, 110.0, df=df)
-        s_above    = calculate_swing_technical_score(ind_above,    90.0, 110.0, df=df)
-        assert s_pullback >= s_above
+        # price >5% above rising SMA50 = ideal momentum continuation
+        closes_rising = [90.0 + i * 0.3 for i in range(60)]
+        df_rising = make_df(closes_rising)
+        ind_above = self._ind(rsi=60, sma_50=95.0)   # price=100, >5% above SMA50
+        ind_below = self._ind(rsi=60, sma_50=105.0)  # price below SMA50
+        s_above = calculate_swing_technical_score(ind_above, 90.0, 110.0, df=df_rising).total
+        s_below = calculate_swing_technical_score(ind_below, 90.0, 110.0, df=df_rising).total
+        assert s_above > s_below
 
 
 class TestSwingPatternScore:
@@ -1058,7 +1244,7 @@ class TestSwingPatternScore:
         ind = make_indicators()
         # c1: wide bar; c0: inside c1
         df = make_df(
-            [100.0, 100.0, 100.0],
+            [100.0, 100.0, 101.0],   # c0 closes at 101 — top half of 98.5-101.5 range
             opens=[100.0, 99.0,  100.0],
             highs=[101.0, 102.0, 101.5],
             lows= [99.0,  98.0,  98.5],

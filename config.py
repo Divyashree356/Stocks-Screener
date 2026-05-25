@@ -8,7 +8,7 @@ load_dotenv()
 # Screener Settings
 MIN_CONFIDENCE_THRESHOLD = int(os.getenv("MIN_CONFIDENCE_THRESHOLD", "75"))
 MIN_CONFIDENCE_BULL = int(os.getenv("MIN_CONFIDENCE_BULL", "65"))  # lower threshold in confirmed bull (ADX>25 + above EMA50&200)
-MIN_CONFIDENCE_SWING = int(os.getenv("MIN_CONFIDENCE_SWING", "80"))  # simulation confirmed: 80 → 55.1% win rate vs 47.1% at 70
+MIN_CONFIDENCE_SWING = int(os.getenv("MIN_CONFIDENCE_SWING", "80"))  # data-confirmed optimal (May-02 sweep + 2y backtest: 80-90 band 36.3% WR vs 70-80 at 25%)
 
 # Holding Period Settings (in days)
 DEFAULT_HOLDING_PERIOD = int(os.getenv("DEFAULT_HOLDING_PERIOD", "30"))  # 1 = BTST, 2-30 = short term
@@ -41,9 +41,14 @@ MAX_STOP_LOSS_MIDSMALL_CAP = float(os.getenv("MAX_STOP_LOSS_MIDSMALL_CAP", "4.0"
 # Wider caps for long mode (20-30d) — 2.5% is hit by normal noise over 30 days
 MAX_STOP_LOSS_LARGE_CAP_LONG = float(os.getenv("MAX_STOP_LOSS_LARGE_CAP_LONG", "5.0"))
 MAX_STOP_LOSS_MIDSMALL_CAP_LONG = float(os.getenv("MAX_STOP_LOSS_MIDSMALL_CAP_LONG", "7.0"))
+# SL floors by holding tier — backtest-derived: 100% SL hit rate at 2.5% for 20-25d holds
+SL_FLOOR_MID_TIER  = float(os.getenv("SL_FLOOR_MID_TIER",  "3.5"))  # 6-15d: absorb normal 2-3% dips
+SL_FLOOR_LONG_TIER = float(os.getenv("SL_FLOOR_LONG_TIER", "4.0"))  # 16-30d: avg loss was 3.87% at SL
 
-# Minimum Risk:Reward ratio — BUY signals below this are downgraded to HOLD
-MIN_RISK_REWARD = float(os.getenv("MIN_RISK_REWARD", "1.8"))
+# Minimum Risk:Reward ratio — mode-specific floors
+MIN_RISK_REWARD        = float(os.getenv("MIN_RISK_REWARD",       "1.8"))  # btst default
+MIN_RISK_REWARD_SWING  = float(os.getenv("MIN_RISK_REWARD_SWING", "1.5"))  # swing: shorter hold, lower floor
+MIN_RISK_REWARD_LONG   = float(os.getenv("MIN_RISK_REWARD_LONG",  "2.0"))  # long: wider reward needed
 
 # Support-anchored SL (medium/long tier): place SL just below nearest swing support
 # instead of capping at MAX_STOP_LOSS_*. Only applies when support is within range.
@@ -66,9 +71,15 @@ ATR_VOLATILITY_HEAVY_LONG  = float(os.getenv("ATR_VOLATILITY_HEAVY_LONG",  "9.0"
 VIX_LOW      = float(os.getenv("VIX_LOW",      "15"))   # below = calm, full size
 VIX_MODERATE = float(os.getenv("VIX_MODERATE", "22"))   # above = reduce size 50%
 VIX_HIGH     = float(os.getenv("VIX_HIGH",     "25"))   # above = high risk warning
+VIX_LONG_GATE = float(os.getenv("VIX_LONG_GATE", "20")) # long mode suppressed above this (20-30d holds need calm market)
 VIX_HALVE_POSITION_THRESHOLD = float(os.getenv("VIX_HALVE_POSITION_THRESHOLD", "20"))  # halve position size above this
 REGIME_EXIT_MIN_DAYS     = int(os.getenv("REGIME_EXIT_MIN_DAYS", "10"))         # earliest day for regime-aware early exit
 REGIME_EXIT_FLOAT_BAND   = float(os.getenv("REGIME_EXIT_FLOAT_BAND", "1.0"))   # exit if return within ±this% in sideways/bear
+
+# Partial candle threshold — today's candle treated as incomplete below this fraction of 20d avg volume.
+# 0.6 = candle only used after ~60% of avg volume traded (typically mid-afternoon).
+# Below threshold → use yesterday's complete candle for scoring.
+PARTIAL_CANDLE_VOLUME_THRESHOLD = float(os.getenv("PARTIAL_CANDLE_VOLUME_THRESHOLD", "0.6"))
 
 # RSI Settings
 RSI_PERIOD = int(os.getenv("RSI_PERIOD", "14"))
@@ -93,17 +104,23 @@ SWING_PATTERN_WEIGHT   = int(os.getenv("SWING_PATTERN_WEIGHT",   "15"))
 if SWING_VOLUME_WEIGHT + SWING_MOMENTUM_WEIGHT + SWING_TECHNICAL_WEIGHT + SWING_PATTERN_WEIGHT != 100:
     raise ValueError("Swing scoring weights must sum to 100")
 
-MIN_CONFIDENCE_LONG = int(os.getenv("MIN_CONFIDENCE_LONG", "70"))  # bull only, 20-30d positional holds
+MIN_CONFIDENCE_LONG = int(os.getenv("MIN_CONFIDENCE_LONG", "60"))  # bull only, 20-30d positional holds
+LONG_FLAT_BASE_BONUS = int(os.getenv("LONG_FLAT_BASE_BONUS", "8"))  # confidence bonus for flat base pattern
 
 # Long mode scoring weights (must sum to 100)
-# Fundamentals matter for 20-30d holds; institutional accumulation > single-day spikes
-LONG_TECHNICAL_WEIGHT    = int(os.getenv("LONG_TECHNICAL_WEIGHT",    "35"))
-LONG_FUNDAMENTALS_WEIGHT = int(os.getenv("LONG_FUNDAMENTALS_WEIGHT", "30"))
-LONG_MOMENTUM_WEIGHT     = int(os.getenv("LONG_MOMENTUM_WEIGHT",     "20"))
-LONG_VOLUME_WEIGHT       = int(os.getenv("LONG_VOLUME_WEIGHT",       "15"))
+# Momentum is primary for 20-30d holds (1-3mo price momentum, RS, 52wk proximity)
+# Fundamentals moved to binary gate — PE/D/E don't change in 20-30 days (not a timing signal)
+# Context (sector strength) is scored separately in screener (up to ±10 pts)
+LONG_TECHNICAL_WEIGHT    = int(os.getenv("LONG_TECHNICAL_WEIGHT",    "30"))
+LONG_MOMENTUM_WEIGHT     = int(os.getenv("LONG_MOMENTUM_WEIGHT",     "40"))
+LONG_VOLUME_WEIGHT       = int(os.getenv("LONG_VOLUME_WEIGHT",       "20"))
+LONG_FUNDAMENTALS_WEIGHT = int(os.getenv("LONG_FUNDAMENTALS_WEIGHT", "10"))  # context/sector bucket
 
-if LONG_TECHNICAL_WEIGHT + LONG_FUNDAMENTALS_WEIGHT + LONG_MOMENTUM_WEIGHT + LONG_VOLUME_WEIGHT != 100:
+if LONG_TECHNICAL_WEIGHT + LONG_MOMENTUM_WEIGHT + LONG_VOLUME_WEIGHT + LONG_FUNDAMENTALS_WEIGHT != 100:
     raise ValueError("Long mode scoring weights must sum to 100")
+
+# Minimum confidence for large cap long signals — large caps track index, need stronger setup
+LONG_MIN_CONFIDENCE_LARGE_CAP = int(os.getenv("LONG_MIN_CONFIDENCE_LARGE_CAP", "80"))
 
 # Market Regime Settings
 REGIME_SIDEWAYS_ADJUSTMENT = int(os.getenv("REGIME_SIDEWAYS_ADJUSTMENT", "10"))
@@ -142,6 +159,10 @@ CONSOLIDATION_ATR_THRESHOLD   = float(os.getenv("CONSOLIDATION_ATR_THRESHOLD", "
 SWING_SR_PIVOT_N        = int(os.getenv("SWING_SR_PIVOT_N", "3"))
 SWING_SR_PROXIMITY_PCT  = float(os.getenv("SWING_SR_PROXIMITY_PCT", "0.05"))
 
+# ADX floor for swing entries — weak trend stocks get stopped out during corrections
+# Data: ADX>=30 → 50% WR, +5.38% avg win vs 47.1% WR baseline (2y nifty100 backtest)
+SWING_ADX_FLOOR = int(os.getenv("SWING_ADX_FLOOR", "30"))
+
 # Phase 9 — Futures Premium (BTST only)
 FUTURES_PREMIUM_HIGH          = float(os.getenv("FUTURES_PREMIUM_HIGH", "0.3"))   # >0.3% → +FUTURES_PREMIUM_BONUS_HIGH pts
 FUTURES_PREMIUM_MID           = float(os.getenv("FUTURES_PREMIUM_MID",  "0.1"))   # >0.1% → +FUTURES_PREMIUM_BONUS_MID pt
@@ -163,6 +184,7 @@ DELIVERY_ZSCORE_HIGH    = float(os.getenv("DELIVERY_ZSCORE_HIGH", "1.5"))   # z 
 DELIVERY_ZSCORE_MID     = float(os.getenv("DELIVERY_ZSCORE_MID",  "0.5"))   # z > 0.5 → 60%
 DELIVERY_ZSCORE_LOW     = float(os.getenv("DELIVERY_ZSCORE_LOW",  "-0.5"))  # z > -0.5 → 30%, else 0
 DELIVERY_MIN_HISTORY    = int(os.getenv("DELIVERY_MIN_HISTORY", "10"))       # days needed for valid z-score
+DELIVERY_MIN_NONZERO_DAYS = int(os.getenv("DELIVERY_MIN_NONZERO_DAYS", "20")) # min non-zero delivery days for valid z-score
 
 # Events Calendar Settings
 EVENTS_LOOKAHEAD_DAYS = int(os.getenv("EVENTS_LOOKAHEAD_DAYS", "3"))
@@ -170,6 +192,13 @@ EVENTS_LOOKAHEAD_DAYS = int(os.getenv("EVENTS_LOOKAHEAD_DAYS", "3"))
 # Backtesting Settings
 BACKTEST_MIN_HOLD_DAYS = int(os.getenv("BACKTEST_MIN_HOLD_DAYS", "5"))        # Breathing period for swing (6-15d holds)
 BACKTEST_MIN_HOLD_DAYS_LONG = int(os.getenv("BACKTEST_MIN_HOLD_DAYS_LONG", "10"))  # Breathing period for long (20-30d holds)
+BACKTEST_ASSUMED_TRADE_VALUE = float(os.getenv("BACKTEST_ASSUMED_TRADE_VALUE", "50000"))  # ₹ per trade for cost calc (backtester has no position sizing)
+
+# Transaction Costs (applied to all backtest/sim returns)
+BROKERAGE_PCT = float(os.getenv("BROKERAGE_PCT", "0.0003"))       # 0.03% per order, each side
+BROKERAGE_MIN_RS = float(os.getenv("BROKERAGE_MIN_RS", "20.0"))   # ₹20 flat minimum per order
+STT_PCT = float(os.getenv("STT_PCT", "0.001"))                     # 0.1% sell side only (Securities Transaction Tax)
+SLIPPAGE_PCT = float(os.getenv("SLIPPAGE_PCT", "0.001"))           # 0.1% each side (bid-ask + market impact)
 
 # SL grace period for paper trading — SL ignored for first N days to allow recovery from noise
 SL_GRACE_DAYS = int(os.getenv("SL_GRACE_DAYS", "7"))  # simulation confirmed: 7d grace → 55.3% win rate vs 46.5% at 3d

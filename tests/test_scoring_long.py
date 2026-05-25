@@ -66,10 +66,10 @@ class TestLongWeights:
                  + config.LONG_TECHNICAL_WEIGHT + config.LONG_FUNDAMENTALS_WEIGHT)
         assert total == 100
 
-    def test_volume_is_15(self):        assert config.LONG_VOLUME_WEIGHT       == 15
-    def test_momentum_is_20(self):      assert config.LONG_MOMENTUM_WEIGHT     == 20
-    def test_technical_is_35(self):     assert config.LONG_TECHNICAL_WEIGHT    == 35
-    def test_fundamentals_is_30(self):  assert config.LONG_FUNDAMENTALS_WEIGHT == 30
+    def test_volume_is_20(self):        assert config.LONG_VOLUME_WEIGHT       == 20
+    def test_momentum_is_40(self):      assert config.LONG_MOMENTUM_WEIGHT     == 40
+    def test_technical_is_30(self):     assert config.LONG_TECHNICAL_WEIGHT    == 30
+    def test_context_is_10(self):       assert config.LONG_FUNDAMENTALS_WEIGHT == 10
 
 
 # ---------------------------------------------------------------------------
@@ -83,39 +83,42 @@ class TestLongVolumeScore:
         vols   = [up_vol if closes[i] >= opens[i] else down_vol for i in range(n)]
         return make_df(closes, opens=opens, volumes=vols)
 
-    def test_returns_int(self):
+    def test_returns_breakdown(self):
+        from src.core.scoring_long import LongVolumeBreakdown
         df = make_df([100.0] * 10)
         result = calculate_long_volume_score(make_stock(), make_indicators(), df)
-        assert isinstance(result, int)
+        assert isinstance(result, LongVolumeBreakdown)
+        assert hasattr(result, "total") and hasattr(result, "accum_pts") and hasattr(result, "delivery_pts")
 
     def test_score_capped_at_long_volume_weight(self):
         ind = make_indicators({"Volume_Spike": 3.0})
         df  = self._accum_df(up_vol=2_000_000, down_vol=500_000)
-        assert calculate_long_volume_score(make_stock(), ind, df) <= config.LONG_VOLUME_WEIGHT
+        assert calculate_long_volume_score(make_stock(), ind, df).total <= config.LONG_VOLUME_WEIGHT
 
     def test_score_non_negative(self):
         ind = make_indicators({"Volume_Spike": 0.0})
         df  = self._accum_df(up_vol=500_000, down_vol=2_000_000)
-        assert calculate_long_volume_score(make_stock(), ind, df) >= 0
+        assert calculate_long_volume_score(make_stock(), ind, df).total >= 0
 
-    def test_high_spike_scores_more_than_low_spike(self):
+    def test_spike_ignored_in_long_mode(self):
+        # Spike removed from long volume score — both should give identical result
         ind_high = make_indicators({"Volume_Spike": 2.5})
         ind_low  = make_indicators({"Volume_Spike": 0.5})
-        df = make_df([100.0] * 10)
-        assert (calculate_long_volume_score(make_stock(), ind_high, df) >
-                calculate_long_volume_score(make_stock(), ind_low,  df))
+        df = make_df([100.0] * 25)
+        assert (calculate_long_volume_score(make_stock(), ind_high, df).total ==
+                calculate_long_volume_score(make_stock(), ind_low,  df).total)
 
     def test_nan_spike_falls_back_gracefully(self):
         ind = make_indicators({"Volume_Spike": float("nan")})
         df  = make_df([100.0] * 10)
-        score = calculate_long_volume_score(make_stock(), ind, df)
+        score = calculate_long_volume_score(make_stock(), ind, df).total
         assert 0 <= score <= config.LONG_VOLUME_WEIGHT
 
     def test_strong_accumulation_scores_positive(self):
         # All up days with 4× volume → accumulation ratio high
         df = self._accum_df(up_vol=4_000_000, down_vol=500_000)
         ind = make_indicators({"Volume_Spike": 0.5})  # spike alone contributes 0
-        assert calculate_long_volume_score(make_stock(), ind, df) > 0
+        assert calculate_long_volume_score(make_stock(), ind, df).total > 0
 
 
 # ---------------------------------------------------------------------------
@@ -125,7 +128,7 @@ class TestLongVolumeScore:
 class TestLongMomentumScore:
     def test_returns_int(self):
         df = make_df([100.0] * 25)
-        assert isinstance(calculate_long_momentum_score(make_stock(), make_indicators(), df), int)
+        assert isinstance(calculate_long_momentum_score(make_stock(), make_indicators(), df).total, int)
 
     def test_score_capped_at_long_momentum_weight(self):
         # Best case: RSI 55, 20d return >5%, near 52w high, strong RS
@@ -133,7 +136,7 @@ class TestLongMomentumScore:
         df = make_df(closes)
         stock = make_stock(price=closes[-1])
         ind = make_indicators({"RSI": 55.0})
-        score = calculate_long_momentum_score(stock, ind, df, rs_value=4.0)
+        score = calculate_long_momentum_score(stock, ind, df, rs_value=4.0).total
         assert score <= config.LONG_MOMENTUM_WEIGHT
 
     def test_score_non_negative(self):
@@ -142,31 +145,31 @@ class TestLongMomentumScore:
         df = make_df(closes)
         stock = make_stock(price=closes[-1])
         ind = make_indicators({"RSI": 35.0})
-        score = calculate_long_momentum_score(stock, ind, df, rs_value=-3.0)
+        score = calculate_long_momentum_score(stock, ind, df, rs_value=-3.0).total
         assert score >= 0
 
     def test_rsi_50_65_ideal_zone_scores_highest(self):
         # RSI 55 (ideal) > RSI 68 (extended) > RSI 47 (borderline)
         df = make_df([100.0] * 25)
         stock = make_stock()
-        s_ideal    = calculate_long_momentum_score(stock, make_indicators({"RSI": 55.0}), df)
-        s_extended = calculate_long_momentum_score(stock, make_indicators({"RSI": 68.0}), df)
-        s_border   = calculate_long_momentum_score(stock, make_indicators({"RSI": 47.0}), df)
+        s_ideal    = calculate_long_momentum_score(stock, make_indicators({"RSI": 55.0}), df).total
+        s_extended = calculate_long_momentum_score(stock, make_indicators({"RSI": 68.0}), df).total
+        s_border   = calculate_long_momentum_score(stock, make_indicators({"RSI": 47.0}), df).total
         assert s_ideal > s_extended
         assert s_ideal > s_border
 
     def test_rsi_overbought_above_70_scores_less_than_ideal(self):
         df = make_df([100.0] * 25)
         stock = make_stock()
-        s_ideal     = calculate_long_momentum_score(stock, make_indicators({"RSI": 55.0}), df)
-        s_overbought = calculate_long_momentum_score(stock, make_indicators({"RSI": 75.0}), df)
+        s_ideal      = calculate_long_momentum_score(stock, make_indicators({"RSI": 55.0}), df).total
+        s_overbought = calculate_long_momentum_score(stock, make_indicators({"RSI": 75.0}), df).total
         assert s_ideal > s_overbought
 
     def test_rsi_below_40_penalised_vs_neutral(self):
         df = make_df([100.0] * 25)
         stock = make_stock()
-        s_weak = calculate_long_momentum_score(stock, make_indicators({"RSI": 35.0}), df)
-        s_ok   = calculate_long_momentum_score(stock, make_indicators({"RSI": 55.0}), df)
+        s_weak = calculate_long_momentum_score(stock, make_indicators({"RSI": 35.0}), df).total
+        s_ok   = calculate_long_momentum_score(stock, make_indicators({"RSI": 55.0}), df).total
         assert s_ok > s_weak
 
     def test_period_rsi_takes_priority_over_indicators_rsi(self):
@@ -174,8 +177,8 @@ class TestLongMomentumScore:
         stock = make_stock()
         # indicators RSI=35 (bad), period_rsi=55 (good) → should score like 55
         ind = make_indicators({"RSI": 35.0})
-        s_with_period = calculate_long_momentum_score(stock, ind, df, period_rsi=55.0)
-        s_from_ind    = calculate_long_momentum_score(stock, ind, df, period_rsi=None)
+        s_with_period = calculate_long_momentum_score(stock, ind, df, period_rsi=55.0).total
+        s_from_ind    = calculate_long_momentum_score(stock, ind, df, period_rsi=None).total
         assert s_with_period > s_from_ind
 
     def test_strong_20d_return_scores_more_than_flat(self):
@@ -185,51 +188,59 @@ class TestLongMomentumScore:
         df_flat = make_df(closes_flat)
         stock = make_stock(price=closes_up[-1])
         ind = make_indicators({"RSI": 55.0})
-        assert (calculate_long_momentum_score(stock, ind, df_up) >
-                calculate_long_momentum_score(make_stock(price=100.0), ind, df_flat))
+        assert (calculate_long_momentum_score(stock, ind, df_up).total >
+                calculate_long_momentum_score(make_stock(price=100.0), ind, df_flat).total)
 
-    def test_negative_20d_return_penalised(self):
-        closes_down = [110.0] * 230 + [104.0 - i * 0.2 for i in range(22)]  # <-5% over 20d
+    def test_negative_60d_return_penalised(self):
+        # Sharp crash: flat at 100, spike to 140, crash to 85 — 60d return very negative
+        # and >35% below 52w high (outside approaching zone → no proximity bonus)
+        closes_down = [100.0] * 190 + [140.0] * 30 + [85.0] * 32
         closes_flat = [100.0] * 252
         df_down = make_df(closes_down)
         df_flat = make_df(closes_flat)
         ind = make_indicators({"RSI": 55.0})
-        s_down = calculate_long_momentum_score(make_stock(price=closes_down[-1]), ind, df_down)
-        s_flat = calculate_long_momentum_score(make_stock(price=100.0),            ind, df_flat)
+        s_down = calculate_long_momentum_score(make_stock(price=85.0),  ind, df_down).total
+        s_flat = calculate_long_momentum_score(make_stock(price=100.0), ind, df_flat).total
         assert s_flat > s_down
 
-    def test_near_52w_high_scores_more_than_far_below(self):
-        # near high: steady uptrend — current price ~at 52w high
-        closes_near = [95.0 + i * 0.025 for i in range(252)]
-        # far below: big drop at end — current price 10% below 52w high
-        closes_far  = [100.0] * 200 + [115.0] * 30 + [103.0] * 22
-        df_near = make_df(closes_near)
-        df_far  = make_df(closes_far)
+    def test_52w_approaching_zone_scores_best(self):
+        # Best zone: 5-15% below 52w high (approaching breakout, room to run)
+        # Stock peaked at 115, now at 103 → ~10.4% below → best zone
+        closes_approaching = [100.0] * 200 + [115.0] * 30 + [103.0] * 22
+        # At resistance: steady uptrend, current price ≈ 52w high → 0 pts for 52w
+        closes_at_high = [95.0 + i * 0.025 for i in range(252)]
+        # Too far below: stock dropped 30% from 52w high → 0 pts
+        closes_far = [100.0] * 200 + [130.0] * 30 + [88.0] * 22
+        df_approaching = make_df(closes_approaching)
+        df_at_high     = make_df(closes_at_high)
+        df_far         = make_df(closes_far)
         ind = make_indicators({"RSI": 55.0})
-        s_near = calculate_long_momentum_score(make_stock(price=closes_near[-1]), ind, df_near)
-        s_far  = calculate_long_momentum_score(make_stock(price=103.0),           ind, df_far)
-        assert s_near > s_far
+        s_approaching = calculate_long_momentum_score(make_stock(price=103.0),              ind, df_approaching).total
+        s_at_high     = calculate_long_momentum_score(make_stock(price=closes_at_high[-1]), ind, df_at_high).total
+        s_far         = calculate_long_momentum_score(make_stock(price=88.0),               ind, df_far).total
+        assert s_approaching > s_at_high
+        assert s_approaching > s_far
 
     def test_works_without_df(self):
         stock = make_stock()
         ind   = make_indicators({"RSI": 55.0})
-        score = calculate_long_momentum_score(stock, ind, df=None)
+        score = calculate_long_momentum_score(stock, ind, df=None).total
         assert 0 <= score <= config.LONG_MOMENTUM_WEIGHT
 
     def test_rs_positive_increases_score(self):
         df = make_df([100.0] * 25)
         stock = make_stock()
         ind = make_indicators({"RSI": 55.0})
-        s_rs   = calculate_long_momentum_score(stock, ind, df, rs_value=3.5)
-        s_no   = calculate_long_momentum_score(stock, ind, df, rs_value=None)
+        s_rs   = calculate_long_momentum_score(stock, ind, df, rs_value=3.5).total
+        s_no   = calculate_long_momentum_score(stock, ind, df, rs_value=None).total
         assert s_rs >= s_no
 
     def test_rs_negative_decreases_score(self):
         df = make_df([100.0] * 25)
         stock = make_stock()
         ind = make_indicators({"RSI": 55.0})
-        s_neg  = calculate_long_momentum_score(stock, ind, df, rs_value=-2.5)
-        s_none = calculate_long_momentum_score(stock, ind, df, rs_value=None)
+        s_neg  = calculate_long_momentum_score(stock, ind, df, rs_value=-2.5).total
+        s_none = calculate_long_momentum_score(stock, ind, df, rs_value=None).total
         assert s_none >= s_neg
 
     def test_rs_thresholds_ordered(self):
@@ -238,7 +249,7 @@ class TestLongMomentumScore:
         stock = make_stock()
         ind = make_indicators({"RSI": 55.0})
         scores = [
-            calculate_long_momentum_score(stock, ind, df, rs_value=v)
+            calculate_long_momentum_score(stock, ind, df, rs_value=v).total
             for v in [3.5, 2.5, 1.5, 0.5]
         ]
         assert scores == sorted(scores, reverse=True)
@@ -261,93 +272,156 @@ class TestLongTechnicalScore:
     def test_returns_int(self):
         df  = make_df([100.0] * 10)
         ind = make_indicators({"ADX": 32.0, "Close": 100.0})
-        assert isinstance(calculate_long_technical_score(ind, df), int)
+        assert isinstance(calculate_long_technical_score(ind, df).total, int)
 
     def test_score_capped_at_long_technical_weight(self):
         # Best case: comfortably above SMA200, at 52w high, above SMA50, strong ADX
         df  = self._df_with_sma200(current_price=110.0, sma200_price=100.0)
         ind = make_indicators({"ADX": 35.0, "SMA_50": 95.0, "Close": 110.0})
-        assert calculate_long_technical_score(ind, df) <= config.LONG_TECHNICAL_WEIGHT
+        assert calculate_long_technical_score(ind, df).total <= config.LONG_TECHNICAL_WEIGHT
 
-    def test_adx_below_20_returns_zero(self):
+    def test_adx_below_15_returns_zero(self):
         df  = make_df([100.0] * 210)
-        ind = make_indicators({"ADX": 18.0, "Close": 100.0})
-        assert calculate_long_technical_score(ind, df) == 0
+        ind = make_indicators({"ADX": 12.0, "Close": 100.0})
+        assert calculate_long_technical_score(ind, df).total == 0
 
-    def test_adx_exactly_20_passes_gate(self):
-        # adx < 20 check: ADX=20 is NOT < 20, so it passes (with 50% penalty)
+    def test_adx_15_to_20_applies_30pct_penalty(self):
+        # ADX=18: weak trend → 30% penalty vs ADX=35: full score
         df  = self._df_with_sma200(current_price=110.0, sma200_price=100.0)
-        ind = make_indicators({"ADX": 20.0, "SMA_50": 95.0, "Close": 110.0})
-        assert calculate_long_technical_score(ind, df) > 0
+        ind_weak   = make_indicators({"ADX": 18.0, "SMA_50": 95.0, "Close": 110.0})
+        ind_strong = make_indicators({"ADX": 35.0, "SMA_50": 95.0, "Close": 110.0})
+        s_weak   = calculate_long_technical_score(ind_weak,   df).total
+        s_strong = calculate_long_technical_score(ind_strong, df).total
+        assert s_weak > 0                   # no longer zero
+        assert s_strong > s_weak           # still penalized vs confirmed trend
 
-    def test_adx_20_to_30_applies_50pct_penalty(self):
+    def test_adx_20_to_30_applies_penalty(self):
         df  = self._df_with_sma200(current_price=110.0, sma200_price=100.0)
         ind_forming = make_indicators({"ADX": 25.0, "SMA_50": 95.0, "Close": 110.0})
         ind_strong  = make_indicators({"ADX": 35.0, "SMA_50": 95.0, "Close": 110.0})
-        s_forming = calculate_long_technical_score(ind_forming, df)
-        s_strong  = calculate_long_technical_score(ind_strong,  df)
+        s_forming = calculate_long_technical_score(ind_forming, df).total
+        s_strong  = calculate_long_technical_score(ind_strong,  df).total
         assert s_strong > s_forming
 
     def test_no_adx_skips_gate(self):
         df  = self._df_with_sma200(current_price=110.0, sma200_price=100.0)
         ind = make_indicators({"ADX": None, "SMA_50": 95.0, "Close": 110.0})
         # No ADX → gate skipped → should score positively from SMA200 + 52w
-        assert calculate_long_technical_score(ind, df) > 0
+        assert calculate_long_technical_score(ind, df).total > 0
 
-    def test_above_sma200_by_5pct_scores_max_sma_block(self):
-        # +6% above SMA200 → top tier (40% of weight = 14 pts)
-        df  = self._df_with_sma200(current_price=106.0, sma200_price=100.0)
-        ind_strong = make_indicators({"ADX": 32.0, "SMA_50": None, "Close": 106.0})
-        # just above SMA200 (+1.5%)
-        df_weak   = self._df_with_sma200(current_price=101.5, sma200_price=100.0)
-        ind_weak  = make_indicators({"ADX": 32.0, "SMA_50": None, "Close": 101.5})
-        assert (calculate_long_technical_score(ind_strong, df_strong := df) >
-                calculate_long_technical_score(ind_weak,   df_weak))
+    def test_confirmed_breakout_scores_best_sma200_zone(self):
+        # 10-20% above SMA200 = confirmed breakout (best zone = 55% of weight)
+        # 1-10% above = fresh cross, risky (40% of weight)
+        df_confirmed = self._df_with_sma200(current_price=115.0, sma200_price=100.0)  # +15%
+        df_fresh     = self._df_with_sma200(current_price=106.0, sma200_price=100.0)  # +6%
+        ind_confirmed = make_indicators({"ADX": 32.0, "SMA_50": None, "Close": 115.0})
+        ind_fresh     = make_indicators({"ADX": 32.0, "SMA_50": None, "Close": 106.0})
+        assert (calculate_long_technical_score(ind_confirmed, df_confirmed).total >
+                calculate_long_technical_score(ind_fresh,     df_fresh).total)
+
+    def test_fresh_breakout_scores_more_than_extended(self):
+        # 1-10% above SMA200 (40% weight) > >20% above (20% weight)
+        df_fresh    = self._df_with_sma200(current_price=106.0, sma200_price=100.0)   # +6%
+        df_extended = self._df_with_sma200(current_price=125.0, sma200_price=100.0)   # +25%
+        ind_fresh    = make_indicators({"ADX": 32.0, "SMA_50": None, "Close": 106.0})
+        ind_extended = make_indicators({"ADX": 32.0, "SMA_50": None, "Close": 125.0})
+        assert (calculate_long_technical_score(ind_fresh,    df_fresh).total >
+                calculate_long_technical_score(ind_extended, df_extended).total)
 
     def test_below_sma200_penalised(self):
         df_above = self._df_with_sma200(current_price=106.0, sma200_price=100.0)
         df_below = self._df_with_sma200(current_price=94.0,  sma200_price=100.0)
         ind_above = make_indicators({"ADX": 32.0, "SMA_50": None, "Close": 106.0})
         ind_below = make_indicators({"ADX": 32.0, "SMA_50": None, "Close": 94.0})
-        assert (calculate_long_technical_score(ind_above, df_above) >
-                calculate_long_technical_score(ind_below, df_below))
+        assert (calculate_long_technical_score(ind_above, df_above).total >
+                calculate_long_technical_score(ind_below, df_below).total)
 
     def test_above_sma50_scores_more_than_below(self):
         df = make_df([100.0] * 10)
         ind_above = make_indicators({"ADX": 32.0, "SMA_50": 95.0,  "Close": 100.0})
         ind_below = make_indicators({"ADX": 32.0, "SMA_50": 105.0, "Close": 100.0})
-        assert (calculate_long_technical_score(ind_above, df) >
-                calculate_long_technical_score(ind_below, df))
+        assert (calculate_long_technical_score(ind_above, df).total >
+                calculate_long_technical_score(ind_below, df).total)
 
-    def test_at_52w_high_scores_more_than_far_below(self):
-        # At 52w high: current = 52w max
-        closes_at  = [100.0] * 252
-        closes_far = [100.0] * 200 + [115.0] * 30 + [103.0] * 22   # current 10% below 52w
-        highs_at   = [c * 1.001 for c in closes_at]   # highs just above close → 52w high ≈ close
-        highs_far  = [c * 1.01  for c in closes_far]
-        df_at  = make_df(closes_at,  highs=highs_at)
-        df_far = make_df(closes_far, highs=highs_far)
-        ind_at  = make_indicators({"ADX": 32.0, "SMA_50": None, "Close": 100.0})
-        ind_far = make_indicators({"ADX": 32.0, "SMA_50": None, "Close": 103.0})
-        assert (calculate_long_technical_score(ind_at,  df_at) >
-                calculate_long_technical_score(ind_far, df_far))
+    def test_52w_high_not_in_technical_score(self):
+        # 52w high proximity is in momentum score, not technical.
+        # Two stocks with same SMA200 position, same trend direction, but different 52w distance
+        # should score equally on the technical component.
+        # Both use steady uptrend so +DI/-DI direction filter is identical.
+        # Same closes = same SMA200 = same SMA200 zone; only highs differ (52w distance)
+        closes    = [100.0 + i * 0.1 for i in range(252)]
+        highs_at  = [c * 1.001 for c in closes]                          # near 52w high
+        highs_far = [c * 1.5 for c in closes[:150]] + [c * 1.001 for c in closes[150:]]  # early spike → far from 52w high
+        df_at  = make_df(closes, highs=highs_at)
+        df_far = make_df(closes, highs=highs_far)
+        ind    = make_indicators({"ADX": 32.0, "SMA_50": None, "Close": closes[-1]})
+        assert (calculate_long_technical_score(ind, df_at).total ==
+                calculate_long_technical_score(ind, df_far).total)
+
+    def _df_with_adx_col(self, current_price, sma200_price, adx_history):
+        """Build SMA200-anchored df with explicit ADX column. adx_history = last N ADX values."""
+        df = self._df_with_sma200(current_price, sma200_price)
+        n = len(df)
+        pad = [float('nan')] * (n - len(adx_history))
+        df['ADX'] = pad + list(adx_history)
+        return df
+
+    def test_high_adx_rising_no_penalty(self):
+        # ADX=45 rising (was 38 five bars ago, slope=+7) → no penalty
+        # Should equal ADX=35 with no df ADX column (both get full score)
+        adx_rising = [38.0] * 6 + [45.0]   # iloc[-6]=38, current=45, slope=+7
+        df_rising = self._df_with_adx_col(115.0, 100.0, adx_rising)
+        df_flat   = self._df_with_sma200(115.0, 100.0)  # no ADX col → slope check skipped
+
+        ind_rising = make_indicators({"ADX": 45.0, "SMA_50": 95.0, "Close": 115.0})
+        ind_flat   = make_indicators({"ADX": 35.0, "SMA_50": 95.0, "Close": 115.0})
+
+        assert (calculate_long_technical_score(ind_rising, df_rising) ==
+                calculate_long_technical_score(ind_flat,   df_flat))
+
+    def test_high_adx_falling_fast_penalized(self):
+        # ADX=42 falling fast (was 50 five bars ago, slope=−8) → 20% penalty
+        # Should score less than stable ADX=35
+        adx_falling = [50.0] * 6 + [42.0]  # iloc[-6]=50, current=42, slope=−8
+        df_falling = self._df_with_adx_col(115.0, 100.0, adx_falling)
+        df_flat    = self._df_with_sma200(115.0, 100.0)
+
+        ind_falling = make_indicators({"ADX": 42.0, "SMA_50": 95.0, "Close": 115.0})
+        ind_flat    = make_indicators({"ADX": 35.0, "SMA_50": 95.0, "Close": 115.0})
+
+        assert (calculate_long_technical_score(ind_falling, df_falling) <
+                calculate_long_technical_score(ind_flat,    df_flat))
+
+    def test_high_adx_declining_slightly_applies_light_penalty(self):
+        # ADX=40 declining slightly (slope=−3) → 10% penalty, not 20%
+        # Should score between stable ADX=35 (no penalty) and fast-falling ADX
+        adx_slow = [43.0] * 6 + [40.0]    # slope=−3 → light penalty
+        adx_fast = [50.0] * 6 + [42.0]    # slope=−8 → heavy penalty
+        df_slow = self._df_with_adx_col(115.0, 100.0, adx_slow)
+        df_fast = self._df_with_adx_col(115.0, 100.0, adx_fast)
+
+        ind_slow = make_indicators({"ADX": 40.0, "SMA_50": 95.0, "Close": 115.0})
+        ind_fast = make_indicators({"ADX": 42.0, "SMA_50": 95.0, "Close": 115.0})
+
+        assert (calculate_long_technical_score(ind_slow, df_slow) >
+                calculate_long_technical_score(ind_fast, df_fast))
 
     def test_score_non_negative(self):
         # Worst case: below SMA200, below SMA50, ADX 25 (forming), far from 52w high
         df  = self._df_with_sma200(current_price=88.0, sma200_price=100.0)
         ind = make_indicators({"ADX": 25.0, "SMA_50": 105.0, "Close": 88.0})
-        assert calculate_long_technical_score(ind, df) >= 0
+        assert calculate_long_technical_score(ind, df).total >= 0
 
     def test_df_none_skips_sma200_and_52w_blocks(self):
         ind = make_indicators({"ADX": 32.0, "SMA_50": 95.0, "Close": 100.0})
-        score = calculate_long_technical_score(ind, df=None)
+        score = calculate_long_technical_score(ind, df=None).total
         # Only SMA50 block runs → positive but much less than full score
         assert 0 <= score <= config.LONG_TECHNICAL_WEIGHT
 
     def test_short_df_under_200_skips_sma200_block(self):
         df  = make_df([100.0] * 100)   # <200 rows → SMA200 block skipped
         ind = make_indicators({"ADX": 32.0, "SMA_50": 95.0, "Close": 100.0})
-        score = calculate_long_technical_score(ind, df)
+        score = calculate_long_technical_score(ind, df).total
         assert 0 <= score <= config.LONG_TECHNICAL_WEIGHT
 
 
@@ -365,13 +439,13 @@ class TestLongFundamentalsScore:
     def test_score_0_gives_zero(self):
         assert calculate_long_fundamentals_score(make_fund_result(0)) == 0
 
-    def test_score_3_gives_18(self):
-        # 3/5 * 30 = 18
-        assert calculate_long_fundamentals_score(make_fund_result(3)) == 18
+    def test_score_3_gives_6(self):
+        # 3/5 * 10 = 6
+        assert calculate_long_fundamentals_score(make_fund_result(3)) == 6
 
-    def test_score_1_gives_6(self):
-        # 1/5 * 30 = 6
-        assert calculate_long_fundamentals_score(make_fund_result(1)) == 6
+    def test_score_1_gives_2(self):
+        # 1/5 * 10 = 2
+        assert calculate_long_fundamentals_score(make_fund_result(1)) == 2
 
     def test_none_result_gives_zero(self):
         assert calculate_long_fundamentals_score(None) == 0

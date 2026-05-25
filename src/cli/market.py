@@ -220,11 +220,23 @@ def _display_backtest_report(run_id: str, show_holding_breakdown: bool = False):
     
     stats_table.add_row("Total signals", str(summary["total"]))
     stats_table.add_row("Win rate", f"{summary['win_rate']:.1f}%")
-    stats_table.add_row("Avg return (wins)", f"+{summary['avg_return']:.2f}%")
-    stats_table.add_row("Avg loss (losses)", f"{summary['avg_loss']:.2f}%")
-    stats_table.add_row("Risk/Reward", f"{summary['risk_reward']:.2f}")
+    avg_ret = summary['avg_return']
+    avg_loss = summary['avg_loss']
+    rr = summary['risk_reward']
+    stats_table.add_row("Avg return (wins)", f"+{avg_ret:.2f}%" if avg_ret is not None else "—")
+    stats_table.add_row("Avg loss (losses)", f"{avg_loss:.2f}%" if avg_loss is not None else "—")
+    stats_table.add_row("Risk/Reward", f"{rr:.2f}" if rr is not None else "—")
     if run.best_holding_days:
         stats_table.add_row("Best holding period", f"{run.best_holding_days} days")
+    if run.nifty_return_pct is not None:
+        stats_table.add_row("─" * 22, "─" * 10)
+        stats_table.add_row("Nifty (period)", f"{run.nifty_return_pct:+.2f}%")
+    if run.alpha_pct is not None:
+        alpha_color = "green" if run.alpha_pct > 0 else "red"
+        stats_table.add_row("Alpha (per trade)", f"[{alpha_color}]{run.alpha_pct:+.2f}%[/{alpha_color}]")
+    if run.sharpe_ratio is not None:
+        sharpe_color = "green" if run.sharpe_ratio > 1.0 else "yellow" if run.sharpe_ratio > 0 else "red"
+        stats_table.add_row("Sharpe (annualized)", f"[{sharpe_color}]{run.sharpe_ratio:.2f}[/{sharpe_color}]")
     
     console.print(stats_table)
     console.print()

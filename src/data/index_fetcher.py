@@ -28,7 +28,7 @@ class IndexFetcher:
 
     _NSE_CACHE_DIR = Path("data/cache")  # NSE library needs a real dir for cookie storage
     INDICES_FILE = Path("data/indices.json")
-    CACHE_TTL_HOURS = 24
+    CACHE_TTL_HOURS = 168  # 7 days — index constituents change weekly at most
 
     def __init__(self):
         self._NSE_CACHE_DIR.mkdir(parents=True, exist_ok=True)

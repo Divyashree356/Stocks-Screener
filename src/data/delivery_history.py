@@ -26,6 +26,17 @@ def _get_conn() -> sqlite3.Connection:
             UNIQUE(symbol, date)
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS delivery_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS delivery_bulk_dates (
+            date TEXT PRIMARY KEY
+        )
+    """)
     conn.commit()
     return conn
 
@@ -63,6 +74,9 @@ def get_delivery_zscore(symbol: str, min_days: int = None) -> Optional[float]:
             return None
 
         values = [r[0] for r in rows]
+        if sum(1 for v in values if v > 0) < cfg.DELIVERY_MIN_NONZERO_DAYS:
+            return None
+
         latest = values[0]
         mean = sum(values) / len(values)
         variance = sum((v - mean) ** 2 for v in values) / (len(values) - 1)
@@ -195,6 +209,8 @@ def get_delivery_zscore_as_of(symbol: str, as_of_date: date, min_days: int = Non
 
         latest = float(today_row[0])
         values = [r[0] for r in rows]
+        if sum(1 for v in values if v > 0) < cfg.DELIVERY_MIN_NONZERO_DAYS:
+            return None
         mean = sum(values) / len(values)
         variance = sum((v - mean) ** 2 for v in values) / (len(values) - 1) if len(values) > 1 else 0
         std = variance ** 0.5
@@ -219,6 +235,264 @@ def get_historical_delivery(symbol: str, trade_date: date) -> Optional[float]:
         return float(row[0]) if row else None
     except Exception as e:
         logger.debug(f"get_historical_delivery failed {symbol} {trade_date}: {e}")
+        return None
+
+
+def bulk_refresh_delivery() -> int:
+    """Fetch full-market bhavcopy (all EQ stocks) for missing trading days and prune old rows.
+
+    First ever run: backfills 90 trading days (~130 calendar days).
+    Subsequent runs: fetches only days since last refresh (typically 1 day).
+    Skips entirely if already run today.
+    Prunes rows older than 85 calendar days after successful fetch.
+    Returns total rows inserted.
+    """
+    import requests
+
+    try:
+        with _get_conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM delivery_meta WHERE key = 'last_refresh'"
+            ).fetchone()
+        last_refresh = date.fromisoformat(row[0]) if row else None
+    except Exception as e:
+        logger.debug(f"bulk_refresh_delivery: meta read failed: {e}")
+        last_refresh = None
+
+    today = date.today()
+    if last_refresh == today:
+        logger.debug("bulk_refresh_delivery: already refreshed today, skipping")
+        return 0
+
+    # First run: go back far enough for 90 trading days (~130 calendar days)
+    # Subsequent runs: go back from last_refresh
+    if last_refresh is None:
+        fetch_from = today - timedelta(days=130)
+    else:
+        fetch_from = last_refresh
+
+    try:
+        session = requests.Session()
+        session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.5",
+            "Referer": "https://www.nseindia.com",
+        })
+        try:
+            session.get("https://www.nseindia.com", timeout=10)
+        except Exception:
+            pass
+
+        stored = 0
+        check_date = fetch_from
+
+        while check_date < today:
+            if check_date.weekday() >= 5:
+                check_date += timedelta(days=1)
+                continue
+
+            date_iso = check_date.isoformat()
+
+            # Skip only if this date was previously bulk-fetched (full 1800-stock download)
+            # Dates partially populated via record_delivery() are NOT in delivery_bulk_dates
+            with _get_conn() as conn:
+                bulk_done = conn.execute(
+                    "SELECT 1 FROM delivery_bulk_dates WHERE date = ?", (date_iso,)
+                ).fetchone()
+            if bulk_done:
+                check_date += timedelta(days=1)
+                continue
+
+            date_str = check_date.strftime("%d%m%Y")
+            url = f"https://archives.nseindia.com/products/content/sec_bhavdata_full_{date_str}.csv"
+
+            try:
+                resp = session.get(url, timeout=15)
+                if resp.status_code != 200:
+                    check_date += timedelta(days=1)
+                    continue
+
+                lines = resp.text.splitlines()
+                if not lines:
+                    check_date += timedelta(days=1)
+                    continue
+
+                header = [h.strip() for h in lines[0].split(",")]
+                try:
+                    sym_idx    = header.index("SYMBOL")
+                    series_idx = header.index("SERIES")
+                    deliv_idx  = header.index("DELIV_PER")
+                except ValueError:
+                    logger.debug(f"bulk_refresh {date_str}: unexpected header: {header[:5]}")
+                    check_date += timedelta(days=1)
+                    continue
+
+                day_stored = 0
+                with _get_conn() as conn:
+                    for line in lines[1:]:
+                        parts = [p.strip() for p in line.split(",")]
+                        if len(parts) <= max(sym_idx, series_idx, deliv_idx):
+                            continue
+                        if parts[series_idx] != "EQ":
+                            continue
+                        try:
+                            pct = float(parts[deliv_idx])
+                            conn.execute(
+                                "INSERT OR IGNORE INTO delivery_history (symbol, date, delivery_pct) VALUES (?, ?, ?)",
+                                (parts[sym_idx], date_iso, pct),
+                            )
+                            day_stored += 1
+                        except (ValueError, IndexError):
+                            pass
+                    conn.execute(
+                        "INSERT OR IGNORE INTO delivery_bulk_dates (date) VALUES (?)", (date_iso,)
+                    )
+
+                stored += day_stored
+                logger.debug(f"bulk_refresh {date_str}: stored {day_stored} rows")
+
+            except Exception as exc:
+                logger.debug(f"bulk_refresh fetch {date_str} failed: {exc}")
+
+            check_date += timedelta(days=1)
+
+        # Prune rows older than 85 calendar days (≈ 60 trading days)
+        if stored > 0 or last_refresh is not None:
+            cutoff = (today - timedelta(days=85)).isoformat()
+            with _get_conn() as conn:
+                conn.execute("DELETE FROM delivery_history WHERE date < ?", (cutoff,))
+                conn.execute("DELETE FROM delivery_bulk_dates WHERE date < ?", (cutoff,))
+
+        # Record last refresh date
+        with _get_conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO delivery_meta (key, value) VALUES ('last_refresh', ?)",
+                (today.isoformat(),),
+            )
+
+        logger.info(f"bulk_refresh_delivery: stored {stored} rows, pruned rows before {cutoff if stored > 0 or last_refresh is not None else 'n/a'}")
+        return stored
+
+    except Exception as e:
+        logger.debug(f"bulk_refresh_delivery failed: {e}")
+        return 0
+
+
+def get_delivery_trend_score_as_of(symbol: str, as_of_date: date, min_signal_coverage: int = 15) -> Optional[int]:
+    """Same as get_delivery_trend_score but anchored to as_of_date — no look-ahead bias.
+
+    Used by paper trader: fetches the 60 rows before as_of_date so the score
+    reflects only data available on the signal date.
+    """
+    try:
+        with _get_conn() as conn:
+            rows = conn.execute(
+                "SELECT delivery_pct FROM delivery_history WHERE symbol = ? AND date < ? ORDER BY date DESC LIMIT 60",
+                (symbol.upper(), as_of_date.isoformat()),
+            ).fetchall()
+
+        if len(rows) < min_signal_coverage:
+            return None
+
+        values = [r[0] for r in rows]
+        signal_vals = values[:20]
+        baseline_vals = values[20:]
+
+        if len(signal_vals) < min_signal_coverage:
+            return None
+        if len(baseline_vals) < 10:
+            return None
+
+        signal_mean = sum(signal_vals) / len(signal_vals)
+        baseline_mean = sum(baseline_vals) / len(baseline_vals)
+
+        if baseline_mean == 0:
+            return 0
+
+        variance = sum((v - baseline_mean) ** 2 for v in baseline_vals) / (len(baseline_vals) - 1)
+        baseline_std = variance ** 0.5
+
+        if baseline_std == 0:
+            ratio = signal_mean / baseline_mean
+            if ratio >= 1.3:
+                return 3
+            elif ratio >= 1.15:
+                return 2
+            elif ratio >= 1.0:
+                return 1
+            return 0
+
+        z = (signal_mean - baseline_mean) / baseline_std
+        if z >= 1.5:
+            return 3
+        elif z >= 0.8:
+            return 2
+        elif z >= 0.2:
+            return 1
+        return 0
+
+    except Exception as e:
+        logger.debug(f"get_delivery_trend_score_as_of failed {symbol} {as_of_date}: {e}")
+        return None
+
+
+def get_delivery_trend_score(symbol: str, min_signal_coverage: int = 15) -> Optional[int]:
+    """Sustained delivery trend score for long mode (0-3 pts).
+
+    Compares average delivery % over last 20 trading days vs the 21-60 day baseline
+    for the same stock. High recent average relative to baseline = institutional accumulation.
+
+    Returns None if insufficient data (fewer than min_signal_coverage days in signal window,
+    or fewer than 10 days in baseline window).
+    """
+    try:
+        with _get_conn() as conn:
+            rows = conn.execute(
+                "SELECT delivery_pct FROM delivery_history WHERE symbol = ? ORDER BY date DESC LIMIT 60",
+                (symbol.upper(),),
+            ).fetchall()
+
+        if len(rows) < min_signal_coverage:
+            return None
+
+        values = [r[0] for r in rows]
+        signal_vals = values[:max(20, min_signal_coverage)]
+        baseline_vals = values[max(20, min_signal_coverage):]
+        if len(baseline_vals) < 10:
+            return None
+
+        signal_mean = sum(signal_vals) / len(signal_vals)
+        baseline_mean = sum(baseline_vals) / len(baseline_vals)
+
+        if baseline_mean == 0:
+            return 0
+
+        variance = sum((v - baseline_mean) ** 2 for v in baseline_vals) / (len(baseline_vals) - 1)
+        baseline_std = variance ** 0.5
+
+        if baseline_std == 0:
+            # No variation in baseline — use simple ratio
+            ratio = signal_mean / baseline_mean
+            if ratio >= 1.3:
+                return 3
+            elif ratio >= 1.15:
+                return 2
+            elif ratio >= 1.0:
+                return 1
+            return 0
+
+        z = (signal_mean - baseline_mean) / baseline_std
+        if z >= 1.5:
+            return 3
+        elif z >= 0.8:
+            return 2
+        elif z >= 0.2:
+            return 1
+        return 0
+
+    except Exception as e:
+        logger.debug(f"get_delivery_trend_score failed {symbol}: {e}")
         return None
 
 
@@ -250,6 +524,18 @@ def bootstrap_bulk(symbols: list, start_date: date) -> int:
 
         while check_date < today:
             if check_date.weekday() >= 5:
+                check_date += timedelta(days=1)
+                continue
+
+            # skip only if this date was previously bulk-fetched — COUNT(*) > 0 is wrong because
+            # record_delivery() (live scan) inserts 1-2 rows per stock, making bootstrap skip the
+            # full bhavcopy download and leaving that date sparse in the DB
+            date_iso = check_date.isoformat()
+            with _get_conn() as conn:
+                bulk_done = conn.execute(
+                    "SELECT 1 FROM delivery_bulk_dates WHERE date = ?", (date_iso,)
+                ).fetchone()
+            if bulk_done:
                 check_date += timedelta(days=1)
                 continue
 
@@ -296,6 +582,10 @@ def bootstrap_bulk(symbols: list, start_date: date) -> int:
                             pass
 
                 stored += day_stored
+                with _get_conn() as conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO delivery_bulk_dates (date) VALUES (?)", (date_iso,)
+                    )
                 logger.debug(f"bootstrap_bulk {date_str}: stored {day_stored} rows")
 
             except Exception as exc:

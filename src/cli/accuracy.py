@@ -75,9 +75,41 @@ def accuracy():
         return t
 
     console.print()
+    console.print(_breakdown_table("By Mode", breakdown["by_mode"]))
     console.print(_breakdown_table("By Holding Tier", breakdown["by_tier"]))
     console.print(_breakdown_table("By Market Regime", breakdown["by_regime"]))
     console.print(_breakdown_table("By Confidence Band", breakdown["by_band"]))
+
+    # Component correlation (needs 10+ resolved to be meaningful)
+    if len(resolved) >= 10:
+        corr = accuracy_tracker.get_component_correlation(resolved)
+        corr_table = Table(title="Component → Win Correlation (live signals)", box=box.SIMPLE)
+        corr_table.add_column("Component", style="cyan")
+        corr_table.add_column("Wins avg", justify="right")
+        corr_table.add_column("Losses avg", justify="right")
+        corr_table.add_column("Signal", justify="left")
+        for comp, data in corr.items():
+            sig = data["signal"]
+            sig_color = "green" if "↑" in sig else "red" if "↓" in sig else "dim"
+            sig_str = f"[{sig_color}]{sig}[/{sig_color}]"
+            if comp == "volume" and "detail" in data:
+                d = data["detail"]
+                sig_str += (
+                    f"  [dim](spike {d['spike_w']:.1f}/{d['spike_l']:.1f}"
+                    f" | accum {d['accum_w']:.1f}/{d['accum_l']:.1f}"
+                    f" | delivery {d['delivery_w']:.1f}/{d['delivery_l']:.1f})[/dim]"
+                )
+            corr_table.add_row(
+                comp.capitalize(),
+                f"{data['wins_avg']:.1f}",
+                f"{data['losses_avg']:.1f}",
+                sig_str,
+            )
+        console.print()
+        console.print(corr_table)
+    else:
+        remaining = 10 - len(resolved)
+        console.print(f"\n[dim]Component correlation available after {remaining} more resolved signal(s).[/dim]")
 
     # Top 3 best / worst
     if summary["top_3_best"]:

@@ -5,6 +5,7 @@ from typing import Optional
 from rich.table import Table
 from rich import box
 
+import config
 from src.storage.profile import UserProfile
 from ._group import console
 
@@ -32,9 +33,15 @@ def _print_regime_header(regime: dict, min_confidence: int, upcoming_events: lis
     adx_str = f"{adx:.1f}" if adx > 0 else "N/A"
 
     if regime_name in ("SIDEWAYS", "BEAR", "UNKNOWN"):
-        threshold_part = f"  RS gate active (>+2%→BUY, >0%→WATCH) | base confidence: {min_confidence}"
+        buy_conf   = config.RS_BUY_CONFIDENCE_SIDEWAYS  if regime_name != "BEAR" else config.RS_BUY_CONFIDENCE_BEAR
+        watch_conf = config.RS_WATCH_CONFIDENCE_SIDEWAYS if regime_name != "BEAR" else config.RS_WATCH_CONFIDENCE_BEAR
+        threshold_part = (
+            f"  RS gate active (>+2%→BUY, >0%→WATCH)"
+            f" | base confidence: {buy_conf} (BUY) · {watch_conf} (WATCH)"
+        )
     else:
-        threshold_part = f"  threshold: {effective_threshold}" if adjustment != 0 else f"  threshold: {min_confidence}"
+        adj_str = f" (+{adjustment} {regime_name.lower()})" if adjustment != 0 else ""
+        threshold_part = f"  threshold: {effective_threshold}{adj_str}"
 
     pcr = regime.get("pcr")
     pcr_adj = regime.get("pcr_adjustment", 0)

@@ -138,6 +138,63 @@ class StockClient:
             print(f"Error parsing data for {symbol}: {e}")
             return None
     
+    def fetch_stock_fast(self, symbol: str, meta: Optional[dict] = None) -> Optional[Stock]:
+        """Lightweight fetch using fast_info only + pre-fetched sector/industry meta.
+
+        Skips ticker.info (heavy, rate-limited). Use during bulk scan where
+        fetch_meta_bulk has already populated sector/industry in DB cache.
+        volume_spike is omitted — scoring falls back to df-based Volume_Spike.
+        """
+        if not symbol.endswith((".NS", ".BO")):
+            symbol = f"{symbol}.NS"
+        meta = meta or {}
+        try:
+            fi = yf.Ticker(symbol).fast_info
+            current_price = fi.last_price
+            previous_close = fi.previous_close
+            if not current_price or not previous_close:
+                return None
+            change = current_price - previous_close
+            change_percent = (change / previous_close) * 100
+            try:
+                day_high = fi.day_high or 0
+                day_low = fi.day_low or 0
+                open_price = fi.open or 0
+            except Exception:
+                day_high = day_low = open_price = 0
+            try:
+                market_cap = fi.market_cap
+            except Exception:
+                market_cap = None
+            try:
+                volume = fi.last_volume or 0
+            except Exception:
+                volume = 0
+            exchange = "NSE" if symbol.endswith(".NS") else "BSE"
+            return Stock(
+                symbol=symbol,
+                company_name=meta.get("long_name") or symbol,
+                exchange=exchange,
+                current_price=current_price,
+                previous_close=previous_close,
+                open_price=open_price,
+                day_high=day_high,
+                day_low=day_low,
+                change=change,
+                change_percent=change_percent,
+                volume=volume,
+                avg_volume_20d=None,
+                volume_spike=None,
+                market_cap=market_cap,
+                pe_ratio=None,
+                sector=meta.get("sector"),
+                industry=meta.get("industry"),
+                timestamp=datetime.now(),
+            )
+        except Exception as e:
+            logger.debug(f"fetch_stock_fast failed {symbol}: {e}")
+            return None
+
     def fetch_meta_bulk(self, symbols: List[str]) -> dict:
         """Fetch static metadata (sector, industry, shares, earnings) for symbols.
 
@@ -216,14 +273,15 @@ class StockClient:
                 return sym, {}
 
         fetched: dict = {}
-        with ThreadPoolExecutor(max_workers=25) as executor:
+        with ThreadPoolExecutor(max_workers=10) as executor:
             futures = {executor.submit(_fetch_one, sym): sym for sym in misses}
             for future in as_completed(futures):
                 sym, meta = future.result()
-                fetched[sym] = meta
+                if meta:  # only store successful fetches — empty dict = failed, retry next run
+                    fetched[sym] = meta
                 result[sym] = meta
 
-        # 3. Write fetched back to DB
+        # 3. Write successful fetches back to DB (failures excluded — not poisoning daily cache)
         if fetched:
             conn = get_db()
             try:

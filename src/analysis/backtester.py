@@ -304,16 +304,17 @@ class BacktestRunner:
             signal = self._generate_signal_from_data(symbol, day, latest, prev, df, nifty_regime)
             
             # Apply regime-based confidence adjustment (same logic as live screener)
-            # Mirror live screener regime rules:
-            # sideways → raise threshold by REGIME_SIDEWAYS_ADJUSTMENT (not block — live scan doesn't block)
-            # bear/unknown → raise threshold by REGIME_BEAR_ADJUSTMENT
-            effective_threshold = self.min_confidence
-            if nifty_regime == "sideways":
+            # bull → lower to MIN_CONFIDENCE_BULL (65); sideways → +10; bear/unknown → +25
+            if nifty_regime == "bull":
+                effective_threshold = config.MIN_CONFIDENCE_BULL
+            elif nifty_regime == "sideways":
                 effective_threshold = self.min_confidence + config.REGIME_SIDEWAYS_ADJUSTMENT
             elif nifty_regime in ["bear", "unknown"]:
                 effective_threshold = self.min_confidence + config.REGIME_BEAR_ADJUSTMENT
                 if nifty_regime == "unknown":
                     logger.debug(f"Day {day}: insufficient history for regime — treating as bear")
+            else:
+                effective_threshold = self.min_confidence
 
             if signal and signal.confidence_score >= effective_threshold:
                 if self.mode == "auto":
@@ -437,9 +438,9 @@ class BacktestRunner:
                 calculate_swing_technical_score,
                 calculate_swing_pattern_score,
             )
-            volume_score, _, _ = calculate_swing_volume_score(stock, latest, df, delivery_pct=None)
-            momentum_score = calculate_swing_momentum_score(stock, latest, df)
-            technical_score = calculate_swing_technical_score(latest, support, resistance, period_rsi, df=df)
+            volume_score = calculate_swing_volume_score(stock, latest, df, delivery_pct=None).total
+            momentum_score = calculate_swing_momentum_score(stock, latest, df).total
+            technical_score = calculate_swing_technical_score(latest, support, resistance, period_rsi, df=df).total
             pattern_score, _close_pos, _pattern = calculate_swing_pattern_score(
                 stock, latest, support, resistance, df=df
             )
@@ -452,9 +453,9 @@ class BacktestRunner:
                 calculate_long_momentum_score,
                 calculate_long_technical_score,
             )
-            volume_score = calculate_long_volume_score(stock, latest, df)
-            momentum_score = calculate_long_momentum_score(stock, latest, df, period_rsi)
-            technical_score = calculate_long_technical_score(latest, df)
+            volume_score = calculate_long_volume_score(stock, latest, df, delivery_trend_score=None).total
+            momentum_score = calculate_long_momentum_score(stock, latest, df, period_rsi).total
+            technical_score = calculate_long_technical_score(latest, df).total
             pattern_score = 0
             raw_confidence = volume_score + momentum_score + technical_score
             # Normalize to 0-100: fundamentals unavailable in backtest, max = V+M+T = 70
@@ -467,10 +468,10 @@ class BacktestRunner:
             volume_score = min(vol_spike_score + accum_score + delivery_score, config.VOLUME_WEIGHT)
 
             # === 2. Momentum (ATR-normalised, same as live screener) ===
-            momentum_score = calculate_momentum_score(stock, latest, df, tier)
+            momentum_score = calculate_momentum_score(stock, latest, df, tier).total
 
             # === 3. Technical (RSI, MACD, BB, S/R, VWAP, ADX gate) ===
-            technical_score = calculate_technical_score(latest, support, resistance, tier, period_rsi, df=df, regime=market_regime)
+            technical_score = calculate_technical_score(latest, support, resistance, tier, period_rsi, df=df, regime=market_regime).total
 
             # === 4. Pattern (close position + trend alignment + candlestick bonus) ===
             pattern_score, _close_pos, _pattern = calculate_pattern_score(
@@ -494,6 +495,12 @@ class BacktestRunner:
             mcap_cat = _mcap_category(current_mcap * (historical_px / current_px))
         else:
             mcap_cat = _mcap_category(current_mcap)
+
+        if mode == "long":
+            from src.core.scoring_long import long_large_cap_gate
+            if long_large_cap_gate(confidence, mcap_cat):
+                return None
+
         _sl_large = config.MAX_STOP_LOSS_LARGE_CAP_LONG if tier == "long" else config.MAX_STOP_LOSS_LARGE_CAP
         _sl_midsmall = config.MAX_STOP_LOSS_MIDSMALL_CAP_LONG if tier == "long" else config.MAX_STOP_LOSS_MIDSMALL_CAP
         risk_metrics = indicators.get_dynamic_target(
@@ -522,6 +529,10 @@ class BacktestRunner:
         adx_at_signal = round(float(_adx_raw), 1) if _adx_raw is not None and not pd.isna(_adx_raw) else None
         _atr_raw = latest.get('ATR')
         atr_pct_at_signal = round(float(_atr_raw) / entry * 100, 3) if _atr_raw is not None and not pd.isna(_atr_raw) and entry > 0 else None
+
+        # ADX floor for swing — mirrors screener gate (weak trend → skip entry)
+        if mode == "swing" and (adx_at_signal is None or adx_at_signal < config.SWING_ADX_FLOOR):
+            return None
 
         return BacktestSignal(
             id=str(uuid.uuid4()),
@@ -611,6 +622,14 @@ class BacktestRunner:
             self._simulate_position(signal, nifty_data)
             progress.update(task_id, completed=i + 1)
     
+    @staticmethod
+    def _round_trip_cost_pct(trade_value: float) -> float:
+        """Net cost % for one round-trip trade (buy + sell) at given ₹ trade value."""
+        brokerage = max(trade_value * config.BROKERAGE_PCT, config.BROKERAGE_MIN_RS)
+        stt = trade_value * config.STT_PCT
+        slippage = trade_value * config.SLIPPAGE_PCT * 2
+        return ((brokerage * 2 + stt + slippage) / trade_value) * 100
+
     def _simulate_position(
         self,
         signal: BacktestSignal,
@@ -621,6 +640,7 @@ class BacktestRunner:
         logger = logging.getLogger(__name__)
         
         entry_price = signal.entry_price
+        _cost_pct = self._round_trip_cost_pct(config.BACKTEST_ASSUMED_TRADE_VALUE)
         # Use signal's own stop_loss (R:R-calibrated) as the hard stop.
         # Fallback to global config only if signal SL is missing/invalid.
         signal_sl = signal.stop_loss
@@ -664,7 +684,7 @@ class BacktestRunner:
         
         if len(future_dates) == 0:
             signal.outcome = "expired"
-            signal.actual_return_pct = 0.0
+            signal.actual_return_pct = -_cost_pct
             return
         
         for i, day in enumerate(future_dates):
@@ -694,7 +714,7 @@ class BacktestRunner:
                     signal.outcome = "loss"
                     signal.exit_price = actual_exit
                     signal.exit_date = day.date()
-                    signal.actual_return_pct = ((actual_exit - entry_price) / entry_price) * 100
+                    signal.actual_return_pct = ((actual_exit - entry_price) / entry_price) * 100 - _cost_pct
                     signal.days_to_exit = i + 1
                     return
                 do_sl_check = False
@@ -716,8 +736,8 @@ class BacktestRunner:
                         actual_exit = current_sl
                     
                     signal.exit_price = actual_exit
-                    signal.actual_return_pct = ((actual_exit - entry_price) / entry_price) * 100
-                    signal.outcome = "loss" if actual_exit < entry_price else "win"
+                    signal.actual_return_pct = ((actual_exit - entry_price) / entry_price) * 100 - _cost_pct
+                    signal.outcome = "loss" if signal.actual_return_pct < 0 else "win"
                     signal.exit_date = day.date()
                     signal.days_to_exit = i + 1
                     return
@@ -752,25 +772,25 @@ class BacktestRunner:
                 if (day_close < sma5 * 0.98 and  # 2% below 5-day SMA
                     pyramid_triggered and          # Only exit after first target hit
                     trailing_stop_active):         # Only when trailing
-                    signal.outcome = "win"
                     signal.exit_price = day_close
                     signal.exit_date = day.date()
-                    signal.actual_return_pct = ((day_close - entry_price) / entry_price) * 100
+                    signal.actual_return_pct = ((day_close - entry_price) / entry_price) * 100 - _cost_pct
+                    signal.outcome = "win" if signal.actual_return_pct > 0 else "loss"
                     signal.days_to_exit = i + 1
                     return
-            
+
             # === EXIT CONDITION 6: Time stop — 30 days elapsed ===
             if i == len(future_dates) - 1:
-                signal.outcome = "win" if day_close > entry_price else "loss"
                 signal.exit_price = day_close
                 signal.exit_date = day.date()
-                signal.actual_return_pct = ((day_close - entry_price) / entry_price) * 100
+                signal.actual_return_pct = ((day_close - entry_price) / entry_price) * 100 - _cost_pct
+                signal.outcome = "win" if signal.actual_return_pct > 0 else "loss"
                 signal.days_to_exit = i + 1
                 return
         
         # Fallback
         signal.outcome = "expired"
-        signal.actual_return_pct = 0.0
+        signal.actual_return_pct = -_cost_pct
     
     def _calculate_stats(self, run: BacktestRun) -> BacktestRun:
         """Calculate aggregate statistics."""
@@ -802,10 +822,14 @@ class BacktestRunner:
         
         # Find best holding period by win rate
         run.best_holding_days = self._find_best_holding_days()
-        
+
         # Calculate exit timing stats
         self._calculate_exit_timing_stats(run, wins, losses)
-        
+
+        # Benchmark comparison vs Nifty
+        all_returns = [s.actual_return_pct for s in self.all_signals if s.actual_return_pct is not None]
+        self._compute_benchmark_metrics(run, all_returns)
+
         return run
     
     def _calculate_exit_timing_stats(
@@ -834,6 +858,36 @@ class BacktestRunner:
         run.early_exits = len([s for s in all_with_days if s.days_to_exit < 10])
         run.full_runs = len([s for s in all_with_days if s.days_to_exit >= 25])
     
+    def _compute_benchmark_metrics(self, run: BacktestRun, all_returns: list) -> None:
+        """Compute Nifty buy-and-hold return, per-trade alpha, and annualized Sharpe."""
+        from statistics import stdev
+        try:
+            if not (isinstance(self.all_data.columns, pd.MultiIndex) and NIFTY_TICKER in self.all_data.columns):
+                return
+            nifty_df = self.all_data[NIFTY_TICKER].dropna(subset=["Close"])
+            period_days = self._period_to_days(self.period)
+            nifty_slice = nifty_df.iloc[-period_days:]
+            if len(nifty_slice) < 2:
+                return
+            start_price = float(nifty_slice["Close"].iloc[0])
+            end_price = float(nifty_slice["Close"].iloc[-1])
+            run.nifty_return_pct = (end_price - start_price) / start_price * 100
+
+            if all_returns and run.nifty_return_pct is not None:
+                mean_return = mean(all_returns)
+                avg_hold = mean([s.holding_days for s in self.all_signals if s.actual_return_pct is not None])
+                # Per-trade alpha: excess return vs holding Nifty for the same number of days
+                nifty_per_trade = run.nifty_return_pct * (avg_hold / period_days)
+                run.alpha_pct = mean_return - nifty_per_trade
+
+            if len(all_returns) >= 2:
+                avg_hold = mean([s.holding_days for s in self.all_signals if s.actual_return_pct is not None])
+                s = stdev(all_returns)
+                if s > 0:
+                    run.sharpe_ratio = round((mean(all_returns) / s) * (252 / avg_hold) ** 0.5, 2)
+        except Exception:
+            pass  # benchmark metrics are non-critical; don't fail the run
+
     def _find_best_holding_days(self) -> Optional[int]:
         """Find holding period with highest win rate."""
         if not self.all_signals:

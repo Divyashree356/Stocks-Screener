@@ -867,7 +867,9 @@ def history(limit: int, portfolio: str):
 @click.option('--portfolio', '-p', default='paper', help='Portfolio name (default: paper)')
 @click.option('--source', default='all', type=click.Choice(['live', 'simulation', 'all']),
               show_default=True, help='Filter by trade source: live, simulation, or all')
-def outcomes(portfolio: str, source: str):
+@click.option('--mode', '-m', default='all', type=click.Choice(['btst', 'swing', 'long', 'all']),
+              show_default=True, help='Filter by signal mode')
+def outcomes(portfolio: str, source: str, mode: str):
     """Signal outcome analysis — closed trades with component breakdown and win rate by confidence tier.
 
     Shows which signal components (volume, momentum, technical, pattern) correlated with winning trades.
@@ -889,8 +891,9 @@ def outcomes(portfolio: str, source: str):
         conn = _get_db()
         try:
             src_filter = "source = 'simulation'" if source == "simulation" else "source IN ('simulation', 'live')"
+            mode_filter = f"AND mode = '{mode}'" if mode != "all" else ""
             rows = conn.execute(
-                f"SELECT * FROM signal_records WHERE {src_filter} AND status != 'pending'"
+                f"SELECT * FROM signal_records WHERE {src_filter} AND status != 'pending' {mode_filter}"
             ).fetchall()
             for row in rows:
                 sim_trades.append(dict(row))
@@ -986,7 +989,35 @@ def outcomes(portfolio: str, source: str):
         row.append(p.exit_reason or "--")
         t.add_row(*row)
 
+    for st in sorted(sim_trades, key=lambda x: x.get("exit_date") or "", reverse=True)[:50]:
+        ret = st.get("actual_return_pct")
+        pnl_color = "green" if (ret or 0) > 0 else "red"
+        scores = {}
+        try:
+            scores = _json.loads(st["component_scores"]) if isinstance(st.get("component_scores"), str) else (st.get("component_scores") or {})
+        except Exception:
+            pass
+        row = [
+            (st.get("symbol") or "").replace(".NS", ""),
+            f"₹{st['entry_price']:.2f}" if st.get("entry_price") else "--",
+            f"₹{st['exit_price']:.2f}" if st.get("exit_price") else "--",
+            f"[{pnl_color}]{ret:+.2f}%[/{pnl_color}]" if ret is not None else "--",
+            f"{st.get('holding_days', '?')}d",
+            str(st.get("confidence_score", "--")),
+        ]
+        if has_scores:
+            row += [
+                str(scores.get("volume", "—")),
+                str(scores.get("momentum", "—")),
+                str(scores.get("technical", "—")),
+                str(scores.get("pattern", "—")),
+            ]
+        row.append(st.get("status") or "--")
+        t.add_row(*row)
+
     console.print(t)
+    if sim_trades:
+        console.print(f"[dim](showing up to 50 most recent sim trades of {len(sim_trades)} total)[/dim]")
     if has_scores:
         console.print("[dim]V=Volume(35) M=Momentum(25) T=Technical(28) P=Pattern(12)[/dim]")
 

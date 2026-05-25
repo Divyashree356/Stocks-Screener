@@ -212,66 +212,66 @@ class TestFuturesPremiumScoring:
         stock = make_stock()
         row = make_row()
         df = make_df()
-        base = calculate_momentum_score(stock, row, df, tier="short", futures_premium=None)
+        base = calculate_momentum_score(stock, row, df, tier="short", futures_premium=None).total
         with_premium = calculate_momentum_score(
             stock, row, df, tier="short",
             futures_premium=config.FUTURES_PREMIUM_HIGH + 0.1
-        )
+        ).total
         assert with_premium == base + 3
 
     def test_mid_premium_adds_1pt(self):
         stock = make_stock()
         row = make_row()
         df = make_df()
-        base = calculate_momentum_score(stock, row, df, tier="short", futures_premium=None)
+        base = calculate_momentum_score(stock, row, df, tier="short", futures_premium=None).total
         with_premium = calculate_momentum_score(
             stock, row, df, tier="short",
             futures_premium=config.FUTURES_PREMIUM_MID + 0.05
-        )
+        ).total
         assert with_premium == base + 1
 
     def test_discount_subtracts_3pts(self):
         stock = make_stock()
         row = make_row()
         df = make_df()
-        base = calculate_momentum_score(stock, row, df, tier="short", futures_premium=None)
+        base = calculate_momentum_score(stock, row, df, tier="short", futures_premium=None).total
         with_discount = calculate_momentum_score(
             stock, row, df, tier="short",
             futures_premium=config.FUTURES_DISCOUNT_THRESHOLD - 0.1
-        )
+        ).total
         assert with_discount == base - 3
 
     def test_neutral_premium_no_change(self):
         stock = make_stock()
         row = make_row()
         df = make_df()
-        base = calculate_momentum_score(stock, row, df, tier="short", futures_premium=None)
+        base = calculate_momentum_score(stock, row, df, tier="short", futures_premium=None).total
         neutral = calculate_momentum_score(
             stock, row, df, tier="short",
             futures_premium=0.05  # between MID and DISCOUNT_THRESHOLD
-        )
+        ).total
         assert neutral == base
 
     def test_futures_premium_ignored_in_medium_tier(self):
         stock = make_stock()
         row = make_row()
         df = make_df()
-        base = calculate_momentum_score(stock, row, df, tier="medium", futures_premium=None)
+        base = calculate_momentum_score(stock, row, df, tier="medium", futures_premium=None).total
         with_premium = calculate_momentum_score(
             stock, row, df, tier="medium",
             futures_premium=config.FUTURES_PREMIUM_HIGH + 0.5
-        )
+        ).total
         assert with_premium == base
 
     def test_futures_premium_ignored_in_long_tier(self):
         stock = make_stock()
         row = make_row()
         df = make_df()
-        base = calculate_momentum_score(stock, row, df, tier="long", futures_premium=None)
+        base = calculate_momentum_score(stock, row, df, tier="long", futures_premium=None).total
         with_premium = calculate_momentum_score(
             stock, row, df, tier="long",
             futures_premium=config.FUTURES_PREMIUM_HIGH + 0.5
-        )
+        ).total
         assert with_premium == base
 
     def test_score_capped_at_momentum_weight(self):
@@ -281,13 +281,13 @@ class TestFuturesPremiumScoring:
         result = calculate_momentum_score(
             stock, row, df, tier="short",
             futures_premium=config.FUTURES_PREMIUM_HIGH + 1.0
-        )
+        ).total
         assert result <= config.MOMENTUM_WEIGHT
 
     def test_none_futures_premium_no_effect(self):
         stock = make_stock()
         row = make_row()
         df = make_df()
-        result_none = calculate_momentum_score(stock, row, df, tier="short", futures_premium=None)
-        result_explicit = calculate_momentum_score(stock, row, df, tier="short")
+        result_none = calculate_momentum_score(stock, row, df, tier="short", futures_premium=None).total
+        result_explicit = calculate_momentum_score(stock, row, df, tier="short").total
         assert result_none == result_explicit

@@ -89,6 +89,7 @@ class UserProfile:
             "default_index": "nifty50",
             "default_indices": ["nifty50", "niftybank", "niftyit", "niftynext50", "niftymidcap150"],
             "default_holding_days": 30,
+            "default_scan_mode": "swing",
             "paper_trading_mode": True,
             "setup_date": None,
             "name": None
@@ -142,6 +143,11 @@ class UserProfile:
     def get_default_indices(self) -> List[str]:
         """Get default indices for opportunities scanner."""
         return self.get("default_indices", ["nifty50", "niftybank", "niftyit", "niftynext50", "niftymidcap150"])
+
+    def get_default_scan_mode(self) -> str:
+        """Get default scan mode (btst/swing/long/auto)."""
+        mode = self.get("default_scan_mode", "swing")
+        return mode if mode in ("btst", "swing", "long", "auto") else "swing"
 
 
 def get_effective_capital(capital_flag: Optional[float]) -> Optional[float]:

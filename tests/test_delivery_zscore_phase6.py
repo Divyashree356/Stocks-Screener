@@ -95,24 +95,23 @@ class TestGetDeliveryZScore:
         assert result is None  # < 10 rows
 
     def test_returns_float_when_enough_rows(self, tmp_db):
-        values = [60.0 + i % 5 for i in range(15)]
+        values = [60.0 + i % 5 for i in range(20)]  # >= DELIVERY_MIN_NONZERO_DAYS
         _seed_history("RELIANCE", values, tmp_db)
-        # Also record today
         record_delivery("RELIANCE", 65.0)
         result = get_delivery_zscore("RELIANCE")
         assert isinstance(result, float)
 
     def test_high_delivery_gives_positive_zscore(self, tmp_db):
         # Baseline around 50%, today at 80% → z >> 0
-        baseline = [50.0] * 15
+        baseline = [50.0] * 20  # >= DELIVERY_MIN_NONZERO_DAYS
         _seed_history("RELIANCE", baseline, tmp_db)
-        record_delivery("RELIANCE", 80.0)  # today
+        record_delivery("RELIANCE", 80.0)
         z = get_delivery_zscore("RELIANCE")
         assert z is not None and z > 0
 
     def test_low_delivery_gives_negative_zscore(self, tmp_db):
         # Baseline around 70%, today at 30% → z < 0
-        baseline = [70.0] * 15
+        baseline = [70.0] * 20  # >= DELIVERY_MIN_NONZERO_DAYS
         _seed_history("RELIANCE", baseline, tmp_db)
         record_delivery("RELIANCE", 30.0)
         z = get_delivery_zscore("RELIANCE")
@@ -120,27 +119,28 @@ class TestGetDeliveryZScore:
 
     def test_average_delivery_gives_near_zero_zscore(self, tmp_db):
         # Today matches the mean → z ≈ 0
-        baseline = [60.0] * 15
+        baseline = [60.0] * 20  # >= DELIVERY_MIN_NONZERO_DAYS
         _seed_history("RELIANCE", baseline, tmp_db)
         record_delivery("RELIANCE", 60.0)
         z = get_delivery_zscore("RELIANCE")
-        # When all values equal mean, std=0 → returns 0.0
         assert z == 0.0
 
     def test_custom_min_days(self, tmp_db):
-        values = [60.0] * 5
+        # Seed 25 rows (> DELIVERY_MIN_NONZERO_DAYS=20) so nonzero gate passes
+        values = [60.0] * 25
         _seed_history("RELIANCE", values, tmp_db)
         record_delivery("RELIANCE", 65.0)
-        z_strict = get_delivery_zscore("RELIANCE", min_days=10)
-        z_lenient = get_delivery_zscore("RELIANCE", min_days=5)
-        assert z_strict is None  # 6 rows < 10
-        assert z_lenient is not None  # 6 rows >= 5 (with today's)
+        z_strict  = get_delivery_zscore("RELIANCE", min_days=30)   # 26 rows < 30 → None
+        z_lenient = get_delivery_zscore("RELIANCE", min_days=20)   # 26 rows >= 20 → float
+        assert z_strict is None
+        assert z_lenient is not None
 
     def test_returns_none_for_unknown_symbol(self, tmp_db):
         assert get_delivery_zscore("UNKNOWNXYZ") is None
 
     def test_zscore_is_rounded(self, tmp_db):
-        baseline = [50.0, 52.0, 48.0, 51.0, 49.0, 53.0, 47.0, 55.0, 45.0, 50.0, 50.0]
+        baseline = [50.0, 52.0, 48.0, 51.0, 49.0, 53.0, 47.0, 55.0, 45.0, 50.0,
+                    50.0, 52.0, 48.0, 51.0, 49.0, 53.0, 47.0, 55.0, 45.0, 50.0]
         _seed_history("RELIANCE", baseline, tmp_db)
         record_delivery("RELIANCE", 75.0)
         z = get_delivery_zscore("RELIANCE")
@@ -226,33 +226,31 @@ class TestSwingVolumeScoreZScore:
         stock = self._make_stock()
         df = self._make_df()
         row = df.iloc[-1]
-
-        _, _, score_zscore = calculate_swing_volume_score(stock, row, df, delivery_pct=50.0, delivery_zscore=2.0)
-        _, _, score_fallback = calculate_swing_volume_score(stock, row, df, delivery_pct=50.0, delivery_zscore=None)
-        # 50% delivery → fixed threshold gives mid score; z=2.0 above HIGH gives max
-        assert score_zscore >= score_fallback
+        r_zscore   = calculate_swing_volume_score(stock, row, df, delivery_pct=50.0, delivery_zscore=2.0)
+        r_fallback = calculate_swing_volume_score(stock, row, df, delivery_pct=50.0, delivery_zscore=None)
+        assert r_zscore.delivery_score >= r_fallback.delivery_score
 
     def test_zscore_low_gives_zero_delivery_score(self):
         stock = self._make_stock()
         df = self._make_df()
         row = df.iloc[-1]
-        _, _, score = calculate_swing_volume_score(stock, row, df, delivery_pct=60.0, delivery_zscore=-1.5)
-        assert score == 0
+        result = calculate_swing_volume_score(stock, row, df, delivery_pct=60.0, delivery_zscore=-1.5)
+        assert result.delivery_score == 0
 
     def test_no_delivery_pct_no_zscore_used(self):
         stock = self._make_stock()
         df = self._make_df()
         row = df.iloc[-1]
-        _, avail, score = calculate_swing_volume_score(stock, row, df, delivery_pct=None, delivery_zscore=2.0)
-        assert avail is False
-        assert score == 0  # delivery_pct=None wins regardless of zscore
+        result = calculate_swing_volume_score(stock, row, df, delivery_pct=None, delivery_zscore=2.0)
+        assert result.delivery_available is False
+        assert result.delivery_score == 0
 
     def test_total_bounded_by_swing_volume_weight(self):
         stock = self._make_stock()
         df = self._make_df()
         row = df.iloc[-1]
-        total, _, _ = calculate_swing_volume_score(stock, row, df, delivery_pct=70.0, delivery_zscore=3.0)
-        assert 0 <= total <= config.SWING_VOLUME_WEIGHT
+        result = calculate_swing_volume_score(stock, row, df, delivery_pct=70.0, delivery_zscore=3.0)
+        assert 0 <= result.total <= config.SWING_VOLUME_WEIGHT
 
 
 # ---------------------------------------------------------------------------

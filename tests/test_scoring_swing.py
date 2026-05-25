@@ -90,62 +90,64 @@ class TestSwingVolumeScore:
         vols   = [up_vol if closes[i] >= opens[i] else down_vol for i in range(n)]
         return make_df(closes, opens=opens, volumes=vols)
 
-    def test_returns_tuple_three(self):
+    def test_returns_named_breakdown(self):
         df = make_df([100.0] * 10)
         result = calculate_swing_volume_score(make_stock(), make_indicators(), df)
-        assert len(result) == 3
+        assert hasattr(result, 'total')
+        assert hasattr(result, 'spike_score')
+        assert hasattr(result, 'accum_score')
+        assert hasattr(result, 'delivery_score')
+        assert hasattr(result, 'delivery_available')
 
     def test_score_capped_at_swing_volume_weight(self):
-        # max spike + max accum + high delivery — must not exceed 20
         stock = make_stock(volume_spike=3.0, price=101.5, day_high=102.0, day_low=98.0)
         ind   = make_indicators({"Volume_Spike": 3.0})
         df    = self._df_accumulation(up_vol=2_000_000, down_vol=500_000)
-        score, _, _ = calculate_swing_volume_score(stock, ind, df, delivery_pct=80.0)
-        assert score <= config.SWING_VOLUME_WEIGHT
+        result = calculate_swing_volume_score(stock, ind, df, delivery_pct=80.0)
+        assert result.total <= config.SWING_VOLUME_WEIGHT
 
     def test_delivery_unavailable_when_none(self):
         df = make_df([100.0] * 10)
-        _, avail, _ = calculate_swing_volume_score(make_stock(), make_indicators(), df, delivery_pct=None)
-        assert avail is False
+        result = calculate_swing_volume_score(make_stock(), make_indicators(), df, delivery_pct=None)
+        assert result.delivery_available is False
 
     def test_delivery_available_when_provided(self):
         df = make_df([100.0] * 10)
-        _, avail, _ = calculate_swing_volume_score(make_stock(), make_indicators(), df, delivery_pct=50.0)
-        assert avail is True
+        result = calculate_swing_volume_score(make_stock(), make_indicators(), df, delivery_pct=50.0)
+        assert result.delivery_available is True
 
     def test_high_delivery_max_sub_score(self):
         df = make_df([100.0] * 10)
-        ind = make_indicators({"Volume_Spike": 0.5})  # no spike, delivery only
-        _, _, del_score = calculate_swing_volume_score(
+        ind = make_indicators({"Volume_Spike": 0.5})
+        result = calculate_swing_volume_score(
             make_stock(), ind, df, delivery_pct=config.DELIVERY_HIGH_THRESHOLD
         )
-        assert del_score == config.SWING_VOLUME_WEIGHT // 2  # 10
+        assert result.delivery_score == config.SWING_VOLUME_WEIGHT // 2  # 10
 
     def test_strong_spike_scores_positive(self):
         ind = make_indicators({"Volume_Spike": 3.0})
         df  = make_df([100.0] * 10)
-        # close at 101.5 with range 98-102 → close_pos > 0.5
         stock = make_stock(volume_spike=3.0, price=101.5, day_high=102.0, day_low=98.0)
-        score, _, _ = calculate_swing_volume_score(stock, ind, df)
-        assert score > 0
+        result = calculate_swing_volume_score(stock, ind, df)
+        assert result.total > 0
 
     def test_no_spike_no_delivery_scores_from_accum_only(self):
         ind = make_indicators({"Volume_Spike": 0.5})
         df  = self._df_accumulation(up_vol=2_000_000, down_vol=500_000)
-        score, _, _ = calculate_swing_volume_score(make_stock(), ind, df, delivery_pct=None)
-        assert score > 0  # accumulation alone should score
+        result = calculate_swing_volume_score(make_stock(), ind, df, delivery_pct=None)
+        assert result.total > 0
 
     def test_score_non_negative(self):
         ind = make_indicators({"Volume_Spike": 0.0})
         df  = self._df_accumulation(up_vol=500_000, down_vol=2_000_000)
-        score, _, _ = calculate_swing_volume_score(make_stock(), ind, df, delivery_pct=None)
-        assert score >= 0
+        result = calculate_swing_volume_score(make_stock(), ind, df, delivery_pct=None)
+        assert result.total >= 0
 
     def test_nan_spike_falls_back_gracefully(self):
         ind = make_indicators({"Volume_Spike": float("nan")})
         df  = make_df([100.0] * 10)
-        score, _, _ = calculate_swing_volume_score(make_stock(), ind, df)
-        assert score >= 0
+        result = calculate_swing_volume_score(make_stock(), ind, df)
+        assert result.total >= 0
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +162,7 @@ class TestSwingMomentumScore:
         stock  = make_stock(change_pct=2.0, price=closes[-1])
         ind    = make_indicators({"ATR": 1.5, "Close": closes[-1]})
         score  = calculate_swing_momentum_score(stock, ind, df)
-        assert score <= config.SWING_MOMENTUM_WEIGHT
+        assert score.total <= config.SWING_MOMENTUM_WEIGHT
 
     def test_score_non_negative(self):
         closes = [100.0 - i * 0.5 for i in range(65)]  # pure downtrend
@@ -168,17 +170,20 @@ class TestSwingMomentumScore:
         stock  = make_stock(change_pct=-3.0)
         ind    = make_indicators({"ATR": 2.0})
         score  = calculate_swing_momentum_score(stock, ind, df)
-        assert score >= 0
+        assert score.total >= 0
 
     def test_strong_5day_uptrend_scores_higher_than_flat(self):
-        # 5-day return > 3% should beat near-flat
-        closes_up   = [100.0] * 60 + [104.0]  # +4% over 5d
+        # Breakout thesis: stock near 60d high WITH strong 5d trend beats flat stock with no momentum
+        # Both stocks are at their respective 60d highs; uptrend stock also has strong 5d trend
+        closes_up   = [100.0] * 65  # at 60d high (flat + near high)
         closes_flat = [100.0] * 65
         df_up   = make_df(closes_up)
         df_flat = make_df(closes_flat)
-        s = make_stock(change_pct=1.0)
-        ind = make_indicators({"ATR": 2.0})
-        assert calculate_swing_momentum_score(s, ind, df_up) > calculate_swing_momentum_score(s, ind, df_flat)
+        s_up   = make_stock(change_pct=3.0, price=100.0)  # strong 1d move (breakout day)
+        s_flat = make_stock(change_pct=0.1, price=100.0)  # flat day
+        ind_up   = make_indicators({"ATR": 2.0, "Close": 100.0})
+        ind_flat = make_indicators({"ATR": 2.0, "Close": 100.0})
+        assert calculate_swing_momentum_score(s_up, ind_up, df_up).total > calculate_swing_momentum_score(s_flat, ind_flat, df_flat).total
 
     def test_negative_5day_trend_penalised(self):
         # -3% over 5 days should score less than flat
@@ -186,9 +191,10 @@ class TestSwingMomentumScore:
         closes_flat = [100.0] * 65
         df_down = make_df(closes_down)
         df_flat = make_df(closes_flat)
-        s   = make_stock(change_pct=-1.0)
+        s_down = make_stock(change_pct=-1.0, price=97.0)
+        s_flat = make_stock(change_pct=0.0,  price=100.0)
         ind = make_indicators({"ATR": 2.0})
-        assert calculate_swing_momentum_score(s, ind, df_down) < calculate_swing_momentum_score(s, ind, df_flat)
+        assert calculate_swing_momentum_score(s_down, ind, df_down).total < calculate_swing_momentum_score(s_flat, ind, df_flat).total
 
     def test_near_60d_high_bonus(self):
         # Stock within 2% of 60-day high should score more than stock 10% below its 60d high.
@@ -203,20 +209,20 @@ class TestSwingMomentumScore:
         s_near  = make_stock(change_pct=1.0, price=price)
         s_below = make_stock(change_pct=1.0, price=price)
         ind = make_indicators({"ATR": 2.0, "Close": price})
-        assert calculate_swing_momentum_score(s_near, ind, df_near) > calculate_swing_momentum_score(s_below, ind, df_below)
+        assert calculate_swing_momentum_score(s_near, ind, df_near).total > calculate_swing_momentum_score(s_below, ind, df_below).total
 
     def test_atr_normalized_healthy_move_scores_more_than_flat(self):
         s_up   = make_stock(change_pct=2.5)   # ~1.0x ATR (ATR=2.5% of 100)
         s_flat = make_stock(change_pct=0.1)
         ind = make_indicators({"ATR": 2.5})
         df  = make_df([100.0] * 10)
-        assert calculate_swing_momentum_score(s_up, ind, df) > calculate_swing_momentum_score(s_flat, ind, df)
+        assert calculate_swing_momentum_score(s_up, ind, df).total > calculate_swing_momentum_score(s_flat, ind, df).total
 
     def test_works_without_df(self):
         s   = make_stock(change_pct=2.0)
         ind = make_indicators({"ATR": 2.0})
         score = calculate_swing_momentum_score(s, ind, df=None)
-        assert 0 <= score <= config.SWING_MOMENTUM_WEIGHT
+        assert 0 <= score.total <= config.SWING_MOMENTUM_WEIGHT
 
 
 # ---------------------------------------------------------------------------
@@ -227,58 +233,59 @@ class TestSwingTechnicalScore:
     def test_adx_below_20_returns_zero(self):
         ind = make_indicators({"ADX": 18.0})
         df  = make_df([100.0] * 60)
-        assert calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df) == 0
+        assert calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df).total == 0
 
     def test_adx_exactly_20_passes_gate(self):
         # Code checks adx < 20; ADX=20 is not < 20 → passes through, scores positive
         ind = make_indicators({"ADX": 20.0})
         df  = make_df([100.0] * 60)
-        assert calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df) > 0
+        assert calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=60.0, df=df).total > 0
 
     def test_adx_above_20_scores_positive(self):
         ind = make_indicators({"ADX": 25.0})
         df  = make_df([100.0] * 60)
-        assert calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df) > 0
+        assert calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=60.0, df=df).total > 0
 
-    def test_rsi_40_50_sweet_spot_scores_highest(self):
-        """RSI 40-50 (pullback zone) must beat RSI 55 and RSI 30."""
-        ind_sweet   = make_indicators({"ADX": 28.0, "RSI": 45.0, "EMA_20": None, "SMA_50": None})
-        ind_trending = make_indicators({"ADX": 28.0, "RSI": 55.0, "EMA_20": None, "SMA_50": None})
+    def test_rsi_trending_zone_scores_highest(self):
+        """Momentum continuation thesis: RSI 55-65 (trending) must beat RSI 45 and RSI 30."""
+        ind_trending = make_indicators({"ADX": 28.0, "RSI": 60.0, "EMA_20": None, "SMA_50": None})
+        ind_pullback = make_indicators({"ADX": 28.0, "RSI": 45.0, "EMA_20": None, "SMA_50": None})
         ind_oversold = make_indicators({"ADX": 28.0, "RSI": 30.0, "EMA_20": None, "SMA_50": None})
         df = make_df([100.0] * 10)
-        s = calculate_swing_technical_score(ind_sweet,    95.0, 110.0, period_rsi=45.0, df=df)
-        t = calculate_swing_technical_score(ind_trending, 95.0, 110.0, period_rsi=55.0, df=df)
+        t = calculate_swing_technical_score(ind_trending, 95.0, 110.0, period_rsi=60.0, df=df)
+        p = calculate_swing_technical_score(ind_pullback, 95.0, 110.0, period_rsi=45.0, df=df)
         o = calculate_swing_technical_score(ind_oversold, 95.0, 110.0, period_rsi=30.0, df=df)
-        assert s > t
-        assert s > o
+        assert t.total > p.total
+        assert t.total > o.total
 
     def test_overbought_rsi_penalised(self):
-        """RSI > 65 should score less than RSI 45."""
-        ind_high = make_indicators({"ADX": 28.0, "RSI": 70.0, "EMA_20": None, "SMA_50": None})
-        ind_ok   = make_indicators({"ADX": 28.0, "RSI": 45.0, "EMA_20": None, "SMA_50": None})
+        """RSI > 75 (clearly overbought) should score less than RSI 60 (ideal trending zone)."""
+        ind_high = make_indicators({"ADX": 28.0, "RSI": 76.0, "EMA_20": None, "SMA_50": None})
+        ind_ok   = make_indicators({"ADX": 28.0, "RSI": 60.0, "EMA_20": None, "SMA_50": None})
         df = make_df([100.0] * 10)
-        assert (calculate_swing_technical_score(ind_ok,   95.0, 110.0, period_rsi=45.0, df=df) >
-                calculate_swing_technical_score(ind_high, 95.0, 110.0, period_rsi=70.0, df=df))
+        assert (calculate_swing_technical_score(ind_ok,   95.0, 110.0, period_rsi=60.0, df=df).total >
+                calculate_swing_technical_score(ind_high, 95.0, 110.0, period_rsi=76.0, df=df).total)
 
-    def test_ema20_pullback_within_ema50_uptrend_bonus(self):
-        """Price at EMA20 (within 1.5%) + above EMA50 = core swing setup, highest EMA score."""
-        # price=100, ema20=99 (1% away), sma50=95 (price > sma50) — pullback setup
-        ind_pullback = make_indicators({"ADX": 28.0, "EMA_20": 99.0, "SMA_50": 95.0, "Close": 100.0})
-        # price=105, ema20=99, sma50=95 — trending above both, less bonus
-        ind_trending = make_indicators({"ADX": 28.0, "EMA_20": 99.0, "SMA_50": 95.0, "Close": 105.0})
-        df = make_df([100.0] * 10)
-        s_pull = calculate_swing_technical_score(ind_pullback, 95.0, 110.0, period_rsi=45.0, df=df)
-        s_trend = calculate_swing_technical_score(ind_trending, 95.0, 115.0, period_rsi=45.0, df=df)
-        assert s_pull > s_trend
+    def test_sma50_rising_above_scores_highest(self):
+        """Momentum continuation: price >5% above SMA50 with rising SMA50 = best ema_pts."""
+        import pandas as pd
+        # Rising SMA50: prices increase over 50+ days, then stay high → SMA50_now > SMA50_10d_ago
+        closes_rising = [90.0 + i * 0.3 for i in range(60)]  # steadily rising → SMA50 rising
+        df_rising = make_df(closes_rising)
+        ind_above_rising = make_indicators({"ADX": 28.0, "SMA_50": 95.0, "Close": 106.0})  # >5% above
+        ind_below = make_indicators({"ADX": 28.0, "SMA_50": 110.0, "Close": 100.0})  # below SMA50
+        s_above = calculate_swing_technical_score(ind_above_rising, 95.0, 110.0, period_rsi=60.0, df=df_rising)
+        s_below = calculate_swing_technical_score(ind_below, 95.0, 110.0, period_rsi=60.0, df=df_rising)
+        assert s_above.total > s_below.total
 
     def test_below_sma50_penalised(self):
         """Price below SMA50 = broken uptrend, should score less than above SMA50."""
         ind_above = make_indicators({"ADX": 28.0, "EMA_20": 99.0, "SMA_50": 95.0, "Close": 100.0})
         ind_below = make_indicators({"ADX": 28.0, "EMA_20": 99.0, "SMA_50": 105.0, "Close": 100.0})
         df = make_df([100.0] * 10)
-        s_above = calculate_swing_technical_score(ind_above, 95.0, 110.0, period_rsi=45.0, df=df)
-        s_below = calculate_swing_technical_score(ind_below, 95.0, 110.0, period_rsi=45.0, df=df)
-        assert s_above > s_below
+        s_above = calculate_swing_technical_score(ind_above, 95.0, 110.0, period_rsi=60.0, df=df)
+        s_below = calculate_swing_technical_score(ind_below, 95.0, 110.0, period_rsi=60.0, df=df)
+        assert s_above.total > s_below.total
 
     def test_macd_zero_cross_scores_more_than_just_positive(self):
         """Fresh zero crossover (h2<0, h1<0, h0>=0) should beat already-positive histogram."""
@@ -298,7 +305,7 @@ class TestSwingTechnicalScore:
                                "EMA_20": None, "SMA_50": None})
         s_cross   = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df_cross)
         s_already = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df_already)
-        assert s_cross >= s_already
+        assert s_cross.total >= s_already.total
 
     def test_adx_slope_crossing_20_adds_bonus(self):
         """ADX crossed 20 in last 5 days → +3 bonus vs ADX already above 20."""
@@ -321,7 +328,7 @@ class TestSwingTechnicalScore:
 
         s_cross = calculate_swing_technical_score(ind_cross, 95.0, 110.0, period_rsi=55.0, df=df_cross)
         s_flat  = calculate_swing_technical_score(ind_flat,  95.0, 110.0, period_rsi=55.0, df=df_flat)
-        assert s_cross == s_flat + 3
+        assert s_cross.total == s_flat.total + 3
 
     def test_adx_slope_bonus_not_applied_when_already_above_20(self):
         """ADX been above 20 the whole time → no bonus even if still rising."""
@@ -344,7 +351,7 @@ class TestSwingTechnicalScore:
 
         s_rising = calculate_swing_technical_score(ind_now,  95.0, 110.0, period_rsi=55.0, df=df)
         s_flat   = calculate_swing_technical_score(ind_flat, 95.0, 110.0, period_rsi=55.0, df=df_flat)
-        assert s_rising == s_flat  # no bonus — was already above 20
+        assert s_rising.total == s_flat.total  # no bonus — was already above 20
 
     def test_adx_slope_bonus_capped_at_swing_technical_weight(self):
         """Bonus must not push score above SWING_TECHNICAL_WEIGHT."""
@@ -360,7 +367,7 @@ class TestSwingTechnicalScore:
         # Ideal conditions → high base score; bonus must not breach cap
         ind = make_indicators({"ADX": 22.0, "EMA_20": 99.5, "SMA_50": 95.0, "Close": 100.0})
         score = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df)
-        assert score <= config.SWING_TECHNICAL_WEIGHT
+        assert score.total <= config.SWING_TECHNICAL_WEIGHT
 
     def test_score_capped_at_swing_technical_weight(self):
         # Ideal conditions: RSI 45, pullback to EMA20, MACD positive, ADX 28
@@ -373,7 +380,7 @@ class TestSwingTechnicalScore:
                                 "Close": closes, "Volume": [1_000_000]*60,
                                 "MACD_Hist": hist}, index=idx)
         score = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df)
-        assert score <= config.SWING_TECHNICAL_WEIGHT
+        assert score.total <= config.SWING_TECHNICAL_WEIGHT
 
     def test_score_non_negative(self):
         # Worst case: RSI 75 (overbought), below SMA50, falling MACD
@@ -387,7 +394,38 @@ class TestSwingTechnicalScore:
         ind = make_indicators({"ADX": 28.0, "RSI": 75.0, "EMA_20": 99.0, "SMA_50": 105.0,
                                "MACD": -0.7, "MACD_Signal": -0.5, "Close": 100.0})
         score = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=75.0, df=df_mini)
-        assert score >= 0
+        assert score.total >= 0
+
+    def _make_adx_df_swing(self, peak_adx: float, current_adx: float, n: int = 15):
+        closes = [100.0] * n
+        adx_vals = [25.0] * (n - 2) + [peak_adx, current_adx]
+        df = make_df(closes)
+        df["ADX"] = adx_vals
+        return df
+
+    def test_adx_exhaustion_swing_fires(self):
+        # Peak=38 drop=12 → penalty -3
+        df = self._make_adx_df_swing(peak_adx=38.0, current_adx=26.0)
+        ind = make_indicators({"ADX": 26.0, "RSI": 60.0})
+        base = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=60.0, df=None).total
+        with_df = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=60.0, df=df).total
+        assert with_df <= base - 3
+
+    def test_adx_exhaustion_peak_too_low_no_penalty(self):
+        # Peak=33 (below 35 threshold) → no penalty
+        df = self._make_adx_df_swing(peak_adx=33.0, current_adx=21.0)
+        ind = make_indicators({"ADX": 21.0, "RSI": 60.0})
+        base = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=60.0, df=None).total
+        with_df = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=60.0, df=df).total
+        assert with_df == base
+
+    def test_adx_exhaustion_drop_too_small_no_penalty(self):
+        # Peak=38, current=30 → drop=8 < 10 → no penalty
+        df = self._make_adx_df_swing(peak_adx=38.0, current_adx=30.0)
+        ind = make_indicators({"ADX": 30.0, "RSI": 60.0})
+        base = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=60.0, df=None).total
+        with_df = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=60.0, df=df).total
+        assert with_df == base
 
 
 # ---------------------------------------------------------------------------
@@ -432,19 +470,6 @@ class TestDetectSwingCandlestick:
         ]
         pts, name = _detect_swing_candlestick(self._df(candles))
         assert name == "Hammer"
-        assert pts == 2
-
-    def test_ascending_flag_detected(self):
-        # 5 consecutive higher lows + higher closes
-        candles = [
-            self._candle(100, 101, 99,  100),
-            self._candle(101, 102, 100, 101),
-            self._candle(102, 103, 101, 102),
-            self._candle(103, 104, 102, 103),
-            self._candle(104, 105, 103, 104),
-        ]
-        pts, name = _detect_swing_candlestick(self._df(candles))
-        assert name == "Ascending flag"
         assert pts == 2
 
     def test_no_pattern_returns_zero(self):
@@ -584,7 +609,7 @@ class TestSwingModeThreshold:
 
     def test_swing_bull_threshold_is_min_confidence_swing(self):
         s = self._screener("bull", mode="swing")
-        # MIN_CONFIDENCE_SWING = 80 (raised from 70 after simulation: 80 → 55.1% win rate vs 47.1% at 70)
+        # MIN_CONFIDENCE_SWING = 80 (data-confirmed: 2y backtest 80-90 band = 36.3% WR vs 70-80 = 25%)
         assert s._determine_signal_type(80, make_stock(), tier="medium", delivery_available=True) == "BUY"
 
     def test_swing_bull_holds_at_79(self):
@@ -601,19 +626,21 @@ class TestSwingModeThreshold:
         s = self._screener("bull", mode="btst")
         assert s._determine_signal_type(65, make_stock(), tier="short", delivery_available=True) == "BUY"
 
-    def test_swing_sideways_threshold_is_75_plus_adj(self):
-        # swing medium tier (no RS): sideways_adj=8 → threshold = 75 + 8 = 83 → WATCH not BUY
+    def test_swing_sideways_threshold_is_base_plus_adj(self):
+        # sideways uses MIN_CONFIDENCE_THRESHOLD(75) + sideways_adj(8) = 83 — NOT swing threshold
         s = self._screener("sideways", mode="swing")
         assert s._determine_signal_type(82, make_stock(), tier="medium", delivery_available=True) == "HOLD"
         assert s._determine_signal_type(83, make_stock(), tier="medium", delivery_available=True) == "WATCH"
 
-    def test_swing_no_delivery_normalization(self):
-        # delivery_available=False + swing mode: normalization skipped → same threshold
+    def test_swing_delivery_normalization_applies(self):
+        # delivery_available=False → threshold scaled down for swing, same as btst
+        # bull: threshold=80, no-delivery → ~72 (credit=1.0, max_achievable=90, scaled=72, delta=8)
+        # score=75: HOLD with delivery (75 < 80), BUY without (75 > 72)
         s = self._screener("bull", mode="swing")
-        result_with    = s._determine_signal_type(70, make_stock(), tier="medium", delivery_available=True)
-        result_without = s._determine_signal_type(70, make_stock(), tier="medium", delivery_available=False)
-        # Both should behave the same (no delivery normalization for swing)
-        assert result_with == result_without
+        result_with    = s._determine_signal_type(75, make_stock(), tier="medium", delivery_available=True)
+        result_without = s._determine_signal_type(75, make_stock(), tier="medium", delivery_available=False)
+        assert result_with == "HOLD"
+        assert result_without == "BUY"
 
     def test_btst_delivery_normalization_still_applies(self):
         # BTST bull + no delivery → threshold scaled DOWN (so 65 may become BUY even with lower raw score)

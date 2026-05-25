@@ -1,6 +1,7 @@
 """Delivery percentage fetching from NSE."""
 
 import logging
+import threading
 import time
 from typing import Optional
 
@@ -12,29 +13,48 @@ _DELIVERY_CACHE_TTL = 5 * 60  # 5 minutes — matches OHLCV cache, ensures same 
 _DELIVERY_NONE_TTL = 60        # 60 seconds — retry sooner after transient NSE outage
 _delivery_cache: dict[str, tuple[Optional[float], float]] = {}  # symbol → (value, fetched_at)
 
+_NSE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nseindia.com/",
+}
+_NSE_COOKIE_TIMEOUT = 10  # homepage can be slow; generous timeout for cookie init
+_NSE_TIMEOUT = 3          # API calls: fast-fail — NSE rejects quickly when unavailable
+
+# Thread-local sessions: each thread gets its own Session + cookie state,
+# eliminating connection-pool contention under parallel scan.
+_thread_local = threading.local()
+
+
+def _get_thread_session() -> tuple[requests.Session, bool]:
+    """Return (session, cookies_initialized) for the current thread."""
+    if not hasattr(_thread_local, "session"):
+        s = requests.Session()
+        s.headers.update(_NSE_HEADERS)
+        _thread_local.session = s
+        _thread_local.cookies_initialized = False
+    return _thread_local.session, _thread_local.cookies_initialized
+
+
+def _mark_cookies_initialized() -> None:
+    _thread_local.cookies_initialized = True
+
 
 class DeliveryFetcher:
     """Fetch delivery percentage data from NSE."""
 
     def __init__(self):
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Accept": "application/json, text/plain, */*",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Referer": "https://www.nseindia.com/",
-            }
-        )
-        self._cookies_initialized = False
+        pass  # sessions are thread-local; no shared state needed
 
     def _init_cookies(self) -> bool:
-        """Hit NSE homepage to get session cookies. Required before API calls."""
-        if self._cookies_initialized:
+        """Hit NSE homepage to get session cookies for current thread."""
+        session, initialized = _get_thread_session()
+        if initialized:
             return True
         try:
-            self.session.get("https://www.nseindia.com", timeout=10)
-            self._cookies_initialized = True
+            session.get("https://www.nseindia.com", timeout=_NSE_COOKIE_TIMEOUT)
+            _mark_cookies_initialized()
             return True
         except Exception as e:
             logger.debug(f"NSE cookie init failed: {e}")
@@ -102,8 +122,9 @@ class DeliveryFetcher:
         try:
             if not self._init_cookies():
                 return None
+            session, _ = _get_thread_session()
             url = f"https://www.nseindia.com/api/quote-equity?symbol={symbol}&section=trade_info"
-            response = self.session.get(url, timeout=10)
+            response = session.get(url, timeout=_NSE_TIMEOUT)
             response.raise_for_status()
             data = response.json()
 

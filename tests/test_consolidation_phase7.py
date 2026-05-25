@@ -183,7 +183,7 @@ class TestConsolidationBreakoutScoring:
         is_cb, _ = detect_consolidation_breakout(df)
         indicators_data = df.iloc[-1]
         stock = make_stock(change_pct=0.5, price=float(df["Close"].iloc[-1]))
-        return calculate_momentum_score(stock, indicators_data, df=df, tier="short", consolidation_breakout=is_cb)
+        return calculate_momentum_score(stock, indicators_data, df=df, tier="short", consolidation_breakout=is_cb).total
 
     def test_cb_stock_scores_higher_than_non_cb(self):
         df_cb     = _make_df(n=40, compress_last_10=True, breakout=True)
@@ -207,7 +207,7 @@ class TestConsolidationBreakoutScoring:
         is_cb, _ = detect_consolidation_breakout(df)
         indicators_data = df.iloc[-1]
         stock = make_stock(change_pct=0.5, price=float(df["Close"].iloc[-1]))
-        score = calculate_swing_momentum_score(stock, indicators_data, df=df, consolidation_breakout=is_cb)
+        score = calculate_swing_momentum_score(stock, indicators_data, df=df, consolidation_breakout=is_cb).total
         assert 0 <= score <= config.SWING_MOMENTUM_WEIGHT
 
 

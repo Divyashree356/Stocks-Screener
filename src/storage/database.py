@@ -91,6 +91,13 @@ class DatabaseManager:
             CREATE INDEX IF NOT EXISTS idx_bt_runs_run_date ON backtest_runs(run_date)
         """)
 
+        # Migrate backtest_runs: add benchmark columns if missing (existing DBs)
+        for col in ["nifty_return_pct", "alpha_pct", "sharpe_ratio"]:
+            try:
+                cursor.execute(f"ALTER TABLE backtest_runs ADD COLUMN {col} REAL")
+            except Exception:
+                pass  # column already exists
+
         # ── Delivery history ──────────────────────────────────────
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS delivery_history (
@@ -177,13 +184,20 @@ class DatabaseManager:
                 exit_date TEXT,
                 actual_return_pct REAL,
                 outcome TEXT,
-                resolution_date TEXT
+                resolution_date TEXT,
+                fundamentals_score INTEGER
             )
         """)
-        # Migration: add source column if missing (existing DBs)
+        # Migration: add columns if missing (existing DBs)
         existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(signal_records)").fetchall()}
         if "source" not in existing_cols:
             cursor.execute("ALTER TABLE signal_records ADD COLUMN source TEXT DEFAULT 'live'")
+        if "mode" not in existing_cols:
+            cursor.execute("ALTER TABLE signal_records ADD COLUMN mode TEXT")
+        if "long_patterns" not in existing_cols:
+            cursor.execute("ALTER TABLE signal_records ADD COLUMN long_patterns TEXT DEFAULT ''")
+        if "fundamentals_score" not in existing_cols:
+            cursor.execute("ALTER TABLE signal_records ADD COLUMN fundamentals_score INTEGER")
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_signals_symbol ON signal_records(symbol)
         """)
@@ -273,13 +287,15 @@ class DatabaseManager:
             INSERT INTO backtest_runs (
                 id, run_date, index_name, period, holding_days, min_confidence,
                 total_signals, win_rate, avg_return_pct, avg_loss_pct,
-                risk_reward_ratio, best_holding_days, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                risk_reward_ratio, best_holding_days, notes,
+                nifty_return_pct, alpha_pct, sharpe_ratio
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             run.id, run.run_date.isoformat(), run.index_name, run.period,
             run.holding_days, run.min_confidence, run.total_signals,
             run.win_rate, run.avg_return_pct, run.avg_loss_pct,
             run.risk_reward_ratio, run.best_holding_days, run.notes,
+            run.nifty_return_pct, run.alpha_pct, run.sharpe_ratio,
         ))
         conn.commit()
         conn.close()
@@ -345,6 +361,7 @@ class DatabaseManager:
         return [self._row_to_backtest_signal(r) for r in rows]
 
     def _row_to_backtest_run(self, row: sqlite3.Row) -> BacktestRun:
+        keys = row.keys()
         return BacktestRun(
             id=row["id"],
             run_date=datetime.fromisoformat(row["run_date"]),
@@ -359,6 +376,9 @@ class DatabaseManager:
             risk_reward_ratio=row["risk_reward_ratio"] or 0.0,
             best_holding_days=row["best_holding_days"],
             notes=row["notes"],
+            nifty_return_pct=row["nifty_return_pct"] if "nifty_return_pct" in keys else None,
+            alpha_pct=row["alpha_pct"] if "alpha_pct" in keys else None,
+            sharpe_ratio=row["sharpe_ratio"] if "sharpe_ratio" in keys else None,
         )
 
     def _row_to_backtest_signal(self, row: sqlite3.Row) -> BacktestSignal:

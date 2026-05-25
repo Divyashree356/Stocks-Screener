@@ -5,31 +5,36 @@ simulates entry/exit with realistic portfolio constraints, and stores every
 closed trade in signal_records (source='simulation') for outcome correlation.
 """
 
+import hashlib
 import json
 import logging
+import pickle  # noqa: S403 — used only for local sim cache files, never for untrusted data
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import pandas as pd
 import yfinance as yf
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
 
+_CACHE_DIR = Path("data/cache/sim")
+_CACHE_TTL_HOURS = 168  # 7 days — historical data never changes
+_SIG_CACHE_DIR = Path("data/cache/sim/signals")
+
 from src.core import indicators
 from src.core.indicators import calculate_adx
 from src.core.scoring import (
-    calculate_delivery_score,
-    calculate_momentum_score,
-    calculate_pattern_score,
+    score_btst,
+    MomentumBreakdown,
+    TechnicalBreakdown,
     calculate_period_rsi,
-    calculate_technical_score,
-    calculate_volume_accumulation_score,
-    calculate_volume_spike_score,
     holding_tier,
 )
 from src.core.models import Stock
+from src.core.scoring_long import long_large_cap_gate
 from src.core.indicators.volatility import detect_consolidation_breakout
 from src.data.delivery_history import get_historical_delivery, get_delivery_zscore_as_of
 from src.data.breadth_history import store_breadth, get_historical_breadth_penalty
@@ -51,9 +56,6 @@ logger = logging.getLogger(__name__)
 NIFTY_TICKER = "^NSEI"
 VIX_TICKER = "^INDIAVIX"
 
-# Same max-score as backtester (delivery included when available)
-_SIM_MAX_SCORE_NO_DELIVERY = (config.VOLUME_WEIGHT // 2) + 10 + config.MOMENTUM_WEIGHT + config.TECHNICAL_WEIGHT + config.PATTERN_WEIGHT
-
 
 @dataclass
 class _OpenPosition:
@@ -72,7 +74,25 @@ class _OpenPosition:
     pattern_score: int
     market_regime: str
     delivery_pct: Optional[float]
+    # volume sub-scores
+    spike_score: int = 0
+    accum_score: int = 0
+    delivery_score: int = 0
+    # technical sub-scores
+    rsi_score: int = 0
+    macd_score: int = 0
+    bb_score: int = 0
+    sr_score: int = 0
+    vwap_score: int = 0
+    # momentum sub-scores
+    price_score: int = 0
+    breakout_score: int = 0
+    rs_score: int = 0
+    cb_score: int = 0
+    rs_delta_score: int = 0
     position_value: float = 0.0
+    mode: str = "btst"
+    long_patterns: str = ""  # comma-separated detected pattern names (long mode only)
     sl_grace_days: int = 3  # SL ignored during first N days — allow recovery
     extensions: int = 0     # number of times hold was extended past original exit
     highest_price: float = 0.0  # peak price seen during hold (for trailing stop)
@@ -96,6 +116,7 @@ class SimulationResult:
     total_extensions: int = 0
     component_avgs: Dict[str, Dict[str, float]] = field(default_factory=dict)
     rejections: Dict[str, int] = field(default_factory=dict)
+    pattern_breakdown: Dict[str, Dict] = field(default_factory=dict)
 
 
 class PaperTrader:
@@ -111,6 +132,7 @@ class PaperTrader:
         adaptive_holding: bool = False,
         lower_ext_gates: bool = False,
         sl_grace_days: int = None,
+        use_cache: bool = True,
     ):
         self.mode = mode
         self.max_positions = max_positions
@@ -120,12 +142,17 @@ class PaperTrader:
         self.adaptive_holding = adaptive_holding  # Option B: 15d bull, 10d sideways/bear
         self.lower_ext_gates = lower_ext_gates    # kept for CLI compat, no longer affects logic
         self.sl_grace_days = sl_grace_days if sl_grace_days is not None else config.SL_GRACE_DAYS
+        self.use_cache = use_cache
         self._closed_trades: List[dict] = []
         self._recently_stopped: Dict[str, date] = {}  # symbol → SL exit date; skip re-entry for 5d
         self._stock_meta: Dict[str, dict] = {}
         self._capital: float = 0.0
         self._position_size: float = 0.0
         self._rejections: Dict[str, int] = {}  # symbol → {sector, industry}
+        self._ind_cache: Dict[str, pd.DataFrame] = {}
+        self._sig_cache: Dict[str, dict] = {}
+        self._sig_cache_file: Optional[Path] = None
+        self._sig_cache_dirty: bool = False
 
     def run(
         self,
@@ -134,6 +161,7 @@ class PaperTrader:
         start_date: date,
         end_date: date,
         capital: float,
+        fetch_period: str = "1y",
     ) -> SimulationResult:
         self._capital = capital
         self._position_size = 0.0  # will track avg
@@ -151,8 +179,14 @@ class PaperTrader:
             progress.update(t_meta, completed=True)
 
             t_data = progress.add_task("Fetching historical data...", total=None)
-            all_data = self._fetch_data(symbols, start_date)
+            all_data = self._fetch_data(symbols, start_date, fetch_period)
             progress.update(t_data, completed=True)
+
+            t_ind = progress.add_task("Pre-computing indicators...", total=None)
+            self._precompute_indicators(symbols, all_data)
+            progress.update(t_ind, completed=True)
+
+            self._load_sig_cache(symbols, fetch_period)
 
             trading_days = self._trading_days(all_data, symbols, start_date, end_date)
 
@@ -193,6 +227,7 @@ class PaperTrader:
                     self._force_close(pos, all_data, last_day)
 
         self._persist_trades()
+        self._flush_sig_cache()
         return self._build_result()
 
     # ── per-day helpers ────────────────────────────────────────────────────────
@@ -230,16 +265,22 @@ class PaperTrader:
             if track_rejections:
                 self._rejections[reason] = self._rejections.get(reason, 0) + 1
 
-        # Option B: regime-adaptive holding — bull=15d, sideways/bear=10d
+        # Option B: regime-adaptive holding — bull=15d, sideways=10d, bear=7d
         if self.adaptive_holding:
-            holding_days = 15 if regime == "bull" else 10
+            holding_days = 15 if regime == "bull" else (7 if regime == "bear" else 10)
 
-        sym_data = self._sym_slice(all_data, symbol, day)
-        if sym_data is None or len(sym_data) < 30:
-            _reject("insufficient_data")
-            return None
-
-        df = indicators.calculate_all_indicators(sym_data)
+        if symbol in self._ind_cache:
+            _full_ind = self._ind_cache[symbol]
+            df = _full_ind[_full_ind.index.date < day]
+            if len(df) < 30:
+                _reject("insufficient_data")
+                return None
+        else:
+            sym_data = self._sym_slice(all_data, symbol, day)
+            if sym_data is None or len(sym_data) < 30:
+                _reject("insufficient_data")
+                return None
+            df = indicators.calculate_all_indicators(sym_data)
         latest = df.iloc[-1]
         prev = df.iloc[-2] if len(df) > 1 else latest
 
@@ -270,11 +311,13 @@ class PaperTrader:
         )
 
         clean_sym = symbol.replace(".NS", "").replace(".BO", "")
-        delivery_pct = get_historical_delivery(clean_sym, day)
-        delivery_zscore = get_delivery_zscore_as_of(clean_sym, day)
+        # Use previous trading day's delivery — today's data not available at scan time
+        prev_trading_day = df.index[-1].date()
+        delivery_pct = get_historical_delivery(clean_sym, prev_trading_day)
+        delivery_zscore = get_delivery_zscore_as_of(clean_sym, prev_trading_day)
         tier = holding_tier(holding_days)
         support, resistance = indicators.calculate_swing_support_resistance(df)
-        rsi_period = 14 if tier == "short" else (21 if tier == "medium" else 28)
+        rsi_period = 14 if tier == "short" else (14 if tier == "medium" else 21)
         close = df["Close"]
         period_rsi = calculate_period_rsi(close, rsi_period) if len(close) >= rsi_period + 5 else None
 
@@ -306,63 +349,257 @@ class PaperTrader:
                 if "error" not in rs_result:
                     rs_value = round(rs_result["stock_return_pct"] - rs_result["benchmark_return_pct"], 2)
 
-        if eff_mode == "swing":
-            from src.core.scoring_swing import (
-                calculate_swing_volume_score,
-                calculate_swing_momentum_score,
-                calculate_swing_technical_score,
-                calculate_swing_pattern_score,
-            )
-            volume_score, delivery_available, _ = calculate_swing_volume_score(
-                stock, completed_row, df, delivery_pct=delivery_pct, delivery_zscore=delivery_zscore
-            )
-            momentum_score = calculate_swing_momentum_score(stock, latest, df, rs_value=rs_value, consolidation_breakout=is_cb)
-            technical_score = calculate_swing_technical_score(latest, support, resistance, period_rsi, df=df)
-            pattern_score, _cp, _pat = calculate_swing_pattern_score(stock, completed_row, support, resistance, df=completed_df)
-            raw = volume_score + momentum_score + technical_score + pattern_score
-            confidence = min(raw, 100)
-        elif eff_mode == "long":
-            from src.core.scoring_long import (
-                calculate_long_volume_score,
-                calculate_long_momentum_score,
-                calculate_long_technical_score,
-            )
-            delivery_available = delivery_pct is not None
-            volume_score = calculate_long_volume_score(stock, completed_row, df)
-            momentum_score = calculate_long_momentum_score(stock, latest, df, period_rsi, rs_value=rs_value)
-            technical_score = calculate_long_technical_score(latest, df)
-            pattern_score = 0
-            raw = volume_score + momentum_score + technical_score
-            _long_max = config.LONG_VOLUME_WEIGHT + config.LONG_MOMENTUM_WEIGHT + config.LONG_TECHNICAL_WEIGHT
-            confidence = min(round(raw * 100 / _long_max), 100) if _long_max > 0 else 0
+        # RS delta 1d: stock's 1d change minus Nifty's 1d change (BTST only, mirrors screener)
+        rs_delta_1d = None
+        if nifty_slice is not None and len(nifty_slice) >= 2:
+            try:
+                nifty_chg_1d = (
+                    float(nifty_slice['Close'].iloc[-1]) - float(nifty_slice['Close'].iloc[-2])
+                ) / float(nifty_slice['Close'].iloc[-2]) * 100
+                rs_delta_1d = round(price_change - nifty_chg_1d, 2)
+            except Exception:
+                pass
+
+        # Sub-score defaults (populated per mode below)
+        _long_patterns_str = ""
+        _mktcap = None
+        vol_spike_score = accum_score = delivery_score = 0
+        from src.core.scoring import TechnicalBreakdown
+        from src.core.scoring_swing import SwingTechnicalBreakdown, SwingMomentumBreakdown
+        from src.core.scoring_long import LongTechnicalBreakdown, LongMomentumBreakdown
+        _tech = TechnicalBreakdown(0, 0, 0, 0, 0, 0)
+        _mom = MomentumBreakdown(0, 0, 0, 0, 0, 0)
+        _stech = SwingTechnicalBreakdown(0, 0, 0, 0, 0)
+        _smom = SwingMomentumBreakdown(0, 0, 0, 0, 0, 0)
+        _ltech = LongTechnicalBreakdown(0, 0, 0)
+        _lmom = LongMomentumBreakdown(0, 0, 0, 0, 0)
+
+        meta = self._stock_meta.get(symbol, {})
+
+        _sig_key = f"{symbol}|{day.isoformat()}|{holding_days}"
+        _cached_sig = self._sig_cache.get(_sig_key)
+
+        if _cached_sig is not None:
+            # Restore from signal cache — skip expensive scoring
+            volume_score        = _cached_sig["volume_score"]
+            momentum_score      = _cached_sig["momentum_score"]
+            technical_score     = _cached_sig["technical_score"]
+            pattern_score       = _cached_sig["pattern_score"]
+            confidence          = _cached_sig["confidence_raw"]
+            eff_mode            = _cached_sig["eff_mode"]
+            delivery_available  = _cached_sig["delivery_available"]
+            delivery_pct        = _cached_sig["delivery_pct"]
+            rs_value            = _cached_sig["rs_value"]
+            rs_delta_1d         = _cached_sig["rs_delta_1d"]
+            _mktcap             = _cached_sig["market_cap"]
+            _mcap_cat           = _cached_sig["market_cap_category"]
+            _long_patterns_str  = _cached_sig["long_patterns"]
+            current_price       = _cached_sig["entry_price"]
+            price_change        = _cached_sig["price_change_pct"]
+            vol_spike_score     = _cached_sig.get("spike_score", 0)
+            accum_score         = _cached_sig.get("accum_score", 0)
+            delivery_score      = _cached_sig.get("delivery_score", 0)
+            # Technical sub-scores
+            _rsi_s  = _cached_sig.get("rsi_score", 0)
+            _macd_s = _cached_sig.get("macd_score", 0)
+            _bb_s   = _cached_sig.get("bb_score", 0)
+            _sr_s   = _cached_sig.get("sr_score", 0)
+            _vwap_s = _cached_sig.get("vwap_score", 0)
+            # Momentum sub-scores
+            _price_s    = _cached_sig.get("price_score", 0)
+            _brkout_s   = _cached_sig.get("breakout_score", 0)
+            _rs_s       = _cached_sig.get("rs_score", 0)
+            _cb_s       = _cached_sig.get("cb_score", 0)
+            _rsdelta_s  = _cached_sig.get("rs_delta_score", 0)
+            # Recompute SL/target from cached ATR values (applies current SL_FLOOR config)
+            risk = self._sl_target_from_cache(_cached_sig, holding_days)
+            if risk is None:
+                _reject("invalid_rr:target_lte_sl")
+                return None
+            # ADX value for swing gate (cached)
+            _adx_val_cached = _cached_sig.get("adx_value")
         else:
-            # btst
-            vol_spike_score = calculate_volume_spike_score(stock, completed_row)
-            accum_score = calculate_volume_accumulation_score(df, tier)
-            delivery_score, delivery_available = calculate_delivery_score(delivery_pct, symbol, delivery_zscore=delivery_zscore)
-            volume_score = min(vol_spike_score + accum_score + delivery_score, config.VOLUME_WEIGHT)
-            momentum_score = calculate_momentum_score(stock, latest, df, tier, rs_value=rs_value, consolidation_breakout=is_cb)
-            technical_score = calculate_technical_score(latest, support, resistance, tier, period_rsi, df=df)
-            pattern_score, _cp, _pat = calculate_pattern_score(stock, completed_row, support, resistance, df=completed_df, tier=tier)
-            raw = volume_score + momentum_score + technical_score + pattern_score
-            max_score = 100 if delivery_available else _SIM_MAX_SCORE_NO_DELIVERY
-            confidence = min(round(raw * 100 / max_score), 100) if max_score > 0 else 0
+            # --- Full scoring path ---
+            if eff_mode == "swing":
+                from src.core.scoring_swing import (
+                    calculate_swing_volume_score,
+                    calculate_swing_momentum_score,
+                    calculate_swing_technical_score,
+                    calculate_swing_pattern_score,
+                )
+                _svol = calculate_swing_volume_score(
+                    stock, completed_row, df, delivery_pct=delivery_pct, delivery_zscore=delivery_zscore
+                )
+                volume_score, delivery_available = _svol.total, _svol.delivery_available
+                _smom = calculate_swing_momentum_score(stock, latest, df, rs_value=rs_value, consolidation_breakout=is_cb)
+                momentum_score = _smom.total
+                _stech = calculate_swing_technical_score(latest, support, resistance, period_rsi, df=df)
+                technical_score = _stech.total
+                pattern_score, _cp, _pat = calculate_swing_pattern_score(stock, completed_row, support, resistance, df=completed_df)
+                raw = volume_score + momentum_score + technical_score + pattern_score
+                confidence = min(raw, 100)
+            elif eff_mode == "long":
+                # Market cap filter: small caps excluded; mid caps require flat base
+                _shares = meta.get("shares_outstanding")
+                _mktcap = int(_shares * current_price) if _shares else None
+                if _mktcap is not None:
+                    if _mktcap < 20e9:
+                        _reject("long:reject:small_cap")
+                        return None
+                    pass  # mid caps scored normally; flat base gives bonus below
+
+                from src.core.scoring_long import (
+                    calculate_long_volume_score,
+                    calculate_long_momentum_score,
+                    calculate_long_technical_score,
+                )
+                from src.core.patterns_long import (
+                    detect_flat_base,
+                    detect_vcp,
+                    detect_ascending_triangle,
+                    detect_cup_handle,
+                )
+                from src.data.delivery_history import get_delivery_trend_score_as_of
+                delivery_available = delivery_pct is not None
+                _delivery_trend = get_delivery_trend_score_as_of(symbol, day)
+                _lvol = calculate_long_volume_score(stock, completed_row, df, delivery_trend_score=_delivery_trend)
+                volume_score = _lvol.total
+                accum_score = _lvol.accum_pts
+                delivery_score = _lvol.delivery_pts
+                _lmom = calculate_long_momentum_score(stock, latest, df, period_rsi, rs_value=rs_value)
+                momentum_score = _lmom.total
+                _ltech = calculate_long_technical_score(latest, df)
+                technical_score = _ltech.total
+                pattern_score = 0
+                raw = volume_score + momentum_score + technical_score
+                _long_max = config.LONG_VOLUME_WEIGHT + config.LONG_MOMENTUM_WEIGHT + config.LONG_TECHNICAL_WEIGHT
+                confidence = min(round(raw * 100 / _long_max), 100) if _long_max > 0 else 0
+
+                # Pattern detection — VCP penalized (-8 confidence); others observation-only
+                _detected = []
+                try:
+                    if detect_flat_base(completed_df)[0]:                          _detected.append("flat_base")
+                    if detect_vcp(completed_df)[0]:                                _detected.append("vcp")
+                    if detect_ascending_triangle(completed_df)[0]:                 _detected.append("ascending_triangle")
+                    if detect_cup_handle(completed_df, regime=regime)[0]:          _detected.append("cup_handle")
+                except Exception:
+                    pass
+                _long_patterns_str = ",".join(_detected)
+                if "vcp" in _detected:
+                    confidence = max(0, confidence - 8)
+                if "flat_base" in _detected:
+                    confidence = min(100, confidence + config.LONG_FLAT_BASE_BONUS)
+            else:
+                # btst — same pipeline as live screener (futures_premium unavailable historically)
+                _r = score_btst(
+                    stock, df, completed_row, completed_df, tier,
+                    delivery_pct, delivery_zscore, rs_value, rs_delta_1d,
+                    None, is_cb, support, resistance, period_rsi, regime, symbol,
+                )
+                vol_spike_score = _r.vol.spike_score
+                accum_score = _r.vol.accum_score
+                delivery_score = _r.vol.delivery_score
+                volume_score = _r.vol.total
+                _mom = _r.mom
+                momentum_score = _r.mom.total
+                _tech = _r.tech
+                technical_score = _r.tech.total
+                pattern_score = _r.pattern_score
+                delivery_available = _r.delivery_available
+                confidence = _r.confidence
+
+            # ATR volatility penalty and risk computation (fresh scoring path)
+            _sl_large_f = config.MAX_STOP_LOSS_LARGE_CAP_LONG if eff_mode == "long" else config.MAX_STOP_LOSS_LARGE_CAP
+            _sl_midsmall_f = config.MAX_STOP_LOSS_MIDSMALL_CAP_LONG if eff_mode == "long" else config.MAX_STOP_LOSS_MIDSMALL_CAP
+            risk = indicators.get_dynamic_target(
+                historical_df=df, holding_days=holding_days, atr_period=14,
+                multiplier_per_day=config.ATR_TARGET_MULTIPLIER,
+                max_target_large_cap=config.MAX_TARGET_LARGE_CAP,
+                max_target_midsmall_cap=config.MAX_TARGET_MIDSMALL_CAP,
+                atr_stop_loss_multiplier=config.ATR_STOP_LOSS_MULTIPLIER,
+                max_stop_loss_large_cap=_sl_large_f,
+                max_stop_loss_midsmall_cap=_sl_midsmall_f,
+                support_level=round(support, 2) if support else None,
+            )
+            if risk is None:
+                _reject("invalid_rr:target_lte_sl")
+                return None
+
+            # Store scored signal to cache for future runs
+            _daily_mv = risk.get("daily_move_pct", 0) or 0
+            _adx_raw_c = latest.get("ADX")
+            _adx_val_c = float(_adx_raw_c) if _adx_raw_c is not None and not pd.isna(_adx_raw_c) else None
+            _mcap_cat_c = "large_cap" if (_mktcap is None or _mktcap >= 2e12) else ("mid_cap" if _mktcap >= 20e9 else "small_cap")
+            self._put_sig_entry(_sig_key, {
+                "volume_score": volume_score,
+                "momentum_score": momentum_score,
+                "technical_score": technical_score,
+                "pattern_score": pattern_score,
+                "confidence_raw": confidence,
+                "eff_mode": eff_mode,
+                "delivery_available": delivery_available,
+                "delivery_pct": delivery_pct,
+                "rs_value": rs_value,
+                "rs_delta_1d": rs_delta_1d,
+                "market_cap": _mktcap,
+                "market_cap_category": _mcap_cat_c,
+                "long_patterns": _long_patterns_str,
+                "entry_price": current_price,
+                "price_change_pct": price_change,
+                "daily_move_pct": _daily_mv,
+                "support_level": round(support, 2) if support else None,
+                "adx_value": _adx_val_c,
+                # sub-scores
+                "spike_score": vol_spike_score,
+                "accum_score": accum_score,
+                "delivery_score": delivery_score,
+                "rsi_score": (
+                    _tech.rsi_score if eff_mode == "btst"
+                    else _stech.rsi_pts if eff_mode == "swing"
+                    else _ltech.sma200_pts if eff_mode == "long" else 0
+                ),
+                "macd_score": (
+                    _tech.macd_score if eff_mode == "btst"
+                    else _stech.macd_pts if eff_mode == "swing"
+                    else _ltech.sma50_pts if eff_mode == "long" else 0
+                ),
+                "bb_score": (
+                    _tech.bb_score if eff_mode == "btst"
+                    else _stech.ema_pts if eff_mode == "swing" else 0
+                ),
+                "sr_score": (
+                    _tech.sr_score if eff_mode == "btst"
+                    else _stech.bb50_pts if eff_mode == "swing" else 0
+                ),
+                "vwap_score": _tech.vwap_score if eff_mode == "btst" else 0,
+                "price_score": (
+                    _mom.price_score if eff_mode == "btst"
+                    else _smom.atr_pts if eff_mode == "swing"
+                    else _lmom.rsi_pts if eff_mode == "long" else 0
+                ),
+                "breakout_score": (
+                    _mom.breakout_score if eff_mode == "btst"
+                    else _smom.trend5d_pts if eff_mode == "swing"
+                    else _lmom.ret60d_pts if eff_mode == "long" else 0
+                ),
+                "rs_score": (
+                    _mom.rs_score if eff_mode == "btst"
+                    else _smom.high60_pts if eff_mode == "swing"
+                    else _lmom.prox52w_pts if eff_mode == "long" else 0
+                ),
+                "cb_score": (
+                    _mom.cb_score if eff_mode == "btst"
+                    else _smom.cb_pts if eff_mode == "swing"
+                    else _lmom.rs_pts if eff_mode == "long" else 0
+                ),
+                "rs_delta_score": (
+                    _mom.rs_delta_score if eff_mode == "btst"
+                    else _smom.rs_pts if eff_mode == "swing" else 0
+                ),
+            })
 
         # ATR volatility penalty (same as live screener)
-        _sl_large = config.MAX_STOP_LOSS_LARGE_CAP_LONG if eff_mode == "long" else config.MAX_STOP_LOSS_LARGE_CAP
-        _sl_midsmall = config.MAX_STOP_LOSS_MIDSMALL_CAP_LONG if eff_mode == "long" else config.MAX_STOP_LOSS_MIDSMALL_CAP
-        risk = indicators.get_dynamic_target(
-            historical_df=df, holding_days=holding_days, atr_period=14,
-            multiplier_per_day=config.ATR_TARGET_MULTIPLIER,
-            max_target_large_cap=config.MAX_TARGET_LARGE_CAP,
-            max_target_midsmall_cap=config.MAX_TARGET_MIDSMALL_CAP,
-            atr_stop_loss_multiplier=config.ATR_STOP_LOSS_MULTIPLIER,
-            max_stop_loss_large_cap=_sl_large,
-            max_stop_loss_midsmall_cap=_sl_midsmall,
-        )
-        if risk is None:
-            _reject("invalid_rr:target_lte_sl")
-            return None
+        # risk is already computed above (either from cache or fresh scoring path)
         daily_move_pct = risk.get("daily_move_pct", 0) or 0
         if daily_move_pct > 0:
             if tier == "short":
@@ -378,7 +615,6 @@ class PaperTrader:
         confidence = max(0, confidence)
 
         # Sector strength adjustment (same as live screener)
-        meta = self._stock_meta.get(symbol, {})
         sector_adj = self._sector_adjustment(all_data, meta.get("sector"), meta.get("industry"), day)
         confidence = max(0, confidence + sector_adj)
 
@@ -386,10 +622,50 @@ class PaperTrader:
         breadth_penalty, _breadth_reason = get_historical_breadth_penalty(day)
         confidence = max(0, confidence - breadth_penalty)
 
+        # Swing ADX floor gate (mirrors screener.py:722 and backtester.py:534)
+        if eff_mode == "swing":
+            if _cached_sig is not None:
+                _adx_val = _adx_val_cached
+            else:
+                _adx_raw = latest.get("ADX")
+                _adx_val = float(_adx_raw) if _adx_raw is not None and not pd.isna(_adx_raw) else None
+            if _adx_val is None or _adx_val < config.SWING_ADX_FLOOR:
+                _reason = f"swing:reject:adx_below_floor:{_adx_val:.1f}" if _adx_val is not None else "swing:reject:adx_none"
+                _reject(_reason)
+                return None
+
+        # Large-cap long confidence gate (mirrors screener.py:737 and backtester.py:501)
+        if eff_mode == "long":
+            _mcap_cat = "large_cap" if (_mktcap is None or _mktcap >= 2e12) else ("mid_cap" if _mktcap >= 20e9 else "small_cap")
+            if long_large_cap_gate(confidence, _mcap_cat):
+                _reject("long:reject:large_cap_low_confidence")
+                return None
+
         # Signal type gate — mirrors _determine_signal_type (regime + RS gate)
         signal_type = self._signal_type(confidence, regime, eff_mode, tier, delivery_available, rs_value, price_change, self.min_confidence)
         if signal_type not in ("BUY", "WATCH"):
             _reject(f"signal_gate:{signal_type.lower()}:{regime}")
+            if eff_mode == "long" and regime == "bull":
+                if _cached_sig is not None:
+                    _adx_val = _adx_val_cached
+                else:
+                    _adx_raw = latest.get("ADX")
+                    _adx_val = float(_adx_raw) if _adx_raw is not None and not pd.isna(_adx_raw) else None
+                if _adx_val is not None and _adx_val < 20:
+                    _reject("long:bull_reject:adx_lt20")
+                elif technical_score == 0:
+                    _reject("long:bull_reject:tech_zero_other")
+                elif momentum_score < int(config.LONG_MOMENTUM_WEIGHT * 0.50):
+                    _reject("long:bull_reject:weak_momentum")
+                elif volume_score < int(config.LONG_VOLUME_WEIGHT * 0.50):
+                    _reject("long:bull_reject:weak_volume")
+                else:
+                    _reject("long:bull_reject:borderline")
+                logger.debug(
+                    "LONG bull reject %s %s | V=%d M=%d T=%d conf=%d adx=%.1f",
+                    symbol, day, volume_score, momentum_score, technical_score,
+                    confidence, _adx_val or 0,
+                )
             return None
 
         raw_target = risk.get("target_price")
@@ -397,9 +673,15 @@ class PaperTrader:
         target = float(raw_target) if raw_target is not None and pd.notna(raw_target) else current_price * 1.04
         stop_loss = float(raw_sl) if raw_sl is not None and pd.notna(raw_sl) else current_price * 0.98
 
-        # R:R gate
+        # R:R gate — mode-specific floor
         risk_reward = risk.get("risk_reward", 0) or 0
-        if risk_reward < config.MIN_RISK_REWARD:
+        if eff_mode == "swing":
+            rr_min = config.MIN_RISK_REWARD_SWING
+        elif eff_mode == "long":
+            rr_min = config.MIN_RISK_REWARD_LONG
+        else:
+            rr_min = config.MIN_RISK_REWARD
+        if risk_reward < rr_min:
             _reject(f"rr_gate:{risk_reward:.1f}")
             return None
 
@@ -415,6 +697,63 @@ class PaperTrader:
         if deployed + position_value > max_deployed:
             _reject("capital_cap")
             return None
+
+        # Resolve sub-scores regardless of whether we came from cache or fresh scoring
+        if _cached_sig is not None:
+            _rsi_score_out  = _rsi_s
+            _macd_score_out = _macd_s
+            _bb_score_out   = _bb_s
+            _sr_score_out   = _sr_s
+            _vwap_score_out = _vwap_s
+            _price_score_out    = _price_s
+            _brkout_score_out   = _brkout_s
+            _rs_score_out       = _rs_s
+            _cb_score_out       = _cb_s
+            _rsdelta_score_out  = _rsdelta_s
+        else:
+            _rsi_score_out = (
+                _tech.rsi_score if eff_mode == "btst"
+                else _stech.rsi_pts if eff_mode == "swing"
+                else _ltech.sma200_pts if eff_mode == "long" else 0
+            )
+            _macd_score_out = (
+                _tech.macd_score if eff_mode == "btst"
+                else _stech.macd_pts if eff_mode == "swing"
+                else _ltech.sma50_pts if eff_mode == "long" else 0
+            )
+            _bb_score_out = (
+                _tech.bb_score if eff_mode == "btst"
+                else _stech.ema_pts if eff_mode == "swing" else 0
+            )
+            _sr_score_out = (
+                _tech.sr_score if eff_mode == "btst"
+                else _stech.bb50_pts if eff_mode == "swing" else 0
+            )
+            _vwap_score_out = _tech.vwap_score if eff_mode == "btst" else 0
+            _price_score_out = (
+                _mom.price_score if eff_mode == "btst"
+                else _smom.atr_pts if eff_mode == "swing"
+                else _lmom.rsi_pts if eff_mode == "long" else 0
+            )
+            _brkout_score_out = (
+                _mom.breakout_score if eff_mode == "btst"
+                else _smom.trend5d_pts if eff_mode == "swing"
+                else _lmom.ret60d_pts if eff_mode == "long" else 0
+            )
+            _rs_score_out = (
+                _mom.rs_score if eff_mode == "btst"
+                else _smom.high60_pts if eff_mode == "swing"
+                else _lmom.prox52w_pts if eff_mode == "long" else 0
+            )
+            _cb_score_out = (
+                _mom.cb_score if eff_mode == "btst"
+                else _smom.cb_pts if eff_mode == "swing"
+                else _lmom.rs_pts if eff_mode == "long" else 0
+            )
+            _rsdelta_score_out = (
+                _mom.rs_delta_score if eff_mode == "btst"
+                else _smom.rs_pts if eff_mode == "swing" else 0
+            )
 
         return _OpenPosition(
             trade_id=str(uuid.uuid4()),
@@ -433,8 +772,23 @@ class PaperTrader:
             market_regime=regime,
             delivery_pct=delivery_pct,
             position_value=position_value,
+            mode=eff_mode,
+            long_patterns=_long_patterns_str if eff_mode == "long" else "",
             sl_grace_days=self.sl_grace_days,
             highest_price=current_price,
+            spike_score=vol_spike_score if eff_mode == "btst" else 0,
+            accum_score=accum_score if eff_mode in ("btst", "long") else 0,
+            delivery_score=delivery_score if eff_mode in ("btst", "long") else 0,
+            rsi_score=_rsi_score_out,
+            macd_score=_macd_score_out,
+            bb_score=_bb_score_out,
+            sr_score=_sr_score_out,
+            vwap_score=_vwap_score_out,
+            price_score=_price_score_out,
+            breakout_score=_brkout_score_out,
+            rs_score=_rs_score_out,
+            cb_score=_cb_score_out,
+            rs_delta_score=_rsdelta_score_out,
         )
 
     def _close_expired(
@@ -509,6 +863,10 @@ class PaperTrader:
     def _record_closed(
         self, pos: _OpenPosition, exit_date: date, exit_price: float, exit_reason: str, ret_pct: float
     ) -> None:
+        trade_value = pos.position_value if pos.position_value > 0 else config.BACKTEST_ASSUMED_TRADE_VALUE
+        brokerage = max(trade_value * config.BROKERAGE_PCT, config.BROKERAGE_MIN_RS)
+        cost_pct = ((brokerage * 2 + trade_value * config.STT_PCT + trade_value * config.SLIPPAGE_PCT * 2) / trade_value) * 100
+        ret_pct = ret_pct - cost_pct
         outcome = "win" if ret_pct > 0 else ("breakeven" if ret_pct == 0 else "loss")
         if exit_reason == "hit_stoploss":
             self._recently_stopped[pos.symbol] = exit_date
@@ -526,10 +884,25 @@ class PaperTrader:
                 "momentum": pos.momentum_score,
                 "technical": pos.technical_score,
                 "pattern": pos.pattern_score,
+                "spike_score": pos.spike_score,
+                "accum_score": pos.accum_score,
+                "delivery_score": pos.delivery_score,
+                "rsi_score": pos.rsi_score,
+                "macd_score": pos.macd_score,
+                "bb_score": pos.bb_score,
+                "sr_score": pos.sr_score,
+                "vwap_score": pos.vwap_score,
+                "price_score": pos.price_score,
+                "breakout_score": pos.breakout_score,
+                "rs_score": pos.rs_score,
+                "cb_score": pos.cb_score,
+                "rs_delta_score": pos.rs_delta_score,
             }),
             "delivery_percent": pos.delivery_pct,
             "delivery_available": int(pos.delivery_pct is not None),
             "market_regime": pos.market_regime,
+            "mode": pos.mode,
+            "long_patterns": pos.long_patterns,
             "source": "simulation",
             "status": exit_reason,
             "exit_price": exit_price,
@@ -543,29 +916,219 @@ class PaperTrader:
 
     # ── data helpers ───────────────────────────────────────────────────────────
 
+    # ── cache helpers ──────────────────────────────────────────────────────────
+
+    def _cache_key(self, symbols: List[str]) -> str:
+        raw = ",".join(sorted(symbols))
+        return hashlib.md5(raw.encode()).hexdigest()[:16]
+
+    def _cache_valid(self, path: Path) -> bool:
+        if not path.exists():
+            return False
+        age_h = (datetime.now().timestamp() - path.stat().st_mtime) / 3600
+        return age_h < _CACHE_TTL_HOURS
+
+    def _precompute_indicators(self, symbols: List[str], all_data: pd.DataFrame) -> None:
+        self._ind_cache: Dict[str, pd.DataFrame] = {}
+        for sym in symbols:
+            try:
+                if isinstance(all_data.columns, pd.MultiIndex):
+                    if sym not in all_data.columns:
+                        continue
+                    sym_df = all_data[sym].dropna(subset=["Close"])
+                else:
+                    sym_df = all_data.dropna(subset=["Close"])
+                if len(sym_df) >= 30:
+                    self._ind_cache[sym] = indicators.calculate_all_indicators(sym_df)
+            except Exception:
+                pass
+
+    def _scoring_config_hash(self) -> str:
+        vals = [
+            getattr(config, k, 0) for k in [
+                "VOLUME_WEIGHT", "MOMENTUM_WEIGHT", "TECHNICAL_WEIGHT", "PATTERN_WEIGHT",
+                "SWING_VOLUME_WEIGHT", "SWING_MOMENTUM_WEIGHT", "SWING_TECHNICAL_WEIGHT", "SWING_PATTERN_WEIGHT",
+                "LONG_VOLUME_WEIGHT", "LONG_MOMENTUM_WEIGHT", "LONG_TECHNICAL_WEIGHT", "LONG_FLAT_BASE_BONUS",
+                "RS_LOOKBACK_BTST", "RS_LOOKBACK_SWING", "RS_LOOKBACK_LONG",
+                "ATR_STOP_LOSS_MULTIPLIER", "ATR_TARGET_MULTIPLIER",
+            ]
+        ]
+        return hashlib.md5(str(vals).encode()).hexdigest()[:8]
+
+    def _load_sig_cache(self, symbols: List[str], fetch_period: str) -> None:
+        _SIG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        sym_key = self._cache_key(symbols)
+        score_key = self._scoring_config_hash()
+        fname = f"sig_{sym_key}_{fetch_period}_{self.mode}_{score_key}.pkl"
+        self._sig_cache_file = _SIG_CACHE_DIR / fname
+        if self._sig_cache_file.exists():
+            try:
+                with self._sig_cache_file.open("rb") as f:
+                    self._sig_cache = pickle.load(f)  # noqa: S301
+                logger.debug("signal cache loaded: %d entries from %s", len(self._sig_cache), fname)
+            except Exception:
+                self._sig_cache = {}
+        else:
+            self._sig_cache = {}
+        self._sig_cache_dirty = False
+
+    def _flush_sig_cache(self) -> None:
+        if not self._sig_cache_dirty or self._sig_cache_file is None:
+            return
+        try:
+            _SIG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            with self._sig_cache_file.open("wb") as f:
+                pickle.dump(self._sig_cache, f, protocol=pickle.HIGHEST_PROTOCOL)
+            logger.debug("signal cache saved: %d entries", len(self._sig_cache))
+        except Exception as e:
+            logger.warning("failed to save signal cache: %s", e)
+
+    def _put_sig_entry(self, key: str, entry: dict) -> None:
+        self._sig_cache[key] = entry
+        self._sig_cache_dirty = True
+
+    def _sl_target_from_cache(self, entry: dict, holding_days: int) -> Optional[dict]:
+        """Recompute SL/target from cached ATR values (keep in sync with signals.get_dynamic_target)."""
+        daily_move_pct = entry.get("daily_move_pct", 0)
+        entry_price = entry.get("entry_price", 0)
+        eff_mode = entry.get("eff_mode", "btst")
+        mcap_cat = entry.get("market_cap_category", "large_cap")
+        support_level = entry.get("support_level")
+
+        if entry_price <= 0 or daily_move_pct <= 0:
+            return None
+
+        tier = "short" if holding_days <= 5 else ("mid" if holding_days <= 15 else "long")
+
+        if eff_mode == "long":
+            atr_cap = config.MAX_STOP_LOSS_LARGE_CAP_LONG if mcap_cat == "large_cap" else config.MAX_STOP_LOSS_MIDSMALL_CAP_LONG
+        else:
+            atr_cap = config.MAX_STOP_LOSS_LARGE_CAP if mcap_cat == "large_cap" else config.MAX_STOP_LOSS_MIDSMALL_CAP
+
+        raw_sl_pct = daily_move_pct * config.ATR_STOP_LOSS_MULTIPLIER
+
+        _pct_floor = 0.0
+        if tier == "long":
+            _pct_floor = getattr(config, "SL_FLOOR_LONG_TIER", 0.0)
+        elif tier == "mid":
+            _pct_floor = getattr(config, "SL_FLOOR_MID_TIER", 0.0)
+        sl_floor = max(daily_move_pct * 1.0, _pct_floor)
+        stop_loss_pct = max(min(raw_sl_pct, atr_cap), sl_floor)
+
+        if support_level and 0 < support_level < entry_price:
+            buf = getattr(config, "SUPPORT_SL_BUFFER_PCT", 0.3)
+            max_mult = getattr(config, "SUPPORT_SL_MAX_MULTIPLIER", 1.5)
+            support_sl_pct = (entry_price - support_level) / entry_price * 100 + buf
+            if stop_loss_pct < support_sl_pct <= atr_cap * max_mult:
+                stop_loss_pct = support_sl_pct
+
+        _mult = getattr(config, "ATR_TARGET_MULTIPLIER", 0.3)
+        if mcap_cat == "large_cap":
+            _tcap = {"short": getattr(config, "MAX_TARGET_LARGE_CAP_SHORT", 4.0),
+                     "mid":   getattr(config, "MAX_TARGET_LARGE_CAP_MID",   8.0),
+                     "long":  getattr(config, "MAX_TARGET_LARGE_CAP_LONG",  15.0)}[tier]
+        else:
+            _tcap = {"short": getattr(config, "MAX_TARGET_MIDSMALL_CAP_SHORT", 6.0),
+                     "mid":   getattr(config, "MAX_TARGET_MIDSMALL_CAP_MID",   12.0),
+                     "long":  getattr(config, "MAX_TARGET_MIDSMALL_CAP_LONG",  20.0)}[tier]
+        target_pct = min(daily_move_pct * holding_days * _mult, _tcap)
+
+        if target_pct < stop_loss_pct * 1.3:
+            target_pct = min(stop_loss_pct * 1.3, _tcap)
+        if target_pct <= stop_loss_pct:
+            return None
+
+        stop_loss_price = entry_price * (1 - stop_loss_pct / 100)
+        target_price = entry_price * (1 + target_pct / 100)
+        risk_r = entry_price - stop_loss_price
+        reward_r = target_price - entry_price
+        rr = reward_r / risk_r if risk_r > 0 else 0
+
+        return {
+            "target_pct": round(target_pct, 2),
+            "stop_loss_pct": round(stop_loss_pct, 2),
+            "entry": round(entry_price, 2),
+            "target_price": round(target_price, 2),
+            "stop_loss_price": round(stop_loss_price, 2),
+            "risk_reward": round(rr, 2),
+            "daily_move_pct": round(daily_move_pct, 2),
+        }
+
     def _fetch_stock_meta(self, symbols: List[str]) -> Dict[str, dict]:
-        """Fetch sector/industry for each symbol from yfinance (parallel)."""
+        """Fetch sector/industry for each symbol from yfinance (parallel). Cached 24h."""
+        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        key = self._cache_key(symbols)
+        meta_path = _CACHE_DIR / f"meta_{key}.json"
+
+        if self.use_cache and self._cache_valid(meta_path):
+            logger.debug("sim meta cache hit: %s", meta_path)
+            with meta_path.open() as f:
+                return json.load(f)
+
         def _one(sym):
             try:
                 info = yf.Ticker(sym).info
-                return sym, {"sector": info.get("sector"), "industry": info.get("industry")}
+                return sym, {
+                    "sector": info.get("sector"),
+                    "industry": info.get("industry"),
+                    "shares_outstanding": info.get("sharesOutstanding") or info.get("impliedSharesOutstanding"),
+                }
             except Exception:
-                return sym, {"sector": None, "industry": None}
+                return sym, {"sector": None, "industry": None, "shares_outstanding": None}
 
         with ThreadPoolExecutor(max_workers=10) as ex:
-            return dict(ex.map(_one, symbols))
+            result = dict(ex.map(_one, symbols))
 
-    def _fetch_data(self, symbols: List[str], start_date: date) -> pd.DataFrame:
+        with meta_path.open("w") as f:
+            json.dump(result, f)
+        return result
+
+    def _fetch_data(self, symbols: List[str], start_date: date, fetch_period: str = "1y") -> pd.DataFrame:
+        """Bulk OHLCV fetch via yfinance. Cached to JSON for 24h."""
+        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        key = self._cache_key(list(symbols) + [NIFTY_TICKER, VIX_TICKER] + _ALL_SECTOR_TICKERS + [fetch_period, self.mode])
+        data_path = _CACHE_DIR / f"ohlcv_{key}.json"
+
+        if self.use_cache and self._cache_valid(data_path):
+            logger.debug("sim ohlcv cache hit: %s", data_path)
+            loaded = pd.read_json(data_path, orient="split")
+            loaded.index = pd.to_datetime(loaded.index)
+            if loaded.columns.str.contains("__").any():
+                loaded.columns = pd.MultiIndex.from_tuples(
+                    [tuple(c.split("__", 1)) for c in loaded.columns]
+                )
+            return loaded
+
         download_syms = list(symbols) + [NIFTY_TICKER, VIX_TICKER] + _ALL_SECTOR_TICKERS
-        # Fetch 1y to get enough history for indicators even at start_date
-        return yf.download(
-            download_syms,
-            period="1y",
-            interval="1d",
-            group_by="ticker",
-            auto_adjust=True,
-            progress=False,
-        )
+        # Long mode needs SMA200 → must have 200+ bars before simulation start.
+        # Add 400-day warmup buffer before start_date so indicators are computable
+        # from day 1 of the replay. For btst/swing, use fetch_period as-is.
+        if self.mode in ("long", "auto"):
+            warmup_start = start_date - timedelta(days=400)
+            df = yf.download(
+                download_syms,
+                start=warmup_start.strftime("%Y-%m-%d"),
+                end=date.today().strftime("%Y-%m-%d"),
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=True,
+                progress=False,
+            )
+        else:
+            df = yf.download(
+                download_syms,
+                period=fetch_period,
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=True,
+                progress=False,
+            )
+        # Flatten MultiIndex columns (ticker__field) for JSON serialization
+        flat = df.copy()
+        if isinstance(flat.columns, pd.MultiIndex):
+            flat.columns = ["__".join(col).strip() for col in flat.columns]
+        flat.to_json(data_path, orient="split", date_format="iso")
+        return df
 
     def _trading_days(
         self, all_data: pd.DataFrame, symbols: List[str], start: date, end: date
@@ -818,18 +1381,18 @@ class PaperTrader:
             with conn:
                 for t in self._closed_trades:
                     conn.execute("""
-                        INSERT OR IGNORE INTO signal_records (
+                        INSERT OR REPLACE INTO signal_records (
                             id, symbol, signal_date, entry_price, target_price, stop_loss,
                             holding_days, confidence_score, component_scores,
-                            delivery_percent, delivery_available, market_regime, source,
+                            delivery_percent, delivery_available, market_regime, mode, long_patterns, source,
                             status, exit_price, exit_date, actual_return_pct, outcome, resolution_date
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """, (
                         t["id"], t["symbol"], t["signal_date"],
                         t["entry_price"], t["target_price"], t["stop_loss"],
                         t["holding_days"], t["confidence_score"], t["component_scores"],
                         t["delivery_percent"], t["delivery_available"], t["market_regime"],
-                        t["source"], t["status"], t["exit_price"], t["exit_date"],
+                        t["mode"], t["long_patterns"], t["source"], t["status"], t["exit_price"], t["exit_date"],
                         t["actual_return_pct"], t["outcome"], t["resolution_date"],
                     ))
         finally:
@@ -837,7 +1400,9 @@ class PaperTrader:
 
     def _build_result(self) -> SimulationResult:
         if not self._closed_trades:
-            return SimulationResult()
+            empty = SimulationResult()
+            empty.rejections = dict(sorted(self._rejections.items(), key=lambda x: -x[1]))
+            return empty
 
         wins = [t for t in self._closed_trades if t["outcome"] == "win"]
         losses = [t for t in self._closed_trades if t["outcome"] == "loss"]
@@ -866,13 +1431,19 @@ class PaperTrader:
         result.rejections = dict(sorted(self._rejections.items(), key=lambda x: -x[1]))
 
         # Component correlation: avg score for wins vs losses
-        for component in ("volume", "momentum", "technical", "pattern"):
-            def _avg(group):
+        all_components = [
+            "volume", "momentum", "technical", "pattern",
+            "spike_score", "accum_score", "delivery_score",
+            "rsi_score", "macd_score", "bb_score", "sr_score", "vwap_score",
+            "price_score", "breakout_score", "rs_score", "cb_score", "rs_delta_score",
+        ]
+        for component in all_components:
+            def _avg(group, comp=component):
                 vals = []
                 for t in group:
                     try:
                         scores = json.loads(t["component_scores"]) if isinstance(t["component_scores"], str) else t["component_scores"]
-                        vals.append(scores.get(component, 0))
+                        vals.append(scores.get(comp, 0))
                     except Exception:
                         pass
                 return sum(vals) / len(vals) if vals else 0.0
@@ -881,5 +1452,28 @@ class PaperTrader:
                 "wins": _avg(wins),
                 "losses": _avg(losses),
             }
+
+        # Pattern breakdown (long mode only — other modes have empty long_patterns)
+        all_patterns: set[str] = set()
+        for t in self._closed_trades:
+            if t.get("long_patterns"):
+                all_patterns.update(p for p in t["long_patterns"].split(",") if p)
+
+        if all_patterns:
+            base_wr = result.win_rate
+            for pat in sorted(all_patterns):
+                with_pat = [t for t in self._closed_trades if pat in (t.get("long_patterns") or "").split(",")]
+                without_pat = [t for t in self._closed_trades if pat not in (t.get("long_patterns") or "").split(",")]
+                w_wins = [t for t in with_pat if t["outcome"] == "win"]
+                w_wr = len(w_wins) / len(with_pat) * 100 if with_pat else 0.0
+                w_avg = sum(t["actual_return_pct"] for t in with_pat) / len(with_pat) if with_pat else 0.0
+                wo_wr = len([t for t in without_pat if t["outcome"] == "win"]) / len(without_pat) * 100 if without_pat else 0.0
+                result.pattern_breakdown[pat] = {
+                    "trades": len(with_pat),
+                    "win_rate": round(w_wr, 1),
+                    "avg_return": round(w_avg, 2),
+                    "vs_base": round(w_wr - base_wr, 1),
+                    "without_win_rate": round(wo_wr, 1),
+                }
 
         return result

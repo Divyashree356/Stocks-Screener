@@ -23,37 +23,40 @@ from ._group import cli, console
     help="Default holding period in days (default: 30)")
 @click.option("--risk", "-r", type=float, default=1.0,
     help="Risk per trade as % of capital (default: 1.0)")
-def setup(capital, name, index, holding_days, risk):
+@click.option("--mode", "-m", type=click.Choice(["btst", "swing", "long", "auto"]), default=None,
+    help="Default scan mode (default: btst)")
+def setup(capital, name, index, holding_days, risk, mode):
     """One-time setup — store your capital and preferences.
-    
+
     Interactive setup flow. Run without options for guided setup.
-    
+
     Examples:
       python main.py setup                    # Interactive setup
       python main.py setup -C 1000000         # Set capital only
       python main.py setup -C 500000 -n John  # Set capital and name
+      python main.py setup --mode swing       # Set default scan mode
     """
     import logging
     logger = logging.getLogger(__name__)
-    
+
     utils.print_banner()
-    
+
     # Load existing profile
     profile_obj = UserProfile()
     profile = profile_obj.load()
-    
+
     # Capital
     if capital is None:
         capital = click.prompt("Enter your paper trading capital (₹)", type=float)
     profile["capital"] = capital
-    
+
     # Name
     if name is None:
-        name = click.prompt("Your name (optional, press Enter to skip)", 
+        name = click.prompt("Your name (optional, press Enter to skip)",
                            default="", show_default=False)
     if name:
         profile["name"] = name
-    
+
     # Default indices selection
     console.print("\nDefault indices to scan for opportunities:")
     console.print("[dim]Available: nifty50, niftybank, niftyit, niftymidcap150, nifty100, etc.[/dim]")
@@ -62,24 +65,30 @@ def setup(capital, name, index, holding_days, risk):
         default="nifty50,niftybank,niftyit"
     )
     profile["default_indices"] = [i.strip() for i in indices_input.split(",")]
-    
+
     # Save all settings explicitly
     profile["default_index"] = index
     profile["default_holding_days"] = holding_days
     profile["risk_per_trade_pct"] = risk
     profile["paper_trading_mode"] = True
     profile["setup_date"] = str(date.today())
-    
+    if mode is not None:
+        profile["default_scan_mode"] = mode
+    elif "default_scan_mode" not in profile:
+        profile["default_scan_mode"] = "swing"
+
     # Save profile
     profile_obj.save(profile)
     logger.info(f"Profile saved with capital: {profile.get('capital')}")
-    
+
     # Verify save worked
     saved = UserProfile().load()
     if saved.get("capital") != capital:
         console.print("[red]❌ Error saving profile — check file permissions[/red]")
         return
-    
+
+    effective_mode = profile["default_scan_mode"]
+
     # Display confirmation
     separator = "━" * 41
     console.print(f"\n[dim]{separator}[/dim]")
@@ -89,6 +98,7 @@ def setup(capital, name, index, holding_days, risk):
     console.print(f"Risk per trade: {risk:.1f}% (max loss ₹{capital * risk / 100:,.0f} per trade)")
     console.print(f"Default index:  {index.upper()}")
     console.print(f"Holding period: {holding_days} days")
+    console.print(f"Default mode:   {effective_mode}")
     console.print(f"Mode:           📄 Paper Trading")
     console.print(f"\nYou can now run:")
     console.print(f"  [green]python main.py scan[/green]           (no --capital needed)")
@@ -121,6 +131,7 @@ def profile():
     default_indices = data.get("default_indices") or [data.get("default_index", "nifty50")]
     table.add_row("Default indices", ", ".join(i.upper() for i in default_indices))
     table.add_row("Default holding days", str(data.get("default_holding_days", 30)))
+    table.add_row("Default scan mode", data.get("default_scan_mode", "btst"))
     table.add_row("Paper trading mode", "✓ Yes" if data.get("paper_trading_mode") else "✗ No")
     
     setup_date = data.get("setup_date")
@@ -135,4 +146,5 @@ def profile():
     
     console.print(table)
     console.print(f"\nTo update: [dim]python main.py setup[/dim]")
+    console.print(f"[dim]To change scan mode: python main.py setup --mode swing[/dim]")
     console.print(f"[dim]{separator}[/dim]")

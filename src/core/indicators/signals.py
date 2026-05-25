@@ -2,6 +2,7 @@
 
 import logging
 import pandas as pd
+import config
 
 from src.core.indicators.momentum import calculate_rsi, calculate_macd
 from src.core.indicators.trend import calculate_sma
@@ -120,15 +121,22 @@ def get_dynamic_target(
         stop_loss_pct = sl_from_low_pct + buffer
         stop_loss_pct = max(stop_loss_pct, 1.0)        # floor: never tighter than 1.0%
         stop_loss_pct = min(stop_loss_pct, 3.5)        # cap: never wider than 3.5%
-        # Target = SL × 2.0 — R:R = 2.0, clears MIN_RISK_REWARD = 1.8
-        target_pct = min(stop_loss_pct * 2.0, max_target)
+        # Target = SL × 1.5 — more achievable in 3d sideways market; break-even WR = 40%
+        target_pct = min(stop_loss_pct * 1.5, max_target)
     else:
         target_pct = daily_move_pct * holding_days * multiplier_per_day
         target_pct = min(target_pct, max_target)
         raw_stop_loss_pct = (atr * atr_stop_loss_multiplier / current_price) * 100
-        # Floor: SL must be at least 1× ATR — never tighter than daily noise.
-        # 0.8× was too loose: when ATR×1.5 > cap (2.5%), cap won and SL < 1×ATR.
-        sl_floor = daily_move_pct * 1.0
+        # Floor: SL must be wide enough to survive normal dips for the hold period.
+        # Backtest shows 100% SL hit rate at 2.5% for 20-25d large cap holds — SL
+        # was firing on noise, not genuine reversals. Tier-aware floors fix this.
+        if tier == "long":
+            _pct_floor = config.SL_FLOOR_LONG_TIER
+        elif tier == "mid":
+            _pct_floor = config.SL_FLOOR_MID_TIER
+        else:
+            _pct_floor = 0.0
+        sl_floor = max(daily_move_pct * 1.0, _pct_floor)
         if market_cap_category == "large_cap":
             atr_cap = max_stop_loss_large_cap
         else:
@@ -371,7 +379,7 @@ def calculate_relative_strength(
 
 def calculate_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """Calculate all technical indicators for a dataframe."""
-    from src.core.indicators.momentum import calculate_macd, calculate_momentum
+    from src.core.indicators.momentum import calculate_macd
     from src.core.indicators.trend import calculate_sma, calculate_ema, calculate_adx
     from src.core.indicators.volatility import (
         calculate_volume_spike,
@@ -400,7 +408,7 @@ def calculate_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["Volume_Spike"] = calculate_volume_spike(df["Volume"])
     df["ATR"] = calculate_atr(df["High"], df["Low"], df["Close"])
     df["ADX"] = calculate_adx(df)
-    df["Momentum"] = calculate_momentum(df["Close"])
+    df["RSI_Slope"] = df["RSI"] - df["RSI"].shift(5)
     df["Volatility"] = calculate_volatility(df["Close"])
     df["VWAP"] = calculate_vwap(df)
 

@@ -131,13 +131,13 @@ class TestBTSTMomentumRSBonus:
         stock = make_stock(change_pct=1.5)
         ind   = make_indicators()
         df    = make_df([100 + i for i in range(25)])
-        return calculate_momentum_score(stock, ind, df, tier="short", rs_value=rs_value)
+        return calculate_momentum_score(stock, ind, df, tier="short", rs_value=rs_value).total
 
     def test_rs_none_no_change(self):
         s_without = calculate_momentum_score(
             make_stock(change_pct=1.5), make_indicators(),
             make_df([100 + i for i in range(25)]), tier="short", rs_value=None
-        )
+        ).total
         s_with_none = self._score(None)
         assert s_without == s_with_none
 
@@ -183,14 +183,14 @@ class TestRSDelta1d:
             make_stock(change_pct=1.5), make_indicators(),
             make_df([100 + i for i in range(25)]), tier="short",
             rs_value=None, rs_delta_1d=None,
-        )
+        ).total
 
     def _score(self, rs_delta_1d, tier="short"):
         return calculate_momentum_score(
             make_stock(change_pct=1.5), make_indicators(),
             make_df([100 + i for i in range(25)]), tier=tier,
             rs_value=None, rs_delta_1d=rs_delta_1d,
-        )
+        ).total
 
     def test_strong_alpha_adds_high_bonus(self):
         # delta > +3% → RS_DELTA_1D_BONUS_HIGH
@@ -239,13 +239,13 @@ class TestSwingMomentumRSBonus:
         stock = make_stock(change_pct=1.5)
         ind   = make_indicators({"ATR": 2.0})
         df    = make_df([100 + i * 0.5 for i in range(70)])
-        return calculate_swing_momentum_score(stock, ind, df, rs_value=rs_value)
+        return calculate_swing_momentum_score(stock, ind, df, rs_value=rs_value).total
 
     def test_rs_none_no_change(self):
         s_without = calculate_swing_momentum_score(
             make_stock(change_pct=1.5), make_indicators({"ATR": 2.0}),
             make_df([100 + i * 0.5 for i in range(70)]), rs_value=None
-        )
+        ).total
         assert s_without == self._score(None)
 
     def test_strong_rs_adds_points(self):
@@ -270,7 +270,7 @@ class TestLongMomentumRSBonus:
         stock = make_stock(change_pct=1.0)
         ind   = make_indicators({"RSI": 58.0})
         df    = make_df([100 + i * 0.3 for i in range(250)])
-        return calculate_long_momentum_score(stock, ind, df, period_rsi=58.0, rs_value=rs_value)
+        return calculate_long_momentum_score(stock, ind, df, period_rsi=58.0, rs_value=rs_value).total
 
     def test_strong_rs_adds_points(self):
         assert self._score(3.5) > self._score(None)
@@ -324,8 +324,9 @@ class TestRSGate:
 
     def test_sideways_negative_rs_falls_to_old_threshold(self):
         # RS < 0 → falls through to old threshold (87 for short). 80 < 87 → HOLD
+        # delivery_available=True disables normalization so threshold stays at base 87
         s = self._screener("sideways")
-        result = s._determine_signal_type(80, make_stock(), tier="short", rs_value=-1.0)
+        result = s._determine_signal_type(80, make_stock(), tier="short", delivery_available=True, rs_value=-1.0)
         assert result == "HOLD"
 
     def test_sideways_negative_rs_old_threshold_watch(self):
@@ -336,9 +337,10 @@ class TestRSGate:
 
     def test_sideways_no_rs_original_behavior(self):
         # rs_value=None → skip RS block entirely, old threshold applies
+        # delivery_available=True disables normalization so threshold stays at base 87
         s = self._screener("sideways")
-        r_hold = s._determine_signal_type(86, make_stock(), tier="short", rs_value=None)
-        r_watch = s._determine_signal_type(87, make_stock(), tier="short", rs_value=None)
+        r_hold = s._determine_signal_type(86, make_stock(), tier="short", delivery_available=True, rs_value=None)
+        r_watch = s._determine_signal_type(87, make_stock(), tier="short", delivery_available=True, rs_value=None)
         assert r_hold == "HOLD"
         assert r_watch == "WATCH"
 
@@ -363,9 +365,10 @@ class TestRSGate:
         assert result in ("WATCH", "HOLD")
 
     def test_bear_no_rs_original_behavior(self):
+        # delivery_available=True disables normalization so threshold stays at base 85
         s = self._screener("bear")
-        r_hold  = s._determine_signal_type(84, make_stock(), tier="short", rs_value=None)
-        r_watch = s._determine_signal_type(85, make_stock(), tier="short", rs_value=None)
+        r_hold  = s._determine_signal_type(84, make_stock(), tier="short", delivery_available=True, rs_value=None)
+        r_watch = s._determine_signal_type(85, make_stock(), tier="short", delivery_available=True, rs_value=None)
         assert r_hold  == "HOLD"
         assert r_watch == "WATCH"
 

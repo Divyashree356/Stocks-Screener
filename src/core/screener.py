@@ -13,16 +13,12 @@ from src.analysis.market_regime import RegimeDetector
 from src.market.breadth import MarketBreadth
 from src.market.sector_strength import SectorStrength
 from src.core import indicators
-from src.core.indicators.volatility import detect_consolidation_breakout
+from src.core.indicators.volatility import detect_consolidation_breakout, detect_ascending_flag
 from src.core.scoring import (
     holding_tier,
     calculate_period_rsi,
-    calculate_volume_spike_score,
     calculate_volume_accumulation_score,
-    calculate_delivery_score,
-    calculate_momentum_score,
-    calculate_technical_score,
-    calculate_pattern_score,
+    score_btst,
 )
 import config
 
@@ -265,39 +261,28 @@ class BTSTScreener:
             # Clamp to nearest valid tier — requested_days may be outside this mode's tiers
             # (e.g. btst mode + --holding-days 7 would use swing-tier days with btst weights)
             clamped_days = min(allowed_tiers, key=lambda d: abs(d - requested_days)) if allowed_tiers else requested_days
-            return self._generate_signal_from_df(
+            fallback = self._generate_signal_from_df(
                 stock, df, clamped_days, delivery_pct, earnings_date, fundamentals_result,
                 precomputed_df=pre_df,
                 precomputed_support=pre_support,
                 precomputed_resistance=pre_resistance,
                 precomputed_rsi=_tier_rsi[holding_tier(clamped_days)],
             )
+            if fallback is None:
+                return None
+            fallback_target_pct = (
+                (fallback.suggested_target - fallback.suggested_entry) / fallback.suggested_entry * 100
+                if fallback.suggested_entry and fallback.suggested_target else 0
+            )
+            return fallback if fallback_target_pct >= self._MIN_TARGET_PCT else None
 
         def _score(item):
             sig, _ = item
-            regime_name = regime
             tier = holding_tier(sig.holding_period_days)
-            # Reconstruct effective threshold for this tier (mirrors _determine_signal_type)
-            if tier == "short":
-                bear_adj, sideways_adj = 10, 12
-            elif tier == "medium":
-                bear_adj, sideways_adj = 18, 8
-            else:
-                bear_adj, sideways_adj = config.REGIME_BEAR_ADJUSTMENT, config.REGIME_SIDEWAYS_ADJUSTMENT
-
-            if regime_name in ["bear", "unknown"]:
-                threshold = config.MIN_CONFIDENCE_THRESHOLD + bear_adj
-            elif regime_name == "sideways":
-                threshold = config.MIN_CONFIDENCE_THRESHOLD + sideways_adj
-            else:  # bull
-                _eff = self._effective_mode(sig.holding_period_days) if self.mode == "auto" else self.mode
-                if _eff == "swing":
-                    threshold = config.MIN_CONFIDENCE_SWING
-                elif _eff == "long":
-                    threshold = config.MIN_CONFIDENCE_LONG
-                else:
-                    threshold = config.MIN_CONFIDENCE_BULL
-
+            eff_mode = self._effective_mode(sig.holding_period_days) if self.mode == "auto" else self.mode
+            threshold = self._compute_effective_threshold(
+                regime, tier, eff_mode, delivery_available=sig.delivery_available
+            )
             proximity = sig.confidence / threshold
             rr = sig.risk_reward_ratio or 0
             return proximity * rr
@@ -339,11 +324,11 @@ class BTSTScreener:
         # Compute holding-period-appropriate RSI
         close = df['Close']
         if tier == "short":
-            rsi_period = 14
+            rsi_period = 14  # RSI-14 acceptable for 1-5d with corrected zones
         elif tier == "medium":
-            rsi_period = 21
+            rsi_period = 14  # RSI-14 is standard for 7-15d swing
         else:
-            rsi_period = 28
+            rsi_period = 21  # RSI-21 less lagged than RSI-28 for 20-30d
 
         period_rsi = precomputed_rsi if precomputed_rsi is not None else (
             calculate_period_rsi(close, rsi_period) if len(close) >= rsi_period + 5 else None
@@ -398,6 +383,7 @@ class BTSTScreener:
         reasoning = []
         fundamentals_score = None
         futures_premium = None  # populated only in btst mode
+        delivery_trend_available = False  # populated only in long mode
 
         # --- Delivery Z-Score (passive accumulation; bootstrap handled by analyze_stock) ---
         delivery_zscore = None
@@ -411,12 +397,56 @@ class BTSTScreener:
                 pass
 
         avg_vol = df['Volume'].rolling(20).mean().iloc[-1]
-        is_partial_candle = latest['Volume'] < avg_vol * 0.3 and len(df) > 1
+        if pd.isna(avg_vol):
+            avg_vol = df['Volume'].mean()
+        is_partial_candle = latest['Volume'] < avg_vol * config.PARTIAL_CANDLE_VOLUME_THRESHOLD and len(df) > 1
         completed_row = df.iloc[-2] if is_partial_candle else latest
         completed_df = df.iloc[:-1] if is_partial_candle else df
 
         # Compute once — passed to scoring AND used for reasoning (avoids double call)
         is_cb, cb_compression_ratio = detect_consolidation_breakout(df)
+
+        # Ascending flag detection — mode-specific thresholds (researched from Bulkowski + practitioner sources)
+        # BTST: high & tight flag (strict retracement 20%, tight volume dry-up 70%)
+        # Swing: standard flag (Bulkowski "ideally <33% retracement", 80% volume threshold)
+        # Regime bonus applied below after confidence is summed.
+        if eff_mode == "btst":
+            is_flag, flag_pole_pct = detect_ascending_flag(
+                df, pole_bars=5, flag_bars=2,
+                min_pole_pct=6.0, max_retrace_ratio=0.20, vol_ratio=0.70,
+                pole_slides=3,  # scan 3 pole positions — catches recent catalysts
+            )
+        elif eff_mode == "swing":
+            is_flag, flag_pole_pct = detect_ascending_flag(
+                df, pole_bars=10, flag_bars=5,
+                min_pole_pct=5.0, max_retrace_ratio=0.33, vol_ratio=0.80,
+            )
+        else:
+            is_flag, flag_pole_pct = False, 0.0
+
+        # --- India VIX gate (long mode only) ---
+        # High VIX = elevated fear, sharp reversals likely → 20-30d holds get stopped out
+        # Fail-open: if VIX fetch fails, gate is skipped (don't block on data unavailability)
+        if eff_mode == "long":
+            try:
+                from src.data.vix_fetcher import get_india_vix
+                vix = get_india_vix()
+                if vix is not None and vix > config.VIX_LONG_GATE:
+                    reasoning.append(f"India VIX {vix:.1f} above {config.VIX_LONG_GATE} gate — elevated volatility, positional holds risky")
+                    return BTSTSignal(
+                        symbol=stock.symbol, signal_type="HOLD", confidence=0,
+                        volume_score=0, momentum_score=0, technical_score=0,
+                        pattern_score=0, reasoning=reasoning,
+                        current_price=stock.current_price,
+                        suggested_entry=stock.current_price,
+                        suggested_target=stock.current_price,
+                        suggested_stop_loss=stock.current_price,
+                        holding_period_days=holding_days,
+                        risk_reward_ratio=0.0, mode=eff_mode,
+                        volume_spike_score=0, volume_accum_score=0, delivery_score=0,
+                    )
+            except Exception:
+                pass
 
         if eff_mode == "swing":
             from src.core.scoring_swing import (
@@ -425,21 +455,26 @@ class BTSTScreener:
                 calculate_swing_technical_score,
                 calculate_swing_pattern_score,
             )
-            volume_score, delivery_available, delivery_score = calculate_swing_volume_score(
+            _svol = calculate_swing_volume_score(
                 stock, completed_row, df, delivery_pct, delivery_zscore=delivery_zscore
             )
+            volume_score = _svol.total
+            volume_spike_score = _svol.spike_score
+            accumulation_score = _svol.accum_score
+            delivery_score = _svol.delivery_score
+            delivery_available = _svol.delivery_available
             if not delivery_available:
                 clean = stock.symbol.replace('.NS', '').replace('.BO', '')
                 if clean not in self.delivery_unavailable_symbols:
                     self.delivery_unavailable_symbols.add(clean)
-            # Compute separately for reasoning line below (swing volume fn uses same internally)
-            accumulation_score = calculate_volume_accumulation_score(df, tier)
             confidence += volume_score
 
-            momentum_score = calculate_swing_momentum_score(stock, completed_row, df, rs_value=rs_value, consolidation_breakout=is_cb)
+            _smom = calculate_swing_momentum_score(stock, completed_row, df, rs_value=rs_value, consolidation_breakout=is_cb, regime=regime.get("regime", "unknown"))
+            momentum_score = _smom.total
             confidence += momentum_score
 
-            technical_score = calculate_swing_technical_score(completed_row, support, resistance, period_rsi, df=df)
+            _stech = calculate_swing_technical_score(completed_row, support, resistance, period_rsi, df=df)
+            technical_score = _stech.total
             confidence += technical_score
 
             pattern_score, close_pos, detected_pattern = calculate_swing_pattern_score(
@@ -447,62 +482,94 @@ class BTSTScreener:
             )
             confidence += pattern_score
         elif eff_mode == "long":
+            # Market cap filter: small caps excluded; mid caps require flat base
+            _mktcap = stock.market_cap
+            if _mktcap is not None:
+                if _mktcap < 20e9:
+                    return None  # small cap — skip long mode
+                pass  # mid caps scored normally; flat base gives bonus below
+
             from src.core.scoring_long import (
                 calculate_long_volume_score,
                 calculate_long_momentum_score,
                 calculate_long_technical_score,
                 calculate_long_fundamentals_score,
             )
+            from src.data.delivery_history import get_delivery_trend_score
             delivery_available = delivery_pct is not None
             delivery_score = 0
-            accumulation_score = 0   # included inside calculate_long_volume_score
+            accumulation_score = 0
+            volume_spike_score = 0   # long mode has no spike component
             close_pos = 0.0
             detected_pattern = None
 
             if not delivery_available:
-                clean = stock.symbol.replace('.NS', '').replace('.BO', '')
-                if clean not in self.delivery_unavailable_symbols:
-                    self.delivery_unavailable_symbols.add(clean)
+                if clean_sym not in self.delivery_unavailable_symbols:
+                    self.delivery_unavailable_symbols.add(clean_sym)
 
-            volume_score = calculate_long_volume_score(stock, completed_row, df)
-            momentum_score = calculate_long_momentum_score(stock, completed_row, df, period_rsi, rs_value=rs_value)
-            technical_score = calculate_long_technical_score(completed_row, df)
+            delivery_trend = get_delivery_trend_score(clean_sym)
+            delivery_trend_available = delivery_trend is not None
+
+            _lvol = calculate_long_volume_score(stock, completed_row, df, delivery_trend_score=delivery_trend, delivery_zscore=delivery_zscore)
+            volume_score = _lvol.total
+            accumulation_score = _lvol.accum_pts
+            delivery_score = _lvol.delivery_pts
+            _lmom = calculate_long_momentum_score(stock, completed_row, df, period_rsi, rs_value=rs_value, regime=regime.get("regime", "unknown"))
+            momentum_score = _lmom.total
+            _ltech = calculate_long_technical_score(completed_row, df)
+            technical_score = _ltech.total
+            pattern_score = 0
+
+            # Fundamentals as binary gate — weak fundamentals (score ≤ 1/5) → reject entry
+            # Does not contribute pts; PE/D/E don't change in 20-30d (not a timing signal)
+            if fundamentals_result is not None and fundamentals_result.score is not None:
+                if fundamentals_result.score <= config.FUNDAMENTALS_WEAK_THRESHOLD:
+                    reasoning.append(
+                        f"Fundamentals gate: score {fundamentals_result.score}/5 ({fundamentals_result.detail}) — hard exclude"
+                    )
+                    return BTSTSignal(
+                        symbol=stock.symbol, signal_type="HOLD", confidence=0,
+                        volume_score=0, momentum_score=0, technical_score=0,
+                        pattern_score=0, reasoning=reasoning,
+                        current_price=stock.current_price,
+                        suggested_entry=stock.current_price,
+                        suggested_target=stock.current_price,
+                        suggested_stop_loss=stock.current_price,
+                        holding_period_days=holding_days,
+                        risk_reward_ratio=0.0, mode=eff_mode,
+                        volume_spike_score=0, volume_accum_score=0, delivery_score=0,
+                    )
             fundamentals_score = calculate_long_fundamentals_score(fundamentals_result)
-            pattern_score = 0   # replaced by fundamentals in long mode
-            confidence += volume_score + momentum_score + technical_score + fundamentals_score
+            confidence += volume_score + momentum_score + technical_score
+            # Flat base bonus (was hard gate; now score-based so mid caps without base still get a chance)
+            from src.core.patterns_long import detect_flat_base as _dfb_long
+            if _dfb_long(completed_df)[0]:
+                confidence = min(confidence + config.LONG_FLAT_BASE_BONUS, 100)
         else:
-            # BTST mode: use standard scoring functions
-            # 1. Volume Analysis (0-VOLUME_WEIGHT points, split: spike 15 + delivery 15)
-            # Use last completed candle for volume and pattern scoring.
-            # If the most recent candle has abnormally low volume (< 30% of 20-day avg)
-            # it's likely a partial/intraday candle — fall back to the previous completed candle.
-            volume_spike_score = calculate_volume_spike_score(stock, completed_row)
-            delivery_score, delivery_available = calculate_delivery_score(delivery_pct, stock.symbol, delivery_zscore=delivery_zscore)
+            # BTST mode: unified scoring pipeline (shared with sim)
+            futures_premium = self.futures_fetcher.get_futures_premium(stock.symbol)
+            _r = score_btst(
+                stock, df, completed_row, completed_df, tier,
+                delivery_pct, delivery_zscore, rs_value, rs_delta_1d,
+                futures_premium, is_cb, support, resistance, period_rsi,
+                regime.get("regime", "unknown"), stock.symbol,
+            )
+            volume_spike_score = _r.vol.spike_score
+            delivery_score = _r.vol.delivery_score
+            accumulation_score = _r.vol.accum_score
+            volume_score = _r.vol.total
+            momentum_score = _r.mom.total
+            technical_score = _r.tech.total
+            pattern_score = _r.pattern_score
+            close_pos = _r.close_pos
+            detected_pattern = _r.detected_pattern
+            delivery_available = _r.delivery_available
+            confidence += _r.confidence
 
-            # Track symbols where delivery % is unavailable for CLI warnings
             if not delivery_available:
                 clean = stock.symbol.replace('.NS', '').replace('.BO', '')
                 if clean not in self.delivery_unavailable_symbols:
                     self.delivery_unavailable_symbols.add(clean)
-
-            accumulation_score = calculate_volume_accumulation_score(df, tier)
-            volume_score = min(volume_spike_score + delivery_score + accumulation_score, config.VOLUME_WEIGHT)
-            confidence += volume_score
-
-            # 2. Price Momentum (0-MOMENTUM_WEIGHT points)
-            futures_premium = self.futures_fetcher.get_futures_premium(stock.symbol)
-            momentum_score = calculate_momentum_score(stock, completed_row, df, tier, rs_value=rs_value, futures_premium=futures_premium, consolidation_breakout=is_cb, rs_delta_1d=rs_delta_1d)
-            confidence += momentum_score
-
-            # 3. Technical Indicators (0-TECHNICAL_WEIGHT points)
-            technical_score = calculate_technical_score(completed_row, support, resistance, tier, period_rsi, df=df, regime=regime.get("regime", "unknown"))
-            confidence += technical_score
-
-            # 4. Pattern/Setup Score (0-PATTERN_WEIGHT points)
-            pattern_score, close_pos, detected_pattern = calculate_pattern_score(
-                stock, completed_row, support, resistance, df=completed_df, tier=tier
-            )
-            confidence += pattern_score
 
         # Long mode uses wider SL caps — 2.5% is noise-level for 30d holds
         _sl_large = config.MAX_STOP_LOSS_LARGE_CAP_LONG if eff_mode == "long" else config.MAX_STOP_LOSS_LARGE_CAP
@@ -606,6 +673,16 @@ class BTSTScreener:
         if is_cb:
             reasoning.append(f"Consolidation breakout: ATR compressed to {cb_compression_ratio:.0%} of 20d avg — quality squeeze breakout (+{config.CONSOLIDATION_BREAKOUT_BONUS}pts)")
 
+        # Ascending flag bonus — regime-weighted (bull=full, sideways=partial, bear=0)
+        if is_flag and eff_mode in ("btst", "swing"):
+            _regime_name = regime.get("regime", "unknown")
+            flag_bonus = self._FLAG_REGIME_BONUS[eff_mode].get(_regime_name, 0)
+            if flag_bonus > 0:
+                confidence += flag_bonus
+                reasoning.append(
+                    f"Ascending flag: {flag_pole_pct:.1f}% pole + tight consolidation + volume dry-up (+{flag_bonus}pts)"
+                )
+
         # Weak fundamentals gap-down risk filter (btst/swing only — long uses full scorer)
         if eff_mode in ("btst", "swing"):
             if (fundamentals_result is not None
@@ -621,14 +698,19 @@ class BTSTScreener:
         # genuinely bad setups still fall below threshold naturally.
         # risk_reward=0 means risk=0 (stop at entry price) — get_dynamic_target returns None
         # before reaching here when target<=SL, so rr=0 is not reachable in practice.
-        if risk_reward < config.MIN_RISK_REWARD:
-            rr_penalty = min(round((config.MIN_RISK_REWARD - risk_reward) * 10), 15)
+        _rr_floor = (
+            config.MIN_RISK_REWARD_SWING if eff_mode == "swing"
+            else config.MIN_RISK_REWARD_LONG if eff_mode == "long"
+            else config.MIN_RISK_REWARD
+        )
+        if risk_reward < _rr_floor:
+            rr_penalty = min(round((_rr_floor - risk_reward) * 10), 15)
             if rr_penalty > 0:
                 confidence -= rr_penalty
-                reasoning.append(f"R:R {risk_reward:.2f} below {config.MIN_RISK_REWARD:.1f} — reduced confidence (-{rr_penalty}pts)")
+                reasoning.append(f"R:R {risk_reward:.2f} below {_rr_floor:.1f} — reduced confidence (-{rr_penalty}pts)")
 
         # Determine signal type from updated confidence
-        signal_type = self._determine_signal_type(confidence, stock, tier=tier, delivery_available=delivery_available, mode=eff_mode, rs_value=rs_value)
+        signal_type = self._determine_signal_type(confidence, stock, tier=tier, delivery_available=delivery_available, mode=eff_mode, rs_value=rs_value, delivery_trend_available=delivery_trend_available)
 
         # Force HOLD if earnings fall inside the holding window (done after signal_type
         # so the reasoning line is already appended above)
@@ -636,6 +718,30 @@ class BTSTScreener:
                 and 0 <= earnings_days_away <= min(holding_days, 7)
                 and signal_type in ("BUY", "WATCH")):
             signal_type = "HOLD"
+
+        # ADX floor for swing — weak trend stocks get stopped out during market corrections
+        # regardless of other signal quality (confirmed 2y nifty100 backtest: ADX<30 → 0% WR quick exits)
+        if eff_mode == "swing" and signal_type in ("BUY", "WATCH"):
+            if adx_value is None or adx_value < config.SWING_ADX_FLOOR:
+                signal_type = "HOLD"
+                adx_display = f"{adx_value:.1f}" if adx_value is not None else "N/A"
+                reasoning.append(
+                    f"ADX {adx_display} below {config.SWING_ADX_FLOOR} floor — trend too weak, SL hit risk in corrections"
+                )
+
+        # Large cap threshold for long mode — large caps track index, need stronger conviction
+        if eff_mode == "long" and signal_type in ("BUY", "WATCH"):
+            from src.core.scoring_long import long_large_cap_gate
+            _mcap_cat = (
+                "large_cap" if (stock.market_cap or 0) >= 2e12
+                else "mid_cap" if (stock.market_cap or 0) >= 20e9
+                else "small_cap"
+            )
+            if long_large_cap_gate(confidence, _mcap_cat):
+                signal_type = "HOLD"
+                reasoning.append(
+                    f"Large cap long requires {config.LONG_MIN_CONFIDENCE_LARGE_CAP}+ confidence (got {confidence}) — index-correlated, needs stronger setup"
+                )
 
         expected_exit = datetime.now() + timedelta(days=holding_days)
 
@@ -651,8 +757,9 @@ class BTSTScreener:
         else:
             reasoning.append(f"Positional trade: {holding_days} days (RSI{rsi_period}, trend-following)")
 
-        if accumulation_score >= 6:
-            reasoning.append(f"Volume accumulation: up-day volume outpacing down-day ({accumulation_score} pts)")
+        _vol_reason_score = volume_score if eff_mode == "long" else accumulation_score
+        if _vol_reason_score >= 6:
+            reasoning.append(f"Volume accumulation: up-day volume outpacing down-day ({_vol_reason_score} pts)")
 
         if detected_pattern:
             reasoning.append(f"Pattern: {detected_pattern}")
@@ -683,6 +790,8 @@ class BTSTScreener:
             macd=_macd_val,
             holding_period_days=holding_days,
             expected_exit_date=expected_exit,
+            volume_spike_score=volume_spike_score,
+            volume_accum_score=accumulation_score,
             delivery_percent=delivery_pct,
             delivery_score=delivery_score,
             delivery_available=delivery_available,
@@ -705,7 +814,70 @@ class BTSTScreener:
             week_52_low=week_52_low,
             earnings_days_away=earnings_days_away,
             atr_value=risk_metrics["atr"] if risk_metrics.get("atr", 0) > 0 else None,
+            mode=eff_mode,
         )
+
+    _DELIVERY_NORM_CREDIT = {"bull": 1.0, "sideways": 0.6, "bear": 0.3, "unknown": 0.3}
+    _FLAG_REGIME_BONUS = {
+        "btst":  {"bull": 3, "sideways": 1, "bear": 0, "unknown": 0},
+        "swing": {"bull": 2, "sideways": 1, "bear": 0, "unknown": 0},
+    }
+
+    def _compute_effective_threshold(
+        self,
+        regime_name: str,
+        tier: str,
+        mode: str,
+        delivery_available: bool = True,
+        delivery_trend_available: bool = True,
+    ) -> int:
+        """Single source of truth for BUY/WATCH confidence threshold.
+
+        Used by both _determine_signal_type (signal labelling) and _best_tier_signal
+        (_score closure for tier ranking) — keeps threshold logic in one place.
+
+        Applies two adjustments:
+        1. Tier-aware regime adjustment — bear hits long holds harder than short.
+        2. Delivery normalization — scales threshold when delivery data unavailable,
+           weighted by regime (bull=full credit, bear=minimal).
+        """
+        if tier == "short":
+            bear_adj, sideways_adj = 10, 12
+        elif tier == "medium":
+            bear_adj, sideways_adj = 18, 8
+        else:
+            bear_adj, sideways_adj = config.REGIME_BEAR_ADJUSTMENT, config.REGIME_SIDEWAYS_ADJUSTMENT
+
+        if regime_name in ("bear", "unknown"):
+            threshold = config.MIN_CONFIDENCE_THRESHOLD + bear_adj
+        elif regime_name == "sideways":
+            threshold = config.MIN_CONFIDENCE_THRESHOLD + sideways_adj
+        else:  # bull
+            if mode == "swing":
+                threshold = config.MIN_CONFIDENCE_SWING
+            elif mode == "long":
+                threshold = config.MIN_CONFIDENCE_LONG
+            else:
+                threshold = config.MIN_CONFIDENCE_BULL
+
+        # Delivery normalization: lower threshold when delivery data unavailable.
+        if not delivery_available and mode in ("btst", "swing"):
+            max_achievable = (
+                100 - config.VOLUME_WEIGHT // 2 if mode == "btst"
+                else 100 - config.SWING_VOLUME_WEIGHT // 2
+            )
+            full_scaled = int(threshold * max_achievable / 100)
+            credit = self._DELIVERY_NORM_CREDIT.get(regime_name, 0.3)
+            threshold -= int((threshold - full_scaled) * credit)
+
+        # Long mode: delivery trend contributes 3/15 pts of volume score
+        if not delivery_trend_available and mode == "long":
+            max_achievable = 97   # 100 - 3 (delivery_trend_max)
+            full_scaled = int(threshold * max_achievable / 100)
+            credit = self._DELIVERY_NORM_CREDIT.get(regime_name, 0.3)
+            threshold -= int((threshold - full_scaled) * credit)
+
+        return threshold
 
     def _determine_signal_type(
         self,
@@ -715,44 +887,14 @@ class BTSTScreener:
         delivery_available: bool = False,
         mode: str = None,
         rs_value: Optional[float] = None,
+        delivery_trend_available: bool = True,
     ) -> str:
-        """Determine signal type based on confidence, regime, holding tier, and data availability.
-
-        Two normalizations applied:
-        1. Tier-aware regime adjustment — short-term trades are less impacted by bear regime
-           than long positional trades.
-        2. Delivery normalization — when delivery % is unavailable (max score = 85, not 100),
-           scale the threshold proportionally so stocks aren't unfairly penalised for missing data.
-        """
+        """Determine signal type based on confidence, regime, holding tier, and data availability."""
         regime_name = self.get_market_regime().get("regime", "unknown")
-
-        # Tier-aware regime adjustments
-        if tier == "short":
-            bear_adj, sideways_adj = 10, 12
-        elif tier == "medium":
-            bear_adj, sideways_adj = 18, 8
-        else:  # long
-            bear_adj, sideways_adj = config.REGIME_BEAR_ADJUSTMENT, config.REGIME_SIDEWAYS_ADJUSTMENT
-
-        if regime_name in ["bear", "unknown"]:
-            effective_threshold = config.MIN_CONFIDENCE_THRESHOLD + bear_adj
-        elif regime_name == "sideways":
-            effective_threshold = config.MIN_CONFIDENCE_THRESHOLD + sideways_adj
-        else:  # bull
-            _mode = mode or self.mode
-            if _mode == "swing":
-                effective_threshold = config.MIN_CONFIDENCE_SWING
-            elif _mode == "long":
-                effective_threshold = config.MIN_CONFIDENCE_LONG
-            else:
-                effective_threshold = config.MIN_CONFIDENCE_BULL
-
-        # Delivery normalization: only in bull market, BTST mode only.
-        # Swing/long scoring max=100 even without delivery — no adjustment needed.
         _mode = mode or self.mode
-        if not delivery_available and regime_name == "bull" and _mode == "btst":
-            max_achievable = 100 - config.VOLUME_WEIGHT // 2
-            effective_threshold = int(effective_threshold * max_achievable / 100)
+        effective_threshold = self._compute_effective_threshold(
+            regime_name, tier, _mode, delivery_available, delivery_trend_available
+        )
 
         # RS gate: stock-specific signal overrides regime-only gate
         if rs_value is not None:
@@ -918,18 +1060,6 @@ class BTSTScreener:
         avg_volume = df['Volume'].mean()
         avg_close = df['Close'].mean()
         volatility = df['Close'].pct_change().std() * 100
-
-        # Bootstrap delivery history on analyze (one-time per symbol per process)
-        try:
-            from src.data.delivery_history import (
-                get_delivery_zscore, bootstrap_delivery_history, _bootstrap_attempted
-            )
-            clean = symbol.replace(".NS", "").replace(".BO", "")
-            if clean not in _bootstrap_attempted and get_delivery_zscore(clean) is None:
-                _bootstrap_attempted.add(clean)
-                bootstrap_delivery_history(clean)
-        except Exception:
-            pass
 
         signal = self.calculate_signal_from_df(
             symbol=symbol,
