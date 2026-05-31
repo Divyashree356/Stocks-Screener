@@ -72,6 +72,15 @@ class IndexFetcher:
         })
         logger.info(f"Saved {len(symbols)} symbols to cache for {index_name}")
 
+    def _load_stale_cache(self, index_name: str) -> Optional[List[str]]:
+        """Load cached constituents ignoring TTL — last resort when NSE is unreachable."""
+        from src.storage.cache_store import cache_store
+        data = cache_store.get(self._cache_key(index_name), 365 * 24 * 3600)
+        if data is None:
+            return None
+        symbols = data.get("symbols", [])
+        return symbols or None
+
     def load_indices_config(self) -> dict:
         if self.indices_config is not None:
             return self.indices_config
@@ -115,6 +124,12 @@ class IndexFetcher:
             cache_status = "valid" if self.is_cache_valid(index_key) else "expired"
             logger.warning(f"Using {cache_status} cache for {index_key}")
             return cached
+
+        # TTL expired but stale data still beats failing — index constituents change quarterly
+        stale = self._load_stale_cache(index_key)
+        if stale:
+            logger.warning(f"Using stale cache for {index_key} (NSE down, constituents change rarely)")
+            return stale
 
         if index_key == "nifty50":
             logger.warning(f"Cache missing for {index_key}, using hardcoded fallback")

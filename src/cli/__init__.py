@@ -6,7 +6,7 @@ from ._group import cli, console, accuracy_tracker
 # Import all submodules to register their commands with the CLI group
 from . import scanning
 from . import watchlist
-from . import accuracy
+from . import report
 from . import market
 from . import positions
 from . import profile as profile_module

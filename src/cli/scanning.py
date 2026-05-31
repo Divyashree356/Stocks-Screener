@@ -341,7 +341,16 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         for sym in ns_symbols
     }
 
-    # 3. Score each symbol sequentially (CPU-bound, no IO)
+    # 3. Prefetch FII signal once — avoids per-stock DB round-trips inside screener
+    _prefetched_fii: dict | None = None
+    try:
+        from src.data.fii_fetcher import store_fii_today, get_fii_signal
+        store_fii_today()
+        _prefetched_fii = get_fii_signal(lookback_days=5)
+    except Exception:
+        pass
+
+    # 4. Score each symbol sequentially (CPU-bound, no IO)
     signals = []
     for orig_sym, ns_sym in ns_map.items():
         history = bulk_history.get(ns_sym)
@@ -364,6 +373,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
             _delivery_prefetched=True,
             _earnings_prefetched=True,
             _fundamentals_prefetched=True,
+            fii_signal=_prefetched_fii,
         )
         if signal:
             signals.append(signal)
@@ -475,16 +485,6 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                         vix_multiplier=vix_multiplier,
                     )
                     position_data[signal.symbol] = pos
-
-            # Annotate new vs confirmed signals (no filtering — just a label)
-            if not portfolio:
-                from src.helpers.scan_persistence import is_confirmed, mark_seen
-                def _clean_sym(sym: str) -> str:
-                    return sym.replace(".NS", "").replace(".BO", "")
-                new_syms = [_clean_sym(s.symbol) for s in buy_signals if not is_confirmed(_clean_sym(s.symbol), mode)]
-                if new_syms:
-                    console.print(f"[dim]New (first appearance): {', '.join(new_syms)}[/dim]")
-                mark_seen([_clean_sym(s.symbol) for s in buy_signals], mode)
 
             # Allocation % — relative sizing adjusted by VIX + global cues
             total_conf = sum(s.confidence for s in buy_signals) or 1
@@ -925,24 +925,6 @@ def stocks(index_name: str):
     console.print(table)
 
 @cli.command()
-@click.option("--run-id", default=None, help="Single backtest run ID (default: latest run)")
-@click.option("--run-ids", default=None, help="Comma-separated run IDs to combine (from btst backtest --indices)")
-@click.option("--latest", type=int, default=None, help="Use N most recent runs (e.g. --latest 2 after running 2 indices)")
-def hypothesis(run_id, run_ids, latest):
-    """Check algo weak-spot hypotheses against backtest data.
-
-    H1: Are ADX 20-25 signals (sideways-penalised) actually winning? → graduated ADX scoring worth it?
-    H2: Do losses cluster on tight stops (SL < 1× ATR)? → SL anchoring to support worth it?
-
-    Requires a recent backtest run with ADX/ATR data:
-      btst backtest --indices nifty50,niftybank --period 6mo
-      btst hypothesis --latest 2
-    """
-    from src.analysis.hypothesis_checker import run as run_hypothesis
-    run_hypothesis(run_id=run_id, run_ids=run_ids, latest=latest)
-
-
-@cli.command()
 @click.option("--index", "-i", default=None, help="NSE index (default: profile default_index)")
 @click.option("--indices", default=None, help="Comma-separated indices, e.g. nifty50,niftybank")
 @click.option("--period", default="6mo", type=click.Choice(["3mo", "6mo", "1y", "2y"]), show_default=True,
@@ -1092,26 +1074,67 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
 
     # Component correlation
     if result.component_avgs:
-        weights = {"volume": config.VOLUME_WEIGHT, "momentum": config.MOMENTUM_WEIGHT,
-                   "technical": config.TECHNICAL_WEIGHT, "pattern": config.PATTERN_WEIGHT}
-        sub_weights = {
-            "spike_score": config.VOLUME_WEIGHT // 2,
-            "accum_score": 10, "delivery_score": config.VOLUME_WEIGHT // 2,
-            "rsi_score": int(config.TECHNICAL_WEIGHT * 0.5),
-            "macd_score": int(config.TECHNICAL_WEIGHT * 0.38),
-            "bb_score": int(config.TECHNICAL_WEIGHT * 0.35),
-            "sr_score": int(config.TECHNICAL_WEIGHT * 0.3),
-            "vwap_score": int(config.TECHNICAL_WEIGHT * 0.1),
-            "price_score": int(config.MOMENTUM_WEIGHT * 0.9),
-            "breakout_score": int(config.MOMENTUM_WEIGHT * 0.3),
-            "rs_score": int(config.MOMENTUM_WEIGHT * 0.2),
-            "cb_score": config.CONSOLIDATION_BREAKOUT_BONUS,
-            "rs_delta_score": config.RS_DELTA_1D_BONUS_HIGH,
-        }
+        _is_long  = mode == "long"
+        _is_swing = mode == "swing"
+        _vol_w  = config.LONG_VOLUME_WEIGHT    if _is_long else (config.SWING_VOLUME_WEIGHT    if _is_swing else config.VOLUME_WEIGHT)
+        _mom_w  = config.LONG_MOMENTUM_WEIGHT  if _is_long else (config.SWING_MOMENTUM_WEIGHT  if _is_swing else config.MOMENTUM_WEIGHT)
+        _tech_w = config.LONG_TECHNICAL_WEIGHT if _is_long else (config.SWING_TECHNICAL_WEIGHT if _is_swing else config.TECHNICAL_WEIGHT)
+        _pat_w  = 0 if _is_long else (config.SWING_PATTERN_WEIGHT if _is_swing else config.PATTERN_WEIGHT)
+        weights = {"volume": _vol_w, "momentum": _mom_w, "technical": _tech_w, "pattern": _pat_w}
+        if _is_long:
+            # Long mode sub-component maxes (rsi=60%mom, ret60d=DISABLED, prox52w=20%mom)
+            sub_weights = {
+                "spike_score": 0,
+                "accum_score": int(_vol_w * 0.80), "delivery_score": int(_vol_w * 0.20),
+                "rsi_score": int(_tech_w * 0.55),   # sma200_pts (best zone)
+                "macd_score": int(_tech_w * 0.15),  # sma50_pts
+                "bb_score": 0, "sr_score": 0, "vwap_score": 0,
+                "price_score": int(_mom_w * 0.60),   # rsi_pts (raised: positive predictor)
+                "breakout_score": 0,                  # ret60d_pts — DISABLED (ret_max=0; inverted in 3/4 sim runs)
+                "rs_score": int(_mom_w * 0.20),       # prox52w_pts
+                "cb_score": int(_mom_w * 0.15),        # rs_pts (RS vs Nifty)
+                "rs_delta_score": 0,
+            }
+        elif _is_swing:
+            sub_weights = {
+                "spike_score": 0,   # zeroed — loss predictor (v25: wins 2.3 vs losses 4.4)
+                "accum_score": 0,   # zeroed — loss predictor (v26-v28: wins 6.4 vs losses 7.1-7.3)
+                "delivery_score": _vol_w,  # full weight — sole remaining volume component
+                "rsi_score": int(_tech_w * 0.5),
+                "macd_score": 0,                            # positive removed; only -6 deteriorating gate
+                "sma50_score": 0,                           # positive removed; only -10 below-SMA50 gate
+                "sma50_slope_score": int(_tech_w * 0.35),  # 14 — doubled (strongest signal v23)
+                "sma200_score": int(_tech_w * 0.3),        # 12 — unchanged
+                "range_pos_score": 100,                     # 0-100 scale; 8pts activated at ≥80
+                "price_score": int(_mom_w * 0.9),
+                "breakout_score": int(_mom_w * 0.3),
+                "rs_score": int(_mom_w * 0.2),
+                "cb_score": 0,
+                "rs_delta_score": 0,
+            }
+        else:  # btst
+            sub_weights = {
+                "spike_score": _vol_w // 2,
+                "accum_score": 10, "delivery_score": _vol_w // 2,
+                "rsi_score": int(_tech_w * 0.5),
+                "macd_score": int(_tech_w * 0.38),
+                "bb_score": int(_tech_w * 0.35),
+                "sr_score": int(_tech_w * 0.3),
+                "vwap_score": int(_tech_w * 0.1),
+                "price_score": int(_mom_w * 0.9),
+                "breakout_score": int(_mom_w * 0.3),
+                "rs_score": int(_mom_w * 0.2),
+                "cb_score": config.CONSOLIDATION_BREAKOUT_BONUS,
+                "rs_delta_score": config.RS_DELTA_1D_BONUS_HIGH,
+            }
         sub_parents = {
             "spike_score": "volume", "accum_score": "volume", "delivery_score": "volume",
             "rsi_score": "technical", "macd_score": "technical",
+            # legacy btst keys
             "bb_score": "technical", "sr_score": "technical", "vwap_score": "technical",
+            # swing / renamed keys
+            "sma50_score": "technical", "sma50_slope_score": "technical",
+            "sma200_score": "technical", "range_pos_score": "technical",
             "price_score": "momentum", "breakout_score": "momentum",
             "rs_score": "momentum", "cb_score": "momentum", "rs_delta_score": "momentum",
         }
@@ -1141,7 +1164,18 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
                     continue  # skip if no data (non-btst mode)
                 sdiff = sw - sl
                 ssig = "[green]↑[/green]" if sdiff > 0.5 else "[red]↓[/red]" if sdiff < -0.5 else "[dim]→[/dim]"
-                label = sub.replace("_score", "").replace("_", " ")
+                _label_overrides: dict[str, dict[str, str]] = {
+                    "swing": {
+                        "sma50_score": "sma50 pos", "sma50_slope_score": "sma50 slope",
+                        "sma200_score": "sma200 slope", "range_pos_score": "range pos%",
+                        # keep btst legacy keys in case old records appear
+                        "bb_score": "sma50 pos", "sr_score": "sma200 slope", "vwap_score": "range pos%",
+                    },
+                    "long":  {"rsi_score": "sma200", "macd_score": "sma50",
+                              "price_score": "rsi", "breakout_score": "ret60d (disabled)",
+                              "rs_score": "prox52w", "cb_score": "rs vs nifty"},
+                }
+                label = _label_overrides.get(mode, {}).get(sub) or sub.replace("_score", "").replace("_", " ")
                 comp_table.add_row(f"  ↳ {label}", str(sub_weights.get(sub, "?")), f"{sw:.1f}", f"{sl:.1f}", ssig)
         console.print(comp_table)
 

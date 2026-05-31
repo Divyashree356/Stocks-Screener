@@ -164,6 +164,7 @@ class BTSTScreener:
         _delivery_prefetched: bool = False,
         _earnings_prefetched: bool = False,
         _fundamentals_prefetched: bool = False,
+        fii_signal: Optional[dict] = None,
     ) -> Optional[BTSTSignal]:
         """Generate signal from a pre-fetched DataFrame.
 
@@ -196,9 +197,9 @@ class BTSTScreener:
                 self.delivery_unavailable_symbols.add(clean)
 
         if exact_days:
-            return self._generate_signal_from_df(stock, df, holding_days, delivery_pct, earnings_date, fundamentals_result)
+            return self._generate_signal_from_df(stock, df, holding_days, delivery_pct, earnings_date, fundamentals_result, fii_signal=fii_signal)
 
-        return self._best_tier_signal(stock, df, delivery_pct, earnings_date, holding_days, fundamentals_result)
+        return self._best_tier_signal(stock, df, delivery_pct, earnings_date, holding_days, fundamentals_result, fii_signal=fii_signal)
 
     def _best_tier_signal(
         self,
@@ -208,6 +209,7 @@ class BTSTScreener:
         earnings_date,
         requested_days: int,
         fundamentals_result=None,
+        fii_signal: Optional[dict] = None,
     ) -> BTSTSignal:
         """Score tier representatives, return the best viable signal.
 
@@ -240,6 +242,16 @@ class BTSTScreener:
         }
         _tier_rsi = {"short": _rsi_cache[14], "medium": _rsi_cache[21], "long": _rsi_cache[28]}
 
+        # Prefetch FII signal once — reused across all tier iterations (skip if caller already fetched)
+        _fii_signal: Optional[dict] = fii_signal
+        if _fii_signal is None:
+            try:
+                from src.data.fii_fetcher import store_fii_today, get_fii_signal
+                store_fii_today()
+                _fii_signal = get_fii_signal(lookback_days=5)
+            except Exception:
+                pass
+
         candidates = []
         for days in allowed_tiers:
             sig = self._generate_signal_from_df(
@@ -248,6 +260,7 @@ class BTSTScreener:
                 precomputed_support=pre_support,
                 precomputed_resistance=pre_resistance,
                 precomputed_rsi=_tier_rsi[holding_tier(days)],
+                fii_signal=_fii_signal,
             )
             if sig is None:
                 continue
@@ -267,6 +280,7 @@ class BTSTScreener:
                 precomputed_support=pre_support,
                 precomputed_resistance=pre_resistance,
                 precomputed_rsi=_tier_rsi[holding_tier(clamped_days)],
+                fii_signal=_fii_signal,
             )
             if fallback is None:
                 return None
@@ -303,6 +317,7 @@ class BTSTScreener:
         precomputed_support: Optional[float] = None,
         precomputed_resistance: Optional[float] = None,
         precomputed_rsi: Optional[float] = None,
+        fii_signal: Optional[dict] = None,
     ) -> BTSTSignal:
         """Generate trading signal from a single DataFrame.
 
@@ -356,12 +371,17 @@ class BTSTScreener:
         regime = self.get_market_regime()
         nifty_history = regime.get("nifty_history")
         if nifty_history is not None and not nifty_history.empty and len(df) >= rs_lookback + 1:
-            # Normalize both indexes to tz-naive before alignment
+            # Normalize both indexes to tz-naive date-only before alignment.
+            # yf.download() returns UTC-based dates; yf.Ticker().history() returns IST.
+            # Stripping time component (not just tz) ensures isin() matches regardless of source.
             df_idx = df.copy()
             if df_idx.index.tz is not None:
-                df_idx.index = df_idx.index.tz_localize(None)
+                df_idx.index = df_idx.index.tz_convert("UTC").tz_localize(None)
+            df_idx.index = df_idx.index.normalize()  # floor to midnight
+            nifty_idx = nifty_history.copy()
+            nifty_idx.index = nifty_idx.index.normalize()
             # Align dates: only use trading days present in both series
-            nifty_tail = nifty_history[nifty_history.index.isin(df_idx.index)].tail(rs_lookback + 1)
+            nifty_tail = nifty_idx[nifty_idx.index.isin(df_idx.index)].tail(rs_lookback + 1)
             stock_tail = df_idx[df_idx.index.isin(nifty_tail.index)].tail(rs_lookback + 1)
             if len(nifty_tail) >= rs_lookback and len(stock_tail) >= rs_lookback:
                 rs_result = indicators.calculate_relative_strength(stock_tail, nifty_tail, period=rs_lookback)
@@ -540,11 +560,29 @@ class BTSTScreener:
                         volume_spike_score=0, volume_accum_score=0, delivery_score=0,
                     )
             fundamentals_score = calculate_long_fundamentals_score(fundamentals_result)
-            confidence += volume_score + momentum_score + technical_score
-            # Flat base bonus (was hard gate; now score-based so mid caps without base still get a chance)
-            from src.core.patterns_long import detect_flat_base as _dfb_long
+            _raw = volume_score + momentum_score + technical_score
+            # Normalise to 0-100 (max raw = LONG_VOLUME+MOMENTUM+TECHNICAL = 90)
+            # Keeps scale consistent with paper_trader and makes pattern adjustments meaningful.
+            _long_max = config.LONG_VOLUME_WEIGHT + config.LONG_MOMENTUM_WEIGHT + config.LONG_TECHNICAL_WEIGHT
+            confidence += min(round(_raw * 100 / _long_max), 100) if _long_max > 0 else 0
+
+            # Pattern bonuses/penalties — mirror paper_trader exactly
+            from src.core.patterns_long import (
+                detect_flat_base as _dfb_long,
+                detect_ascending_triangle as _dat_long,
+                detect_vcp as _dvcp_long,
+                detect_cup_handle as _dch_long,
+            )
+            _regime_str = regime.get("regime", "unknown")
             if _dfb_long(completed_df)[0]:
                 confidence = min(confidence + config.LONG_FLAT_BASE_BONUS, 100)
+            if _dat_long(completed_df)[0]:
+                confidence = max(0, confidence - 8)   # consistently -21pp WR
+            if _dvcp_long(completed_df)[0]:
+                confidence = max(0, confidence - 8)   # consistently low WR in sim
+            _dch_detected, _dch_depth = _dch_long(completed_df, regime=_regime_str)
+            if _dch_detected:
+                reasoning.append(f"Cup-and-handle detected (depth {_dch_depth:.1f}%) — observation only, no confidence adjustment")
         else:
             # BTST mode: unified scoring pipeline (shared with sim)
             futures_premium = self.futures_fetcher.get_futures_premium(stock.symbol)
@@ -574,6 +612,8 @@ class BTSTScreener:
         # Long mode uses wider SL caps — 2.5% is noise-level for 30d holds
         _sl_large = config.MAX_STOP_LOSS_LARGE_CAP_LONG if eff_mode == "long" else config.MAX_STOP_LOSS_LARGE_CAP
         _sl_midsmall = config.MAX_STOP_LOSS_MIDSMALL_CAP_LONG if eff_mode == "long" else config.MAX_STOP_LOSS_MIDSMALL_CAP
+        # Long mode uses 2× ATR SL — sim shows 54% SL hit rate at 1.5×; normal 25d noise exceeds 1.5× ATR
+        _sl_mult = config.ATR_STOP_LOSS_MULTIPLIER_LONG if eff_mode == "long" else config.ATR_STOP_LOSS_MULTIPLIER
 
         risk_metrics = indicators.get_dynamic_target(
             historical_df=df,
@@ -582,7 +622,7 @@ class BTSTScreener:
             multiplier_per_day=config.ATR_TARGET_MULTIPLIER,
             max_target_large_cap=config.MAX_TARGET_LARGE_CAP,
             max_target_midsmall_cap=config.MAX_TARGET_MIDSMALL_CAP,
-            atr_stop_loss_multiplier=config.ATR_STOP_LOSS_MULTIPLIER,
+            atr_stop_loss_multiplier=_sl_mult,
             max_stop_loss_large_cap=_sl_large,
             max_stop_loss_midsmall_cap=_sl_midsmall,
             support_level=round(support, 2) if support else None,
@@ -670,8 +710,15 @@ class BTSTScreener:
                 reasoning.append(f"Futures discount: {futures_premium:+.3f}% — market expects downside (-3pts)")
 
         # Consolidation breakout reasoning line (is_cb/cb_compression_ratio computed once above)
+        # Swing: CB bonus intentionally removed — expansion ATR universe can't have compression.
+        # Show as observation only; bonus only applies in BTST (via score_btst).
         if is_cb:
-            reasoning.append(f"Consolidation breakout: ATR compressed to {cb_compression_ratio:.0%} of 20d avg — quality squeeze breakout (+{config.CONSOLIDATION_BREAKOUT_BONUS}pts)")
+            _cb_quality = {1: "weak", 2: "good", 3: "strong"}.get(is_cb, "weak")
+            if eff_mode == "btst":
+                _cb_bonus = config.CONSOLIDATION_BREAKOUT_BONUS if is_cb >= 3 else (max(1, config.CONSOLIDATION_BREAKOUT_BONUS - 1) if is_cb == 2 else max(1, config.CONSOLIDATION_BREAKOUT_BONUS // 3))
+                reasoning.append(f"Consolidation breakout ({_cb_quality}): ATR compressed to {cb_compression_ratio:.0%} of 20d avg (+{_cb_bonus}pts)")
+            else:
+                reasoning.append(f"Consolidation breakout ({_cb_quality}): ATR compressed to {cb_compression_ratio:.0%} of 20d avg (observation only — no bonus in {eff_mode} mode)")
 
         # Ascending flag bonus — regime-weighted (bull=full, sideways=partial, bear=0)
         if is_flag and eff_mode in ("btst", "swing"):
@@ -727,6 +774,67 @@ class BTSTScreener:
                 adx_display = f"{adx_value:.1f}" if adx_value is not None else "N/A"
                 reasoning.append(
                     f"ADX {adx_display} below {config.SWING_ADX_FLOOR} floor — trend too weak, SL hit risk in corrections"
+                )
+
+        # VIX gate for swing — elevated fear = wide gap risk, SL hit rate spikes on 7-15d holds
+        # Fail-open: if VIX unavailable, skip gate
+        if eff_mode == "swing" and signal_type in ("BUY", "WATCH"):
+            try:
+                from src.data.vix_fetcher import get_india_vix
+                vix = get_india_vix()
+                if vix is not None:
+                    if vix > config.VIX_HIGH:
+                        signal_type = "HOLD"
+                        reasoning.append(f"India VIX {vix:.1f} above {config.VIX_HIGH} — high fear, swing holds risky")
+                    elif vix > config.VIX_LONG_GATE:
+                        confidence -= 10
+                        reasoning.append(f"India VIX {vix:.1f} elevated — swing confidence penalty -10")
+            except Exception:
+                logger.debug("VIX gate skipped (fetch error)", exc_info=True)
+
+        # FII activity gate — sustained FII selling = regime shift risk
+        # Separate guard so VIX-HOLD doesn't bleed FII penalty/reasoning into an already-rejected signal
+        if eff_mode == "swing" and signal_type in ("BUY", "WATCH"):
+            try:
+                if fii_signal is not None:
+                    fii_sig = fii_signal
+                else:
+                    from src.data.fii_fetcher import store_fii_today, get_fii_signal
+                    store_fii_today()
+                    fii_sig = get_fii_signal(lookback_days=5)
+                if fii_sig["penalty"] < 0:
+                    confidence += fii_sig["penalty"]
+                    streak = fii_sig["consecutive_selling"]
+                    net5 = fii_sig.get("net_5d")
+                    net5_str = f", 5d net ₹{net5:.0f}cr" if net5 is not None else ""
+                    reasoning.append(
+                        f"FII selling {streak}d streak{net5_str} — institutional outflow ({fii_sig['penalty']}pts)"
+                    )
+            except Exception:
+                logger.debug("FII gate skipped (fetch/db error)", exc_info=True)
+
+        # Distribution pattern hard gate for swing — institutional selling at supply zones
+        # Evening star / doji at resistance / hanging man after uptrend → force HOLD regardless of score
+        if eff_mode == "swing" and signal_type in ("BUY", "WATCH"):
+            from src.core.scoring_swing import detect_swing_distribution_pattern
+            _is_dist, _dist_pattern = detect_swing_distribution_pattern(
+                completed_df, stock.current_price, resistance or 0.0
+            )
+            if _is_dist:
+                signal_type = "HOLD"
+                reasoning.append(
+                    f"Distribution signal at resistance: {_dist_pattern} — institutions selling into strength"
+                )
+
+        # Sector momentum gate for swing in sideways — sector index must be above SMA20.
+        # Data-backed: Consumer Cyclical 32% WR, Healthcare 29% WR in sideways — sector weakness
+        # predicts failure regardless of individual stock setup quality.
+        if eff_mode == "swing" and signal_type in ("BUY", "WATCH"):
+            _regime_str = regime.get("regime", "unknown") if isinstance(regime, dict) else str(regime)
+            if _regime_str == "sideways" and sector_adj < 0:
+                signal_type = "HOLD"
+                reasoning.append(
+                    f"Sideways: {sector_reason} — sector weak, skip until sector recovers"
                 )
 
         # Large cap threshold for long mode — large caps track index, need stronger conviction
@@ -864,7 +972,7 @@ class BTSTScreener:
         if not delivery_available and mode in ("btst", "swing"):
             max_achievable = (
                 100 - config.VOLUME_WEIGHT // 2 if mode == "btst"
-                else 100 - config.SWING_VOLUME_WEIGHT // 2
+                else 100 - config.SWING_VOLUME_WEIGHT  # delivery = full swing volume weight
             )
             full_scaled = int(threshold * max_achievable / 100)
             credit = self._DELIVERY_NORM_CREDIT.get(regime_name, 0.3)
@@ -908,8 +1016,8 @@ class BTSTScreener:
                 elif rs_value < config.RS_WEAK_THRESHOLD:
                     # Underperforming index — fall through to existing threshold logic
                     pass
-            elif regime_name == "bull" and rs_value < config.RS_BULL_DRAG_THRESHOLD:
-                # Dragging stock in strong bull market — downgrade from BUY to WATCH
+            elif regime_name == "bull" and rs_value < config.RS_WEAK_THRESHOLD:
+                # Underperforming Nifty in bull — downgrade to WATCH (v28: tightened from -3% drag to 0%)
                 if confidence >= effective_threshold:
                     return "WATCH"
 

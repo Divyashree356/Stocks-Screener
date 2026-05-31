@@ -171,6 +171,14 @@ class StockDataFetcher:
 
         return df
 
+    def _fetch_sequential(self, symbols: List[str], period: str, result: dict) -> None:
+        """Fetch symbols one-by-one and populate result + cache in-place."""
+        for sym in symbols:
+            df = self._fetch_single_ohlcv(sym, period, "1d")
+            if not df.empty:
+                self.cache[f"{sym}_{period}_1d"] = (datetime.now(), df)
+                result[sym] = df
+
     def fetch_ohlcv_bulk(self, symbols: List[str], period: str = "3mo") -> dict:
         """Fetch OHLCV for many symbols in one yf.download() call.
 
@@ -208,10 +216,7 @@ class StockDataFetcher:
             )
         except Exception as e:
             logger.warning(f"Bulk OHLCV fetch failed, falling back to sequential: {e}")
-            for sym in missing:
-                df = self._fetch_single_ohlcv(sym, period, "1d")
-                if not df.empty:
-                    result[sym] = df
+            self._fetch_sequential(missing, period, result)
             return result
 
         if data is None or data.empty:
@@ -230,14 +235,21 @@ class StockDataFetcher:
                 result[sym] = df
             return result
 
+        failed = []
         for sym in missing:
             try:
                 df = data[sym].dropna(subset=["Close"])
                 if not df.empty:
                     self.cache[f"{sym}_{period}_1d"] = (datetime.now(), df)
                     result[sym] = df
+                else:
+                    failed.append(sym)
             except (KeyError, TypeError):
-                logger.debug(f"No bulk data for {sym}")
+                failed.append(sym)
+
+        if failed:
+            logger.debug(f"Bulk miss for {len(failed)} symbols — sequential fallback")
+            self._fetch_sequential(failed, period, result)
 
         return result
 

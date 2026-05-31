@@ -181,27 +181,27 @@ class TestLongMomentumScore:
         s_from_ind    = calculate_long_momentum_score(stock, ind, df, period_rsi=None).total
         assert s_with_period > s_from_ind
 
-    def test_strong_20d_return_scores_more_than_flat(self):
+    def test_60d_return_disabled_equal_scores(self):
+        # 60d return component removed (ret_max=0, consistently inverted in sim).
+        # Two stocks identical RSI/52w proximity but different 60d returns must score equal.
         closes_up   = [100.0] * 230 + [106.0 + i * 0.1 for i in range(22)]  # >5% over 20d
         closes_flat = [100.0] * 252
         df_up   = make_df(closes_up)
         df_flat = make_df(closes_flat)
-        stock = make_stock(price=closes_up[-1])
         ind = make_indicators({"RSI": 55.0})
-        assert (calculate_long_momentum_score(stock, ind, df_up).total >
-                calculate_long_momentum_score(make_stock(price=100.0), ind, df_flat).total)
+        score_up   = calculate_long_momentum_score(make_stock(price=closes_up[-1]),  ind, df_up).total
+        score_flat = calculate_long_momentum_score(make_stock(price=100.0), ind, df_flat).total
+        assert score_up == score_flat  # ret60d contributes 0 to both
 
-    def test_negative_60d_return_penalised(self):
-        # Sharp crash: flat at 100, spike to 140, crash to 85 — 60d return very negative
-        # and >35% below 52w high (outside approaching zone → no proximity bonus)
+    def test_ret60d_pts_always_zero(self):
+        # 60d return component disabled (ret_max=0). ret60d_pts must be 0 regardless of trend.
         closes_down = [100.0] * 190 + [140.0] * 30 + [85.0] * 32
-        closes_flat = [100.0] * 252
-        df_down = make_df(closes_down)
-        df_flat = make_df(closes_flat)
+        closes_up   = [100.0] * 230 + [106.0 + i * 0.1 for i in range(22)]
         ind = make_indicators({"RSI": 55.0})
-        s_down = calculate_long_momentum_score(make_stock(price=85.0),  ind, df_down).total
-        s_flat = calculate_long_momentum_score(make_stock(price=100.0), ind, df_flat).total
-        assert s_flat > s_down
+        result_down = calculate_long_momentum_score(make_stock(price=85.0),  ind, make_df(closes_down))
+        result_up   = calculate_long_momentum_score(make_stock(price=closes_up[-1]), ind, make_df(closes_up))
+        assert result_down.ret60d_pts == 0
+        assert result_up.ret60d_pts == 0
 
     def test_52w_approaching_zone_scores_best(self):
         # Best zone: 5-15% below 52w high (approaching breakout, room to run)

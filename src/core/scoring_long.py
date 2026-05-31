@@ -102,9 +102,9 @@ def calculate_long_momentum_score(
     rsi_pts = ret60d_pts = prox52w_pts = rs_pts = 0
     current_price = stock.current_price
 
-    rsi_max  = int(config.LONG_MOMENTUM_WEIGHT * 0.40)  # 8 pts
-    ret_max  = int(config.LONG_MOMENTUM_WEIGHT * 0.40)  # 8 pts (absorbed higher-highs 3pts)
-    prox_max = int(config.LONG_MOMENTUM_WEIGHT * 0.20)  # 4 pts
+    rsi_max  = int(config.LONG_MOMENTUM_WEIGHT * 0.70)  # RSI is best momentum predictor (0.40→0.60→0.70)
+    ret_max  = int(config.LONG_MOMENTUM_WEIGHT * 0.00)  # 60d return: consistently inverted across all runs — removed
+    prox_max = int(config.LONG_MOMENTUM_WEIGHT * 0.30)  # 52w proximity: mild positive signal (0.20→0.30)
 
     # --- RSI: 50-60 ideal for positional entry (not overbought) ---
     rsi = None
@@ -116,29 +116,33 @@ def calculate_long_momentum_score(
             rsi = float(_r)
 
     if rsi is not None:
-        if 50 <= rsi <= 60:
+        if 50 <= rsi <= 62:
             rsi_pts = rsi_max                        # ideal — trending, room to move
-        elif 60 < rsi <= 65:
-            rsi_pts = int(rsi_max * 0.75)            # acceptable, slightly extended
+        elif 62 < rsi <= 67:
+            rsi_pts = int(rsi_max * 0.40)            # extended — reduced reward (was 75%)
         elif 45 <= rsi < 50:
             rsi_pts = int(rsi_max * 0.40)            # borderline — watch
-        elif rsi > 65:
-            rsi_pts = int(rsi_max * 0.15)            # overbought — risky for 25d hold
+        elif rsi > 67:
+            rsi_pts = 0                              # overbought — no reward (was 15%)
         elif rsi < 40:
             rsi_pts = -int(rsi_max * 0.50)           # downtrend — avoid
         score += rsi_pts
 
-    # --- 60-day trend (smooths short-term noise, confirms sustained move) ---
-    if df is not None and len(df) >= 61:
+    # --- 60-day trend — DISABLED (ret_max=0) ---
+    # Inverted signal across all sim runs: stocks up more in 60d lose more on 25d holds.
+    # Even with capping (>20%→60%, >30%→30%), still slightly inverted. Removed entirely.
+    if df is not None and len(df) >= 61 and ret_max > 0:
         ret_60d = (
             float(df['Close'].iloc[-1]) - float(df['Close'].iloc[-61])
         ) / float(df['Close'].iloc[-61]) * 100
-        if ret_60d > 10.0:
-            ret60d_pts = ret_max
-        elif ret_60d > 5.0:
-            ret60d_pts = int(ret_max * 0.70)
+        if 5.0 <= ret_60d <= 20.0:
+            ret60d_pts = ret_max                     # ideal zone — trending, not extended
+        elif 20.0 < ret_60d <= 30.0:
+            ret60d_pts = int(ret_max * 0.60)         # getting extended — partial credit
+        elif ret_60d > 30.0:
+            ret60d_pts = int(ret_max * 0.30)         # overbought, mean-revert risk
         elif ret_60d > 0.0:
-            ret60d_pts = int(ret_max * 0.35)
+            ret60d_pts = int(ret_max * 0.35)         # weak trend — early stage
         elif ret_60d < -5.0:
             ret60d_pts = -int(ret_max * 0.50)        # sustained downtrend — avoid
         score += ret60d_pts
@@ -158,11 +162,9 @@ def calculate_long_momentum_score(
             # >25%: too far, no near-term catalyst → 0 pts
             score += prox52w_pts
 
-    # RSI slope bonus: rising RSI in sideways/bear = genuine stock-level momentum
-    if regime in ("sideways", "bear"):
-        _rsi_slope = indicators_data.get("RSI_Slope")
-        if _rsi_slope is not None and not pd.isna(_rsi_slope) and float(_rsi_slope) > 3.0:
-            score += 3
+    # RSI slope bonus removed from long mode — 25d holds need structural trend, not
+    # short-term RSI momentum. In sideways regime, bonus was pushing borderline signals
+    # past the RS gate confidence threshold, adding low-WR sideways BUYs (2y sim confirmed).
 
     # RS vs Nifty adjustment
     if rs_value is not None:
@@ -210,15 +212,15 @@ def calculate_long_technical_score(
             sma_200 = float(sma_200_val)
             pct_above_200 = (current_price - sma_200) / sma_200 * 100
             if 10.0 < pct_above_200 <= 20.0:
-                sma200_pts = int(config.LONG_TECHNICAL_WEIGHT * 0.55)   # confirmed breakout — best zone
+                sma200_pts = int(config.LONG_TECHNICAL_WEIGHT * 0.65)   # confirmed breakout — best zone (0.55→0.65)
             elif 1.0 <= pct_above_200 <= 10.0:
-                sma200_pts = int(config.LONG_TECHNICAL_WEIGHT * 0.40)   # fresh cross — still risky
+                sma200_pts = int(config.LONG_TECHNICAL_WEIGHT * 0.50)   # fresh cross — still risky (0.40→0.50)
             elif pct_above_200 > 20.0:
-                sma200_pts = int(config.LONG_TECHNICAL_WEIGHT * 0.20)   # extended — less room
+                sma200_pts = int(config.LONG_TECHNICAL_WEIGHT * 0.25)   # extended — less room (0.20→0.25)
             elif pct_above_200 >= -2.0:
-                sma200_pts = int(config.LONG_TECHNICAL_WEIGHT * 0.10)   # near SMA200 (testing)
+                sma200_pts = int(config.LONG_TECHNICAL_WEIGHT * 0.10)   # near SMA200 (testing) — unchanged
             else:
-                sma200_pts = -int(config.LONG_TECHNICAL_WEIGHT * 0.30)  # below SMA200
+                sma200_pts = -int(config.LONG_TECHNICAL_WEIGHT * 0.35)  # below SMA200 — harder penalty (0.30→0.35)
             score += sma200_pts
 
     # --- SMA50 trend confirmation ---

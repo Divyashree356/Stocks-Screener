@@ -238,13 +238,13 @@ class TestSwingMomentumRSBonus:
     def _score(self, rs_value):
         stock = make_stock(change_pct=1.5)
         ind   = make_indicators({"ATR": 2.0})
-        df    = make_df([100 + i * 0.5 for i in range(70)])
+        df    = make_df([100.0] * 70)  # flat → stock at 60d high → high60_pts positive, RS penalty has room
         return calculate_swing_momentum_score(stock, ind, df, rs_value=rs_value).total
 
     def test_rs_none_no_change(self):
         s_without = calculate_swing_momentum_score(
             make_stock(change_pct=1.5), make_indicators({"ATR": 2.0}),
-            make_df([100 + i * 0.5 for i in range(70)]), rs_value=None
+            make_df([100.0] * 70), rs_value=None
         ).total
         assert s_without == self._score(None)
 
@@ -485,9 +485,9 @@ class TestRegimeNiftyHistory:
         result = self._run_detect()
         assert "Close" in result["nifty_history"].columns
 
-    def test_nifty_history_length_15(self):
+    def test_nifty_history_length(self):
         result = self._run_detect()
-        assert len(result["nifty_history"]) == 15
+        assert len(result["nifty_history"]) == 35
 
     def test_unknown_regime_has_empty_nifty_history(self):
         from src.analysis.market_regime import RegimeDetector

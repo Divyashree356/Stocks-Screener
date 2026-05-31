@@ -9,6 +9,7 @@ Return convention: (detected: bool, detail: float | int)
 from typing import Optional
 import numpy as np
 import pandas as pd
+import config
 
 
 # ---------------------------------------------------------------------------
@@ -20,11 +21,15 @@ def detect_flat_base(
     min_bars: int = 25,
     max_bars: int = 40,
     max_range_pct: float = 15.0,
+    max_extension_pct: float = config.LONG_FLAT_BASE_MAX_EXTENSION_PCT,
 ) -> tuple[bool, float]:
     """Detect a tight flat base (O'Neil / Minervini stage-2 base).
 
     Stock consolidates in a narrow range (< max_range_pct) for min_bars+ days
     with volume declining — signals institutional accumulation / no distribution.
+
+    max_extension_pct: if current close is already > this% above base high, breakout
+    is extended — late entry, return False (O'Neil: buy within 5-8% of pivot).
 
     Returns:
         (detected, base_weeks) — base_weeks = 0.0 if not detected
@@ -55,6 +60,14 @@ def detect_flat_base(
 
     if not vol_declining:
         return False, 0.0
+
+    # Late entry gate: current price must be within max_extension_pct% of base high.
+    # If already extended beyond pivot, breakout is stale — don't reward late chase.
+    current_close = float(df["Close"].iloc[-1])
+    if high > 0:
+        extension_pct = (current_close - high) / high * 100
+        if extension_pct > max_extension_pct:
+            return False, 0.0
 
     base_weeks = round(len(window) / 5, 1)
     return True, base_weeks

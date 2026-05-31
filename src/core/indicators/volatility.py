@@ -49,40 +49,58 @@ def calculate_volatility(prices: pd.Series, period: int = 20) -> pd.Series:
     return prices.pct_change().rolling(window=period).std() * 100
 
 
-def detect_consolidation_breakout(df: pd.DataFrame, lookback: int = 10) -> tuple[bool, float]:
-    """Detect breakout from a tight consolidation range.
+def detect_consolidation_breakout(df: pd.DataFrame, lookback: int = 15) -> tuple[int, float]:
+    """Detect breakout from a tight consolidation range, returning quality tier.
 
-    Consolidation: ATR compressed — 10d avg ATR < CONSOLIDATION_ATR_THRESHOLD (0.7) × 20d avg ATR.
-    Breakout: today's close above the highest high in the lookback window (excludes today).
+    Quality tiers:
+        0 = no breakout (ATR not compressed or no price breakout)
+        1 = weak  (ATR compressed + price breakout, minimal confirmation)
+        2 = good  (15d base + volume contraction OR high breakout volume)
+        3 = strong (15d base + volume contraction AND high breakout volume)
 
-    Requires df to have ATR column (produced by calculate_all_indicators).
+    Volume contraction: base avg volume < 85% of 20d avg (accumulation, not distribution).
+    Breakout volume:    today's volume > 1.5× 20d avg (institutional participation).
 
     Returns:
-        (is_consolidation_breakout: bool, compression_ratio: float)
+        (quality: int 0-3, compression_ratio: float)
     """
-    if df is None or "ATR" not in df.columns or len(df) < lookback + 10:
-        return False, 1.0
+    if df is None or "ATR" not in df.columns or len(df) < 25:
+        return 0, 1.0
 
     atr = df["ATR"].dropna()
     if len(atr) < 20:
-        return False, 1.0
+        return 0, 1.0
 
     atr_10d = float(atr.iloc[-10:].mean())
     atr_20d = float(atr.iloc[-20:].mean())
     if atr_20d == 0:
-        return False, 1.0
+        return 0, 1.0
 
     compression_ratio = atr_10d / atr_20d
-    consolidation = compression_ratio < config.CONSOLIDATION_ATR_THRESHOLD
+    if compression_ratio >= config.CONSOLIDATION_ATR_THRESHOLD:
+        return 0, round(compression_ratio, 3)
 
     if len(df) < lookback + 2:
-        return False, compression_ratio
+        return 0, round(compression_ratio, 3)
 
     range_high = float(df["High"].iloc[-(lookback + 1):-1].max())
     current_close = float(df["Close"].iloc[-1])
-    breakout = current_close > range_high
+    if current_close <= range_high:
+        return 0, round(compression_ratio, 3)
 
-    return consolidation and breakout, round(compression_ratio, 3)
+    # Breakout confirmed. Score quality via 2 volume checks.
+    vol_contracted = False
+    high_breakout_vol = False
+    if "Volume" in df.columns and len(df) >= 21:
+        avg_vol_20d = float(df["Volume"].iloc[-21:-1].mean())  # 20d avg excluding today
+        if avg_vol_20d > 0:
+            base_vol = float(df["Volume"].iloc[-(lookback + 1):-1].mean())
+            vol_contracted = base_vol < avg_vol_20d * 0.85
+            high_breakout_vol = float(df["Volume"].iloc[-1]) > avg_vol_20d * 1.5
+
+    bonus = sum([vol_contracted, high_breakout_vol])
+    quality = 1 + bonus  # 1=weak, 2=good(one check), 3=strong(both checks)
+    return quality, round(compression_ratio, 3)
 
 
 def detect_ascending_flag(

@@ -5,6 +5,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Scoring version — bump this whenever scoring logic changes in scoring_*.py / scoring_long.py /
+# scoring_swing.py. Included in signal cache hash so stale caches are never silently loaded.
+SCORING_VERSION = int(os.getenv("SCORING_VERSION", "32"))  # swing: distribution pattern hard gate (hanging man/doji/evening star at resistance → force HOLD)
+
 # Screener Settings
 MIN_CONFIDENCE_THRESHOLD = int(os.getenv("MIN_CONFIDENCE_THRESHOLD", "75"))
 MIN_CONFIDENCE_BULL = int(os.getenv("MIN_CONFIDENCE_BULL", "65"))  # lower threshold in confirmed bull (ADX>25 + above EMA50&200)
@@ -36,6 +40,8 @@ MAX_TARGET_MIDSMALL_CAP_LONG = float(os.getenv("MAX_TARGET_MIDSMALL_CAP_LONG", "
 
 # ATR Stop Loss (replaces fixed STOP_LOSS_PERCENT in screener)
 ATR_STOP_LOSS_MULTIPLIER = float(os.getenv("ATR_STOP_LOSS_MULTIPLIER", "1.5"))
+# Long mode uses wider SL — 1.5× ATR triggers on normal noise for 25d holds (sim: 54% SL hit rate at 1.5×)
+ATR_STOP_LOSS_MULTIPLIER_LONG = float(os.getenv("ATR_STOP_LOSS_MULTIPLIER_LONG", "2.0"))
 MAX_STOP_LOSS_LARGE_CAP = float(os.getenv("MAX_STOP_LOSS_LARGE_CAP", "2.5"))        # BTST/swing (1-15d)
 MAX_STOP_LOSS_MIDSMALL_CAP = float(os.getenv("MAX_STOP_LOSS_MIDSMALL_CAP", "4.0"))  # BTST/swing (1-15d)
 # Wider caps for long mode (20-30d) — 2.5% is hit by normal noise over 30 days
@@ -67,6 +73,10 @@ ATR_VOLATILITY_HEAVY_MED   = float(os.getenv("ATR_VOLATILITY_HEAVY_MED",   "7.0"
 ATR_VOLATILITY_WARN_LONG   = float(os.getenv("ATR_VOLATILITY_WARN_LONG",   "6.0"))
 ATR_VOLATILITY_HEAVY_LONG  = float(os.getenv("ATR_VOLATILITY_HEAVY_LONG",  "9.0"))
 
+# FII activity thresholds for swing mode
+FII_SELL_STREAK_MILD   = int(os.getenv("FII_SELL_STREAK_MILD",   "2"))   # 2d selling → -5pts
+FII_SELL_STREAK_STRONG = int(os.getenv("FII_SELL_STREAK_STRONG", "4"))   # 4d selling → -10pts
+
 # India VIX thresholds for overnight risk assessment (BTST/Swing only)
 VIX_LOW      = float(os.getenv("VIX_LOW",      "15"))   # below = calm, full size
 VIX_MODERATE = float(os.getenv("VIX_MODERATE", "22"))   # above = reduce size 50%
@@ -96,20 +106,22 @@ if VOLUME_WEIGHT + MOMENTUM_WEIGHT + TECHNICAL_WEIGHT + PATTERN_WEIGHT != 100:
 
 # Swing mode scoring weights (must sum to 100)
 # Technical is primary for 7-15d holds; volume matters less than accumulation pattern
-SWING_VOLUME_WEIGHT    = int(os.getenv("SWING_VOLUME_WEIGHT",    "20"))
-SWING_MOMENTUM_WEIGHT  = int(os.getenv("SWING_MOMENTUM_WEIGHT",  "25"))
-SWING_TECHNICAL_WEIGHT = int(os.getenv("SWING_TECHNICAL_WEIGHT", "40"))
+SWING_VOLUME_WEIGHT    = int(os.getenv("SWING_VOLUME_WEIGHT",    "10"))   # delivery only (spike+accum zeroed v26-v29)
+SWING_MOMENTUM_WEIGHT  = int(os.getenv("SWING_MOMENTUM_WEIGHT",  "35"))   # +10 from volume; RS is strongest predictor
+SWING_TECHNICAL_WEIGHT = int(os.getenv("SWING_TECHNICAL_WEIGHT", "40"))   # reverted (v30 ceiling effect confirmed)
 SWING_PATTERN_WEIGHT   = int(os.getenv("SWING_PATTERN_WEIGHT",   "15"))
 
 if SWING_VOLUME_WEIGHT + SWING_MOMENTUM_WEIGHT + SWING_TECHNICAL_WEIGHT + SWING_PATTERN_WEIGHT != 100:
     raise ValueError("Swing scoring weights must sum to 100")
 
 MIN_CONFIDENCE_LONG = int(os.getenv("MIN_CONFIDENCE_LONG", "60"))  # bull only, 20-30d positional holds
-LONG_FLAT_BASE_BONUS = int(os.getenv("LONG_FLAT_BASE_BONUS", "8"))  # confidence bonus for flat base pattern
+LONG_FLAT_BASE_BONUS = int(os.getenv("LONG_FLAT_BASE_BONUS", "10"))  # confidence bonus for flat base pattern (was 8; consistently +1.9-2.6pp WR lift)
+LONG_FLAT_BASE_MAX_EXTENSION_PCT = float(os.getenv("LONG_FLAT_BASE_MAX_EXTENSION_PCT", "8.0"))  # O'Neil: don't buy >8% above base pivot (late entry)
 
 # Long mode scoring weights (must sum to 100)
-# Momentum is primary for 20-30d holds (1-3mo price momentum, RS, 52wk proximity)
-# Fundamentals moved to binary gate — PE/D/E don't change in 20-30 days (not a timing signal)
+# Momentum primary (40%): RS/60d return leaders protect downside in bear markets.
+# Technical secondary (30%): SMA200 works as a filter, not a primary selector —
+# heavy weighting shifts selection to "above SMA200" stocks that still fall in bear markets.
 # Context (sector strength) is scored separately in screener (up to ±10 pts)
 LONG_TECHNICAL_WEIGHT    = int(os.getenv("LONG_TECHNICAL_WEIGHT",    "30"))
 LONG_MOMENTUM_WEIGHT     = int(os.getenv("LONG_MOMENTUM_WEIGHT",     "40"))
@@ -120,7 +132,7 @@ if LONG_TECHNICAL_WEIGHT + LONG_MOMENTUM_WEIGHT + LONG_VOLUME_WEIGHT + LONG_FUND
     raise ValueError("Long mode scoring weights must sum to 100")
 
 # Minimum confidence for large cap long signals — large caps track index, need stronger setup
-LONG_MIN_CONFIDENCE_LARGE_CAP = int(os.getenv("LONG_MIN_CONFIDENCE_LARGE_CAP", "80"))
+LONG_MIN_CONFIDENCE_LARGE_CAP = int(os.getenv("LONG_MIN_CONFIDENCE_LARGE_CAP", "75"))
 
 # Market Regime Settings
 REGIME_SIDEWAYS_ADJUSTMENT = int(os.getenv("REGIME_SIDEWAYS_ADJUSTMENT", "10"))
@@ -130,7 +142,7 @@ REGIME_CACHE_MINUTES = int(os.getenv("REGIME_CACHE_MINUTES", "60"))
 # Relative Strength vs Nifty
 RS_LOOKBACK_BTST             = int(os.getenv("RS_LOOKBACK_BTST", "3"))
 RS_LOOKBACK_SWING            = int(os.getenv("RS_LOOKBACK_SWING", "5"))
-RS_LOOKBACK_LONG             = int(os.getenv("RS_LOOKBACK_LONG", "10"))
+RS_LOOKBACK_LONG             = int(os.getenv("RS_LOOKBACK_LONG", "25"))  # 10→25: short-term RS predicts mean reversion; 25d = sector rotation signal
 RS_STRONG_THRESHOLD          = float(os.getenv("RS_STRONG_THRESHOLD", "2.0"))   # % outperformance → BUY gate
 RS_WEAK_THRESHOLD            = float(os.getenv("RS_WEAK_THRESHOLD", "0.0"))     # % outperformance → WATCH gate
 RS_BULL_DRAG_THRESHOLD       = float(os.getenv("RS_BULL_DRAG_THRESHOLD", "-3.0"))  # underperforming in bull → downgrade
@@ -153,15 +165,17 @@ RS_DELTA_1D_PENALTY          = int(os.getenv("RS_DELTA_1D_PENALTY",    "1"))  # 
 
 # Phase 7 — Consolidation Breakout
 CONSOLIDATION_BREAKOUT_BONUS  = int(os.getenv("CONSOLIDATION_BREAKOUT_BONUS", "3"))
-CONSOLIDATION_ATR_THRESHOLD   = float(os.getenv("CONSOLIDATION_ATR_THRESHOLD", "0.7"))
+CONSOLIDATION_ATR_THRESHOLD   = float(os.getenv("CONSOLIDATION_ATR_THRESHOLD", "0.70"))  # BTST only (swing CB removed — ATR never compresses below 0.88 in momentum universe)
 
 # Phase 8 — Swing Point S/R
 SWING_SR_PIVOT_N        = int(os.getenv("SWING_SR_PIVOT_N", "3"))
 SWING_SR_PROXIMITY_PCT  = float(os.getenv("SWING_SR_PROXIMITY_PCT", "0.05"))
 
 # ADX floor for swing entries — weak trend stocks get stopped out during corrections
-# Data: ADX>=30 → 50% WR, +5.38% avg win vs 47.1% WR baseline (2y nifty100 backtest)
-SWING_ADX_FLOOR = int(os.getenv("SWING_ADX_FLOOR", "30"))
+# Data from backtest_signals (2702 swing trades): ADX 25-30 → 56.4% WR (best bucket).
+# Floor=25 still too high for nifty50 in sideways/bear periods (ADX rarely exceeds 25).
+# Lowered to 20 — internal scoring_swing.py already penalizes ADX 20-25 (graduated reduction).
+SWING_ADX_FLOOR = int(os.getenv("SWING_ADX_FLOOR", "20"))
 
 # Phase 9 — Futures Premium (BTST only)
 FUTURES_PREMIUM_HIGH          = float(os.getenv("FUTURES_PREMIUM_HIGH", "0.3"))   # >0.3% → +FUTURES_PREMIUM_BONUS_HIGH pts
@@ -189,12 +203,7 @@ DELIVERY_MIN_NONZERO_DAYS = int(os.getenv("DELIVERY_MIN_NONZERO_DAYS", "20")) # 
 # Events Calendar Settings
 EVENTS_LOOKAHEAD_DAYS = int(os.getenv("EVENTS_LOOKAHEAD_DAYS", "3"))
 
-# Backtesting Settings
-BACKTEST_MIN_HOLD_DAYS = int(os.getenv("BACKTEST_MIN_HOLD_DAYS", "5"))        # Breathing period for swing (6-15d holds)
-BACKTEST_MIN_HOLD_DAYS_LONG = int(os.getenv("BACKTEST_MIN_HOLD_DAYS_LONG", "10"))  # Breathing period for long (20-30d holds)
-BACKTEST_ASSUMED_TRADE_VALUE = float(os.getenv("BACKTEST_ASSUMED_TRADE_VALUE", "50000"))  # ₹ per trade for cost calc (backtester has no position sizing)
-
-# Transaction Costs (applied to all backtest/sim returns)
+# Transaction Costs (applied to sim returns)
 BROKERAGE_PCT = float(os.getenv("BROKERAGE_PCT", "0.0003"))       # 0.03% per order, each side
 BROKERAGE_MIN_RS = float(os.getenv("BROKERAGE_MIN_RS", "20.0"))   # ₹20 flat minimum per order
 STT_PCT = float(os.getenv("STT_PCT", "0.001"))                     # 0.1% sell side only (Securities Transaction Tax)

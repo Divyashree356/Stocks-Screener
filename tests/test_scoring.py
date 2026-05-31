@@ -1125,7 +1125,7 @@ class TestSwingVolumeScore:
             stock, self._ind(), df, delivery_pct=config.DELIVERY_HIGH_THRESHOLD
         )
         assert result.delivery_available is True
-        assert result.delivery_score == config.SWING_VOLUME_WEIGHT // 2
+        assert result.delivery_score == config.SWING_VOLUME_WEIGHT
 
     def test_no_spike_no_accum_no_delivery_zero(self):
         from src.core.scoring_swing import calculate_swing_volume_score
@@ -1192,12 +1192,6 @@ class TestSwingTechnicalScore:
         ind = self._ind(adx=15.0)
         assert calculate_swing_technical_score(ind, 90.0, 110.0).total == 0
 
-    def test_ideal_rsi_zone_scores_highest(self):
-        from src.core.scoring_swing import calculate_swing_technical_score
-        s_ideal = calculate_swing_technical_score(self._ind(rsi=60), 90.0, 110.0).total
-        s_high  = calculate_swing_technical_score(self._ind(rsi=76), 90.0, 110.0).total
-        assert s_ideal > s_high
-
     def test_bounds(self):
         from src.core.scoring_swing import calculate_swing_technical_score
         score = calculate_swing_technical_score(self._ind(), 90.0, 110.0).total
@@ -1211,8 +1205,8 @@ class TestSwingTechnicalScore:
 
     def test_sma50_rising_above_scores_highest(self):
         from src.core.scoring_swing import calculate_swing_technical_score
-        # price >5% above rising SMA50 = ideal momentum continuation
-        closes_rising = [90.0 + i * 0.3 for i in range(60)]
+        # flat-then-jump: SMA50_10ago≈80 < SMA_50=95 → sma50_rising=True → sma50_slope_pts fires
+        closes_rising = [80.0] * 55 + [95.0] * 10
         df_rising = make_df(closes_rising)
         ind_above = self._ind(rsi=60, sma_50=95.0)   # price=100, >5% above SMA50
         ind_below = self._ind(rsi=60, sma_50=105.0)  # price below SMA50

@@ -71,32 +71,29 @@ class TestDetectConsolidationBreakout:
         result = detect_consolidation_breakout(df)
         assert isinstance(result, tuple) and len(result) == 2
 
-    def test_returns_bool_and_float(self):
+    def test_returns_int_quality_and_float(self):
+        # detect_consolidation_breakout now returns quality tier int (0-3), not bool
         df = _make_df()
         flag, ratio = detect_consolidation_breakout(df)
-        assert isinstance(flag, bool)
+        assert isinstance(flag, int)
+        assert flag in (0, 1, 2, 3)
         assert isinstance(ratio, float)
 
-    def test_no_consolidation_no_breakout_returns_false(self):
+    def test_no_consolidation_no_breakout_returns_zero(self):
         df = _make_df(compress_last_10=False, breakout=False)
         flag, _ = detect_consolidation_breakout(df)
-        # Without compression, ATR ratio ~1.0 which is >= threshold (0.7) → no consolidation
-        assert flag is False
+        assert flag == 0
 
-    def test_compression_with_breakout_returns_true(self):
+    def test_compression_with_breakout_returns_nonzero(self):
         df = _make_df(n=40, compress_last_10=True, breakout=True)
         flag, ratio = detect_consolidation_breakout(df)
-        assert flag is True
+        assert flag > 0
         assert ratio < config.CONSOLIDATION_ATR_THRESHOLD
 
-    def test_compression_without_breakout_returns_false(self):
-        # ATR compressed but price hasn't broken range high → not a breakout
+    def test_compression_without_breakout_returns_zero(self):
         df = _make_df(n=40, compress_last_10=True, breakout=False)
         flag, _ = detect_consolidation_breakout(df)
-        # breakout requires close > range high — without forcing that, likely False
-        # (may be True by chance if random prices break range — use a low-volatility series)
-        # This test validates the detection is not always True just from compression
-        assert isinstance(flag, bool)
+        assert flag == 0
 
     def test_compression_ratio_returned_correctly(self):
         df = _make_df(n=40, compress_last_10=True)
@@ -111,10 +108,10 @@ class TestDetectConsolidationBreakout:
         assert 0.5 <= ratio <= 1.5
 
     def test_full_true_case(self):
-        # Both conditions met: compression + breakout
+        # Both conditions met: compression + breakout → quality > 0
         df = _make_df(n=40, compress_last_10=True, breakout=True)
         flag, ratio = detect_consolidation_breakout(df)
-        assert flag is True
+        assert flag > 0
         assert ratio < config.CONSOLIDATION_ATR_THRESHOLD
 
 
@@ -125,50 +122,50 @@ class TestDetectConsolidationBreakout:
 class TestConsolidationBreakoutGuards:
     def test_none_df_returns_false(self):
         flag, ratio = detect_consolidation_breakout(None)
-        assert flag is False
+        assert flag == 0
         assert ratio == 1.0
 
     def test_too_short_df_returns_false(self):
         # Need lookback(10) + 10 = 20 rows minimum
         df = _make_df(n=15)
         flag, ratio = detect_consolidation_breakout(df)
-        assert flag is False
+        assert flag == 0
         assert ratio == 1.0
 
     def test_exactly_minimum_length(self):
-        # 20 rows = lookback(10) + 10 — minimal valid input
+        # function requires 25+ rows; 20 rows → quality=0
         df = _make_df(n=20)
         flag, ratio = detect_consolidation_breakout(df)
-        assert isinstance(flag, bool)
+        assert flag == 0
 
     def test_missing_atr_column_returns_false(self):
         df = _make_df(n=40)
         df = df.drop(columns=["ATR"])
         flag, ratio = detect_consolidation_breakout(df)
-        assert flag is False
+        assert flag == 0
         assert ratio == 1.0
 
     def test_all_atr_nan_returns_false(self):
         df = _make_df(n=40)
         df["ATR"] = float("nan")
         flag, ratio = detect_consolidation_breakout(df)
-        assert flag is False
+        assert flag == 0
         assert ratio == 1.0
 
     def test_zero_atr_returns_false(self):
         df = _make_df(n=40)
         df["ATR"] = 0.0
         flag, ratio = detect_consolidation_breakout(df)
-        assert flag is False
+        assert flag == 0
         assert ratio == 1.0
 
     def test_custom_lookback(self):
         df = _make_df(n=50, compress_last_10=True, breakout=True)
         flag5, _  = detect_consolidation_breakout(df, lookback=5)
         flag15, _ = detect_consolidation_breakout(df, lookback=15)
-        # Both should return bool regardless of lookback
-        assert isinstance(flag5, bool)
-        assert isinstance(flag15, bool)
+        # Returns int quality tier (0-3) regardless of lookback
+        assert isinstance(flag5, int)
+        assert isinstance(flag15, int)
 
 
 # ---------------------------------------------------------------------------
@@ -246,4 +243,4 @@ class TestConsolidationBreakoutReasoning:
         flag, _ = detect_consolidation_breakout(df)
         # If CB not detected, reasoning should not contain the CB line
         # (just verify the detection returns False for normal df)
-        assert flag is False or isinstance(flag, bool)
+        assert flag == 0

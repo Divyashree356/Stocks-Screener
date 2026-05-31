@@ -1,4 +1,4 @@
-"""Analysis & backtesting."""
+"""Analysis & simulation."""
 
 from src.analysis.market_regime import RegimeDetector
 

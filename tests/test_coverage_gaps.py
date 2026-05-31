@@ -2,8 +2,7 @@
 
 1. get_dynamic_target — SL >= 1xATR floor guarantee
 2. _best_tier_signal — picks highest-ranked candidate, not first
-3. Backtest pipeline — end-to-end signal generation and DB save
-4. ADX slope crossing-20 bonus in swing technical score
+3. ADX slope crossing-20 bonus in swing technical score
 """
 
 import math
@@ -172,61 +171,7 @@ class TestBestTierSelection:
 
 
 # ---------------------------------------------------------------------------
-# 3. Backtest pipeline — end-to-end
-# ---------------------------------------------------------------------------
-
-class TestBacktestPipeline:
-    """BacktestRunner generates signals and persists them to DB."""
-
-    def _make_nifty_df(self, n: int = 300) -> pd.DataFrame:
-        closes = np.linspace(22000, 24000, n)
-        return pd.DataFrame({
-            "Open": closes * 0.999, "High": closes * 1.002,
-            "Low": closes * 0.998, "Close": closes,
-            "Volume": np.full(n, 500_000_000, dtype=float),
-        }, index=pd.date_range("2024-01-01", periods=n, freq="B"))
-
-    def test_pipeline_completes_without_crash(self):
-        """BacktestRunner core scoring: _generate_signal_from_data doesn't crash on valid input."""
-        from src.analysis.backtester import BacktestRunner
-        from datetime import date
-
-        stock_df = _make_df(n=120, atr_pct=2.0)
-
-        runner = BacktestRunner(
-            index_name="test",
-            period="6mo",
-            holding_days=[1],
-            min_confidence=50,
-            mode="btst",
-        )
-        runner._market_caps = {"RELIANCE.NS": 3e12}
-        runner._current_prices = {"RELIANCE.NS": 100.0}
-
-        df = ind.calculate_all_indicators(stock_df)
-        latest = df.iloc[-1]
-        prev = df.iloc[-2]
-        signal_date = df.index[-1].date()
-
-        # Should not raise — returns BacktestSignal or None
-        try:
-            result = runner._generate_signal_from_data(
-                "RELIANCE.NS", signal_date, latest, prev, df, "bull"
-            )
-            completed = True
-        except Exception as e:
-            completed = False
-            pytest.fail(f"Backtest signal generation crashed: {e}")
-
-        assert completed
-        # result is BacktestSignal or None — both valid
-        if result is not None:
-            assert result.symbol == "RELIANCE.NS"
-            assert result.signal_date == signal_date
-
-
-# ---------------------------------------------------------------------------
-# 4. ADX slope crossing-20 bonus in swing
+# 3. ADX slope crossing-20 bonus in swing
 # ---------------------------------------------------------------------------
 
 class TestADXSlopeSwingBonus:

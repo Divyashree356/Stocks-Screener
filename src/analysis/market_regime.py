@@ -149,9 +149,11 @@ class RegimeDetector:
             pcr_adj = pcr_threshold_adjustment(pcr)
             adjustment += pcr_adj
 
-            nifty_hist = df[["Close"]].tail(15)
+            # 35 rows covers RS_LOOKBACK_LONG=25 (+1 for return calc + buffer)
+            nifty_hist = df[["Close"]].tail(35)
             if nifty_hist.index.tz is not None:
-                nifty_hist = nifty_hist.tz_localize(None)
+                nifty_hist.index = nifty_hist.index.tz_convert("UTC").tz_localize(None)
+            nifty_hist.index = nifty_hist.index.normalize()
 
             result = {
                 "regime": regime,

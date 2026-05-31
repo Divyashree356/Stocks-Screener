@@ -29,10 +29,12 @@ class SwingVolumeBreakdown(NamedTuple):
 
 class SwingTechnicalBreakdown(NamedTuple):
     total: int
-    rsi_pts: int     # RSI trending zone (55-70)
-    macd_pts: int    # MACD histogram positive + rising
-    ema_pts: int     # SMA50 rising slope + price above
-    bb50_pts: int    # SMA200 slope (structural trend)
+    rsi_pts: int          # RSI trending zone (55-70)
+    macd_pts: int         # MACD histogram positive + rising
+    sma50_pos_pts: int    # price position vs SMA50 (above by how much, or below)
+    sma50_slope_pts: int  # SMA50 direction (rising over last 10d)
+    sma200_pts: int       # SMA200 slope (structural trend)
+    range_pos_pct: int    # price position in S/R band (0=at support, 100=at resistance) — log only
 
 
 class SwingMomentumBreakdown(NamedTuple):
@@ -64,33 +66,13 @@ def calculate_swing_volume_score(
     Returns:
         SwingVolumeBreakdown(total, spike_score, accum_score, delivery_score, delivery_available)
     """
-    spike_max    = config.SWING_VOLUME_WEIGHT // 2   # 10 pts
-    delivery_max = config.SWING_VOLUME_WEIGHT // 2   # 10 pts
+    delivery_max = config.SWING_VOLUME_WEIGHT  # full volume weight — spike+accum zeroed, delivery is sole component
 
-    # --- Spike score ---
-    _vs = indicators_data.get('Volume_Spike')
-    vol_spike = float(_vs) if _vs is not None and not pd.isna(_vs) else 1.0
+    # Spike score zeroed — confirmed loss predictor (v25 sim: wins 2.3 vs losses 4.4, ~2× gap)
+    spike_score = 0
 
-    if vol_spike > 2.5:
-        spike_score = spike_max
-    elif vol_spike > 2.0:
-        spike_score = int(spike_max * 0.7)
-    elif vol_spike > 1.5:
-        spike_score = int(spike_max * 0.4)
-    elif vol_spike > 1.0:
-        spike_score = int(spike_max * 0.2)
-    else:
-        spike_score = 0
-
-    # Close-near-high qualifier (same logic as BTST spike scoring)
-    day_range = stock.day_high - stock.day_low
-    if day_range > 0:
-        close_pos = (stock.current_price - stock.day_low) / day_range
-        if close_pos < 0.5:
-            spike_score = int(spike_score * 0.5)
-
-    # --- Accumulation score (5-day lookback for swing) ---
-    accum_score = calculate_volume_accumulation_score(df, "medium")  # 0-10 pts
+    # Accumulation score zeroed — confirmed loss predictor (v26-v28: wins 6.4 vs losses 7.1-7.3, 3 consecutive runs)
+    accum_score = 0
 
     # --- Delivery score (rescaled to swing max) ---
     delivery_available = delivery_pct is not None
@@ -131,7 +113,7 @@ def calculate_swing_momentum_score(
     indicators_data: pd.Series,
     df: pd.DataFrame = None,
     rs_value: Optional[float] = None,
-    consolidation_breakout: bool = False,
+    consolidation_breakout: int = 0,
     regime: str = "unknown",
 ) -> SwingMomentumBreakdown:
     """Momentum score for swing mode (momentum continuation thesis).
@@ -147,19 +129,21 @@ def calculate_swing_momentum_score(
     current_price  = stock.current_price
 
     # --- 60d high proximity: PRIMARY signal for breakout thesis ---
-    # Stock at/near 60d high = breakout candidate; far below = no catalyst
+    # Stock at/near 60d high = breakout candidate; far below = no catalyst.
+    # atr_pts removed (1d move inverted in sim: big up day → loss predictor).
+    # Weight redistributed here: 0.40→0.65, 0.28→0.45, 0.10→0.15, -0.10→-0.15.
     if df is not None and len(df) >= 60:
         high_60d = float(df['High'].rolling(60).max().iloc[-1])
         if high_60d > 0:
             pct_from_high = (current_price - high_60d) / high_60d * 100
             if pct_from_high >= -1.0:
-                high60_pts = int(config.SWING_MOMENTUM_WEIGHT * 0.40)   # at/above 60d high
+                high60_pts = int(config.SWING_MOMENTUM_WEIGHT * 0.65)   # at/above 60d high
             elif pct_from_high >= -3.0:
-                high60_pts = int(config.SWING_MOMENTUM_WEIGHT * 0.28)   # approaching
+                high60_pts = int(config.SWING_MOMENTUM_WEIGHT * 0.45)   # approaching
             elif pct_from_high >= -7.0:
-                high60_pts = int(config.SWING_MOMENTUM_WEIGHT * 0.10)   # in range
+                high60_pts = int(config.SWING_MOMENTUM_WEIGHT * 0.15)   # in range
             elif pct_from_high < -15.0:
-                high60_pts = -int(config.SWING_MOMENTUM_WEIGHT * 0.10)  # too far — no catalyst
+                high60_pts = -int(config.SWING_MOMENTUM_WEIGHT * 0.15)  # too far — no catalyst
         score += high60_pts
 
     # --- 5-day trend: momentum must be behind the entry ---
@@ -180,39 +164,12 @@ def calculate_swing_momentum_score(
             trend5d_pts = -int(config.SWING_MOMENTUM_WEIGHT * 0.25)  # downtrend — wrong direction
         score += trend5d_pts
 
-    # --- 1-day ATR-normalized move: strong move = good for breakout ---
-    # For breakout thesis, >1.5× ATR is a STRONG signal (not overextended).
-    _atr_val = indicators_data.get('ATR')
-    atr_val  = None if (_atr_val is None or pd.isna(_atr_val)) else float(_atr_val)
+    # atr_pts zeroed: 1d move was loss predictor in sim (big up day → chasing → pullback).
+    # Weight moved to high60_pts above. Field kept for display/correlation tracking.
 
-    if atr_val and current_price and current_price > 0:
-        atr_pct    = (atr_val / current_price) * 100
-        move_ratio = change_percent / atr_pct if atr_pct > 0 else 0
-        if move_ratio > 1.5:
-            atr_pts = int(config.SWING_MOMENTUM_WEIGHT * 0.25)   # strong breakout move
-        elif move_ratio >= 0.5:
-            atr_pts = int(config.SWING_MOMENTUM_WEIGHT * 0.15)   # healthy move
-        elif move_ratio >= 0.0:
-            atr_pts = int(config.SWING_MOMENTUM_WEIGHT * 0.05)   # flat — weak
-        elif move_ratio >= -0.5:
-            atr_pts = -int(config.SWING_MOMENTUM_WEIGHT * 0.08)  # small red
-        else:
-            atr_pts = -int(config.SWING_MOMENTUM_WEIGHT * 0.15)  # significant red day
-    else:
-        if change_percent > 2.0:
-            atr_pts = int(config.SWING_MOMENTUM_WEIGHT * 0.25)
-        elif change_percent >= 0.5:
-            atr_pts = int(config.SWING_MOMENTUM_WEIGHT * 0.15)
-        elif change_percent < -1.0:
-            atr_pts = -int(config.SWING_MOMENTUM_WEIGHT * 0.15)
-    score += atr_pts
-
-    # Consolidation breakout bonus — computed once by caller, passed in
-    # Gate: CB only fires when NOT already at 60d high (same event, double-count otherwise)
-    at_60d_high = high60_pts > 0
-    if consolidation_breakout and not at_60d_high:
-        cb_pts = config.CONSOLIDATION_BREAKOUT_BONUS
-        score += cb_pts
+    # CB bonus removed for swing: momentum continuation universe has expanding ATR by
+    # definition (near 60d high, strong 5d trend) — compression check never fires.
+    # cb_pts stays 0; field kept in SwingMomentumBreakdown for display consistency.
 
     # RSI slope bonus: rising RSI in sideways/bear = genuine stock-level momentum
     if regime in ("sideways", "bear"):
@@ -248,16 +205,16 @@ def calculate_swing_technical_score(
     """Technical score for swing mode (momentum continuation thesis).
 
     Primary signals:
-    1. RSI 55-70 — stock already trending, not deep pullback
+    1. RSI 50+ neutral; <50 penalty (data shows RSI doesn't discriminate wins — only gate out downtrends)
     2. SMA50 rising + price well above it — medium-term uptrend confirmed
     3. SMA200 slope positive — structural bull trend
     4. MACD histogram positive + rising — momentum confirming
 
     ADX < 20 gates the whole score (no trend = no breakout setup).
-    Returns SwingTechnicalBreakdown(total, rsi_pts, macd_pts, ema_pts, bb50_pts).
+    Returns SwingTechnicalBreakdown(total, rsi_pts, macd_pts, sma50_pos_pts, sma50_slope_pts, sma200_pts, range_pos_pct).
     """
     score = 0
-    rsi_pts = macd_pts = ema_pts = bb50_pts = 0
+    rsi_pts = macd_pts = sma50_pos_pts = sma50_slope_pts = sma200_pts = range_pos_pct = 0
     current_price = float(indicators_data['Close'])
 
     # --- RSI: 55-70 = trending zone ideal for momentum continuation ---
@@ -266,60 +223,43 @@ def calculate_swing_technical_score(
     rsi = None if (_rsi_raw is None or pd.isna(_rsi_raw)) else float(_rsi_raw)
 
     if rsi is not None:
-        if 55 <= rsi <= 65:
-            rsi_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.45)   # ideal trending zone
-        elif 65 < rsi <= 75:
-            rsi_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.25)   # extended but trending
-        elif 50 <= rsi < 55:
-            rsi_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.15)   # just entering trend
+        if 50 <= rsi <= 75:
+            rsi_pts = 0                                            # trending zone — neutral
         elif rsi > 75:
-            rsi_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.15)  # overbought — risk of reversal
+            rsi_pts = 0                                            # hot but valid — neutral
         elif 40 <= rsi < 50:
             rsi_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.15)  # not trending — wrong setup
         elif rsi < 40:
             rsi_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.25)  # downtrend — hard pass
         score += rsi_pts
 
-    # --- MACD histogram: positive + rising confirms momentum ---
+    # --- MACD histogram: only gate out deteriorating momentum ---
+    # Positive MACD removed (sim: high MACD = chasing, consistent loss predictor across v21-v23).
+    # Only keep the deteriorating penalty — falling histogram below zero = wrong direction.
     _macd_raw     = indicators_data.get('MACD')
     _macd_sig_raw = indicators_data.get('MACD_Signal')
     macd          = None if (_macd_raw is None or pd.isna(_macd_raw)) else float(_macd_raw)
     macd_sig      = None if (_macd_sig_raw is None or pd.isna(_macd_sig_raw)) else float(_macd_sig_raw)
 
     if macd is not None and macd_sig is not None:
-        histogram_positive = macd > macd_sig
-        hist_rising_3 = hist_rising_2 = hist_falling = False
+        hist_falling = False
         if df is not None and 'MACD_Hist' in df.columns:
             _hist = df['MACD_Hist'].dropna()
             if len(_hist) >= 3:
                 h0, h1, h2 = float(_hist.iloc[-1]), float(_hist.iloc[-2]), float(_hist.iloc[-3])
-                hist_rising_3 = h0 > h1 > h2
-                hist_rising_2 = h0 > h1
-                hist_falling  = h0 < h1 < h2 and h0 < 0
-
-        if histogram_positive:
-            if hist_rising_3:
-                macd_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.30)   # positive and accelerating
-            elif hist_rising_2:
-                macd_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.25)
-            else:
-                macd_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.18)   # positive but flat
-        else:
-            if hist_rising_3:
-                macd_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.08)   # negative but improving
-            elif hist_falling:
-                macd_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.15)  # deteriorating
+                hist_falling = h0 < h1 < h2 and h0 < 0
+        if hist_falling:
+            macd_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.15)  # deteriorating — wrong direction
         score += macd_pts
 
-    # --- SMA50 rising + price well above it (momentum continuation requires uptrend) ---
-    # Price must be meaningfully above SMA50 (>2%), and SMA50 itself must be rising.
+    # --- SMA50: split into position (how far above/below) + slope (is SMA50 rising?) ---
+    # Both scored independently so sim correlation can tell us which signal drives wins.
     _s50 = indicators_data.get('SMA_50')
     sma_50 = None if (_s50 is None or pd.isna(_s50)) else float(_s50)
 
     if sma_50 is not None and sma_50 > 0:
         pct_above_sma50 = (current_price - sma_50) / sma_50 * 100
 
-        # Check SMA50 slope (rising = uptrend intact)
         sma50_rising = False
         if df is not None and len(df) >= 61:
             sma50_series = df['Close'].rolling(50).mean()
@@ -327,17 +267,15 @@ def calculate_swing_technical_score(
             if not pd.isna(_s50_10ago):
                 sma50_rising = sma_50 > float(_s50_10ago)
 
-        if pct_above_sma50 > 5.0 and sma50_rising:
-            ema_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.35)   # strong uptrend — ideal
-        elif pct_above_sma50 > 2.0 and sma50_rising:
-            ema_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.22)   # uptrend confirmed
-        elif pct_above_sma50 > 0 and sma50_rising:
-            ema_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.10)   # above but marginal
-        elif pct_above_sma50 > 0 and not sma50_rising:
-            ema_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.05)   # above but SMA50 flat/falling
-        else:
-            ema_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.25)  # below SMA50 — broken trend
-        score += ema_pts
+        # Position: only gate below SMA50 (sim v23: positive tiers neutral, only penalty informative)
+        if pct_above_sma50 <= 0:
+            sma50_pos_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.25)   # -10 — below = broken trend
+
+        # Slope: is SMA50 itself rising? (strongest technical signal — weight doubled from v23)
+        if sma50_rising and pct_above_sma50 > 0:
+            sma50_slope_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.35)  # 14 — trend strengthening
+
+        score += sma50_pos_pts + sma50_slope_pts
 
     # --- SMA200 slope: structural bull trend gate ---
     # Rising SMA200 = long-term bull; flat = neutral; falling = structural bear
@@ -350,33 +288,44 @@ def calculate_swing_technical_score(
             if sma200_20ago is not None and not pd.isna(sma200_20ago):
                 slope_pct = (sma200_now_f - float(sma200_20ago)) / float(sma200_20ago) * 100
                 if slope_pct > 1.0:
-                    bb50_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.20)   # strong structural bull
+                    sma200_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.30)   # strong structural bull
                 elif slope_pct > 0.2:
-                    bb50_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.12)   # gentle upslope
+                    sma200_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.18)   # gentle upslope
                 elif slope_pct > -0.2:
-                    bb50_pts = 0                                             # flat — neutral
+                    sma200_pts = 0                                             # flat — neutral
                 elif slope_pct > -1.0:
-                    bb50_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.10)  # declining
+                    sma200_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.10)  # declining
                 else:
-                    bb50_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.20)  # structural bear
+                    sma200_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.20)  # structural bear
             elif current_price > sma200_now_f:
-                bb50_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.10)       # above SMA200, no slope data
+                sma200_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.10)       # above SMA200, no slope data
             else:
-                bb50_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.15)      # below SMA200
-            score += bb50_pts
+                sma200_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.15)      # below SMA200
+            score += sma200_pts
+
+    # --- Range position: where in S/R band is price? ---
+    # Activated v24: wins avg 92.8 vs losses 86.7 (1y) and 86.1 vs 80.5 (2y) — consistent signal.
+    # Breakout thesis: near resistance = approaching breakout zone = good.
+    if pd.notna(support) and pd.notna(resistance) and resistance > support:
+        raw_pos = (current_price - support) / (resistance - support)
+        range_pos_pct = int(max(0, min(100, raw_pos * 100)))
+        if range_pos_pct >= 80:
+            score += int(config.SWING_TECHNICAL_WEIGHT * 0.20)   # 8 pts — in breakout zone
+        elif range_pos_pct >= 60:
+            score += int(config.SWING_TECHNICAL_WEIGHT * 0.10)   # 4 pts — approaching
 
     # --- ADX gate: no trend = no breakout setup ---
     _adx_raw = indicators_data.get('ADX')
     adx = None if (_adx_raw is None or pd.isna(_adx_raw)) else float(_adx_raw)
     if adx is not None:
         if adx < 20:
-            return SwingTechnicalBreakdown(0, rsi_pts, macd_pts, ema_pts, bb50_pts)
+            return SwingTechnicalBreakdown(0, rsi_pts, macd_pts, sma50_pos_pts, sma50_slope_pts, sma200_pts, range_pos_pct)
         if df is not None and "ADX" in df.columns and len(df) >= 6:
             adx_5ago = float(df["ADX"].iloc[-6])
             if adx_5ago < 20 and (adx - adx_5ago) > 2:
-                # ADX just crossed 20 — trend freshly confirmed, breakout entry sweet spot
+                # ADX just crossed 20 — trend freshly confirmed; bonus goes to slope (trend direction signal)
                 score += 3
-                ema_pts += 3
+                sma50_slope_pts += 3
 
     # --- ADX slope: trend exhaustion penalty ---
     # Falling ADX from strong peak = distribution phase risk on 7-15d hold
@@ -388,18 +337,19 @@ def calculate_swing_technical_score(
                 score -= 3
 
     total = max(0, min(score, config.SWING_TECHNICAL_WEIGHT))
-    return SwingTechnicalBreakdown(total, rsi_pts, macd_pts, ema_pts, bb50_pts)
+    return SwingTechnicalBreakdown(total, rsi_pts, macd_pts, sma50_pos_pts, sma50_slope_pts, sma200_pts, range_pos_pct)
 
 
 # ---------------------------------------------------------------------------
 # Pattern scoring  (max = SWING_PATTERN_WEIGHT = 15)
 # ---------------------------------------------------------------------------
 
-def _detect_swing_candlestick(df: pd.DataFrame) -> Tuple[int, Optional[str]]:
+def _detect_swing_candlestick(df: pd.DataFrame, sma50: Optional[float] = None) -> Tuple[int, Optional[str]]:
     """Detect swing-specific candlestick patterns.
 
     Inside bar and ascending flag are the highest-value swing setups.
     Also detects bullish engulfing and hammer (same as BTST but with swing context).
+    sma50: pass current SMA50 to distinguish hammer from hanging man (same shape, opposite context).
     """
     if df is None or len(df) < 3:
         return 0, None
@@ -422,13 +372,20 @@ def _detect_swing_candlestick(df: pd.DataFrame) -> Tuple[int, Optional[str]]:
     if h0 <= h1 and l0 >= l1 and range0 > 0 and cl0 > (h0 + l0) / 2:
         candidates.append((3, "Inside bar"))
 
-    # Bullish engulfing
-    if cl1 < o1 and cl0 > o0 and o0 <= cl1 and cl0 >= o1:
+    # Bullish engulfing — gap-up variant included (common in Indian markets: FII overnight activity)
+    if cl1 < o1 and cl0 > o0 and cl0 >= o1:
         candidates.append((3, "Bullish engulfing"))
 
-    # Hammer (rejection of lower prices)
-    if range0 > 0 and lower_wick0 / range0 > 0.6 and body0 / range0 < 0.3 and cl0 >= o0:
-        candidates.append((2, "Hammer"))
+    # Hammer (rejection of lower prices) — bearish close allowed; wick is the signal
+    # Context filter: same shape after uptrend = hanging man (distribution), not rejection.
+    # Uptrend = price above SMA50 OR 5d price appreciation; hanging man handled as hard gate in screener.
+    if range0 > 0 and lower_wick0 / range0 > 0.6 and body0 / range0 < 0.3:
+        in_uptrend = (
+            (sma50 is not None and cl0 > sma50)
+            or (len(df) >= 6 and cl0 > float(df.iloc[-6]['Close']))
+        )
+        if not in_uptrend:
+            candidates.append((2, "Hammer"))
 
     # Ascending flag detection moved to screener.py (detect_ascending_flag) —
     # multi-bar structural pattern needs full df + regime context, not candlestick scope.
@@ -438,6 +395,65 @@ def _detect_swing_candlestick(df: pd.DataFrame) -> Tuple[int, Optional[str]]:
 
     candidates.sort(key=lambda x: x[0], reverse=True)
     return candidates[0]
+
+
+def detect_swing_distribution_pattern(
+    df: pd.DataFrame,
+    current_price: float,
+    resistance: float,
+) -> tuple[bool, Optional[str]]:
+    """Detect distribution patterns that warrant force-HOLD in swing mode.
+
+    Three patterns: hanging man at resistance, doji at resistance, evening star.
+    All require prior uptrend (3 rising closes). Returns (True, name) if gate fires.
+    """
+    if df is None or len(df) < 4:
+        return False, None
+
+    c0 = df.iloc[-1]
+    c1 = df.iloc[-2]
+    c2 = df.iloc[-3]
+    c3 = df.iloc[-4]
+
+    o0, h0, l0, cl0 = float(c0['Open']), float(c0['High']), float(c0['Low']), float(c0['Close'])
+    o1, cl1 = float(c1['Open']), float(c1['Close'])
+    o2, cl2 = float(c2['Open']), float(c2['Close'])
+    cl3 = float(c3['Close'])
+
+    range0 = h0 - l0
+    body0 = abs(cl0 - o0)
+    lower_wick0 = min(o0, cl0) - l0
+
+    prior_uptrend = cl1 > cl2 > cl3
+    near_resistance = (
+        resistance > 0
+        and current_price > 0
+        and abs(resistance - current_price) / resistance < 0.03
+    )
+
+    if not prior_uptrend:
+        return False, None
+
+    # Hanging man at resistance — hammer shape but in uptrend = institutional selling into demand
+    if near_resistance and range0 > 0 and lower_wick0 / range0 > 0.6 and body0 / range0 < 0.3:
+        return True, "Hanging man at resistance"
+
+    # Doji at resistance — indecision at supply zone after run-up = distribution
+    if near_resistance and range0 > 0 and body0 / range0 < 0.1:
+        return True, "Doji at resistance"
+
+    # Evening star — 3-candle top reversal: bullish → small indecision → bearish into first candle body
+    c2_bullish = cl2 > o2
+    c2_body = abs(cl2 - o2)
+    c1_body = abs(cl1 - o1)
+    c0_bearish = cl0 < o0
+    c1_small = c2_body > 0 and c1_body < 0.3 * c2_body
+    c0_closes_into_c2 = cl0 < (o2 + cl2) / 2
+
+    if near_resistance and c2_bullish and c1_small and c0_bearish and c0_closes_into_c2:
+        return True, "Evening star"
+
+    return False, None
 
 
 def calculate_swing_pattern_score(
@@ -491,7 +507,7 @@ def calculate_swing_pattern_score(
         trend_score += 2
 
     # --- Candlestick bonus (up to 3 pts) ---
-    candle_bonus, detected_pattern = _detect_swing_candlestick(df)
+    candle_bonus, detected_pattern = _detect_swing_candlestick(df, sma50=sma_50)
 
     # --- Bearish reversal penalty ---
     bearish_pts, bearish_name = _detect_bearish_pattern(

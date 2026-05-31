@@ -1,4 +1,4 @@
-"""Signal-related data models - BTSTSignal, SignalRecord, BacktestSignal, BacktestRun."""
+"""Signal-related data models - BTSTSignal, SignalRecord."""
 
 from datetime import date, datetime
 from typing import Dict, List, Optional
@@ -168,65 +168,3 @@ class SignalRecord(BaseModel):
                 self.outcome = "loss"
             else:
                 self.outcome = "breakeven"
-
-
-class BacktestSignal(BaseModel):
-    """Backtest signal record for historical analysis."""
-
-    id: str = Field(..., description="UUID")
-    run_id: str = Field(..., description="Reference to backtest run")
-    symbol: str = Field(..., description="Stock symbol")
-    signal_date: date = Field(..., description="Date signal was generated")
-    holding_days: int = Field(..., description="Expected holding period")
-    confidence_score: int = Field(..., description="Overall confidence (0-100)")
-    volume_score: int = Field(..., description="Volume component score")
-    technical_score: int = Field(..., description="Technical component score")
-    momentum_score: int = Field(..., description="Momentum component score")
-    pattern_score: int = Field(..., description="Pattern component score")
-    market_regime: str = Field(..., description="Market regime at signal time")
-    market_cap_category: str = Field(..., description="large_cap, mid_cap, or small_cap")
-    entry_price: float = Field(..., description="Entry price")
-    target_price: float = Field(..., description="Target price")
-    stop_loss: float = Field(..., description="Stop loss price")
-    exit_price: Optional[float] = Field(None, description="Actual exit price")
-    exit_date: Optional[date] = Field(None, description="Actual exit date")
-    actual_return_pct: Optional[float] = Field(None, description="Actual return percentage")
-    outcome: Optional[str] = Field(None, description="win, loss, or expired")
-    days_to_exit: Optional[int] = Field(None, description="Days taken to exit")
-    adx_at_signal: Optional[float] = Field(None, description="ADX at signal time (14-period)")
-    atr_pct_at_signal: Optional[float] = Field(None, description="ATR as % of entry price at signal time")
-
-    def __str__(self) -> str:
-        return f"{self.symbol}: {self.outcome} ({self.actual_return_pct:+.2f}%)"
-
-
-class BacktestRun(BaseModel):
-    """Backtest run record."""
-
-    id: str = Field(..., description="UUID")
-    run_date: datetime = Field(..., description="When backtest was run")
-    index_name: str = Field(..., description="Index that was backtested")
-    period: str = Field(..., description="Historical period used")
-    holding_days: str = Field(..., description="Comma-separated holding periods, e.g. '1,3,5'")
-    min_confidence: int = Field(..., description="Minimum confidence threshold used")
-    total_signals: int = Field(default=0, description="Total signals generated")
-    win_rate: float = Field(default=0.0, description="Percentage of winning trades")
-    avg_return_pct: Optional[float] = Field(default=None, description="Average return across all trades")
-    avg_loss_pct: Optional[float] = Field(default=None, description="Average loss on losing trades")
-    risk_reward_ratio: Optional[float] = Field(default=None, description="Risk/Reward ratio")
-    best_holding_days: Optional[int] = Field(None, description="Optimal holding period found")
-    notes: Optional[str] = Field(None, description="Additional notes")
-
-    # Variable exit timing stats
-    avg_days_to_exit_wins: float = Field(default=0.0, description="Average days to exit for wins")
-    avg_days_to_exit_losses: float = Field(default=0.0, description="Average days to exit for losses")
-    early_exits: int = Field(default=0, description="Count of exits within < 10 days")
-    full_runs: int = Field(default=0, description="Count of exits >= 25 days (near max hold)")
-
-    # Benchmark comparison
-    nifty_return_pct: Optional[float] = Field(default=None, description="Nifty % return over backtest period")
-    alpha_pct: Optional[float] = Field(default=None, description="Mean trade return minus Nifty equivalent hold (per-trade excess return)")
-    sharpe_ratio: Optional[float] = Field(default=None, description="Annualized Sharpe ratio of trade returns")
-
-    def __str__(self) -> str:
-        return f"Backtest {self.id[:8]}: {self.index_name} ({self.period}) - Win Rate: {self.win_rate:.1f}%"
