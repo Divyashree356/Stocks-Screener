@@ -959,6 +959,7 @@ class PaperTrader:
             "mode": pos.mode,
             "long_patterns": pos.long_patterns,
             "source": "simulation",
+            "scoring_version": config.SCORING_VERSION,
             "status": exit_reason,
             "exit_price": exit_price,
             "exit_date": exit_date.isoformat(),
@@ -1460,8 +1461,9 @@ class PaperTrader:
                             id, symbol, signal_date, entry_price, target_price, stop_loss,
                             holding_days, confidence_score, component_scores,
                             delivery_percent, delivery_available, market_regime, mode, long_patterns, source,
-                            status, exit_price, exit_date, actual_return_pct, outcome, resolution_date
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            status, exit_price, exit_date, actual_return_pct, outcome, resolution_date,
+                            scoring_version
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """, (
                         t["id"], t["symbol"], t["signal_date"],
                         t["entry_price"], t["target_price"], t["stop_loss"],
@@ -1469,6 +1471,7 @@ class PaperTrader:
                         t["delivery_percent"], t["delivery_available"], t["market_regime"],
                         t["mode"], t["long_patterns"], t["source"], t["status"], t["exit_price"], t["exit_date"],
                         t["actual_return_pct"], t["outcome"], t["resolution_date"],
+                        t.get("scoring_version"),
                     ))
         finally:
             conn.close()

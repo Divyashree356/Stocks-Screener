@@ -114,6 +114,7 @@ External APIs — yfinance, NSE, nsemine
 - `earnings_fetcher.py`: NSE board meeting dates → yfinance calendar fallback
 - `vix_fetcher.py`: India VIX from NSE (long mode suppression gate)
 - `news_fetcher.py`: News headlines (unused in scoring, for LLM enrichment)
+- `fii_fetcher.py`: FII cash-market net flow. `store_fii_today()` persists daily, `get_fii_signal(lookback_days=5)` returns dict (penalty, consecutive_selling, net_5d). Sustained net selling → confidence penalty. All modes; live-only (sim blind).
 
 ### 2. Core Business Logic (`src/core/`)
 
@@ -133,10 +134,11 @@ External APIs — yfinance, NSE, nsemine
   8. R:R gate: penalty if below mode floor (1.8 btst, 1.5 swing, 2.0 long)
   9. ADX floor (swing): ADX < 20 → force HOLD
   10. VIX gate (swing): VIX > 25 → force HOLD, VIX > 20 → −10 confidence
-  11. Large cap gate (long): tiered — hard floor 65, bull-only zone 65-74 (was 75; DB evidence: 65-69=71.4% WR, 70-74=100% WR — gate at 75 was rejecting good trades)
+  11. Large cap gate (long): force HOLD if confidence < `LONG_MIN_CONFIDENCE_LARGE_CAP` (**75**, per config.py:135). NOTE: a tiered 65/bull-only-zone variant was tried in v16 and **REVERTED** (added bad bear-period large-cap trades). Trust config = 75.
   12. VIX gate (long): VIX > 20 → suppress
-  13. Ascending flag bonus: regime-weighted
-  14. SL floor: never tighter than 1× ATR
+  13. FII gate (all modes): sustained FII net selling streak → confidence penalty + reasoning line (`fii_fetcher.get_fii_signal`, 5d lookback). Live-only — sim has no FII data.
+  14. Ascending flag bonus: regime-weighted
+  15. SL floor: never tighter than 1× ATR
 
 #### `scoring.py` — BTST Mode (Stateless Pure Functions)
 **Weights**: Volume 35%, Momentum 25%, Technical 28%, Pattern 12%
@@ -165,19 +167,20 @@ External APIs — yfinance, NSE, nsemine
 - Bearish pattern detection (doji, shooting star, bearish engulfing)
 
 #### `scoring_swing.py` — Swing Mode (7-15d)
-**Weights**: Technical 40%, Momentum 25%, Volume 20%, Pattern 15%
+**Weights** (config.py:109-112): **Volume 10%, Momentum 35%, Technical 40%, Pattern 15%**
+**NOTE**: In-code comments still say "max=20" (volume) / "max=25" (momentum) — STALE. Weights read from config at runtime (10/35). Trust config.
 
-**Volume scoring (max 20pts)**:
-- **Spike score (0–10pts)**: Volume spike vs 20d avg — >2.5× = full, scaled down. Close-near-high qualifier: bottom half of day's range → spike halved
-- **Accumulation score (0–10pts)**: 5-day up/down volume ratio — compares avg volume on up-days vs down-days
-- **Delivery score (0–10pts)**: Z-score path preferred (>1.5=max, >0.5=60%, >-0.5=30%); backtesting always gets 0
+**Volume scoring (max 10pts — delivery-only)**:
+- **Spike score: ZEROED** (v25 sim — confirmed loss predictor: wins 2.3 vs losses 4.4, ~2× gap). Field kept for display.
+- **Accumulation score: ZEROED** (v26–v28 — confirmed loss predictor across 3 consecutive runs: wins 6.4 vs losses 7.1–7.3). Field kept for display.
+- **Delivery score (0–10pts, SOLE component)**: Z-score path (>1.5=max, >0.5=60%, >-0.5=30%); fixed-threshold fallback. **Live-only — backtesting gets delivery=0, so the entire volume component contributes 0 in sim** (sim swing effectively scores out of 90).
 
-**Momentum scoring (max 25pts)**:
-- **60d high proximity (40% = 10pts)**: PRIMARY signal. At/above 60d high = full, approaching = partial, far below = penalty
-- **5-day trend (35% = ~8pts)**: >4% = full, 2-4% = healthy, 0.5-2% = mild, negative = penalty
-- **ATR-normalized 1d move (25% = ~6pts)**: >1.5× ATR = strong breakout signal, 0.5-1.5× = healthy
+**Momentum scoring (max 35pts)**:
+- **60d high proximity (65% = ~23pts)**: PRIMARY signal. At/above 60d high = 65%, within −3% = 45%, within −7% = 15%, below −15% = −15% penalty. (Weight raised 0.40→0.65 — absorbed weight freed by zeroing ATR.)
+- **5-day trend (35%/25%/12%/−25%)**: >4% = full, >2% = healthy, >0.5% = mild, flat = 0, <−1% = penalty
+- **ATR-normalized 1d move: ZEROED** (was loss predictor — big up day = chasing → pullback). Field kept for correlation tracking.
+- **Consolidation breakout: ZEROED for swing** (momentum universe has expanding ATR by definition — compression check never fires). Field kept for display.
 - **RS vs Nifty**: Lookback 5d, scored +5/+4/+3/+2/-2/-3
-- **Consolidation breakout bonus**: +3 pts (only when NOT already at 60d high — prevents double-counting)
 - **RSI slope bonus**: +3 pts when RSI rising >3.0 in sideways/bear regimes
 
 **Technical scoring (max 40pts)**:
@@ -192,8 +195,9 @@ External APIs — yfinance, NSE, nsemine
 **Pattern scoring (max 15pts)**:
 - **Close position (6pts)**: Top quarter of day's range = full, top half = partial, lower half = 0
 - **Trend alignment (6pts)**: Above SMA50 = +4, above EMA20 = +2, below SMA50 = −3
-- **Candlestick bonus (3pts)**: Inside bar, bullish engulfing, hammer (sorted by strength, best one counts)
+- **Candlestick bonus (3pts)**: Inside bar, bullish engulfing, **hammer** (sorted by strength, best one counts). **Hammer suppressed when stock is in uptrend** — same shape at top = hanging man, no bonus
 - **Bearish reversal penalty**: Doji, shooting star, bearish engulfing at resistance
+- **Distribution pattern hard gates (v32)**: Hanging man at resistance, doji at resistance, evening star at resistance → all force HOLD (live) / reject (sim). Swing only, all regimes. Evening star requires `near_resistance` guard — reduced false positives 40% on midcap universe.
 
 #### `scoring_long.py` — Long Mode (20-30d)
 **Weights**: Technical 30%, Momentum 40%, Volume 20%, Fundamentals 10%  
@@ -344,7 +348,7 @@ External APIs — yfinance, NSE, nsemine
 
 **Weight validation**: Must sum to 100 per mode (raises ValueError at import).
 
-**SCORING_VERSION**: Bump when scoring logic changes (invalidates caches).
+**SCORING_VERSION**: 32 (swing distribution pattern hard gates). Bump when scoring logic changes (invalidates caches).
 
 ---
 
@@ -453,7 +457,9 @@ External APIs — yfinance, NSE, nsemine
 - SMA200 slope raise improved win rate by filtering weaker entries
 - Lowering RSI weight → fewer marginal entries pass floor = quality filter effect
 - **2026-05-28 swing sims**: RSI sub-weight 0.45→0.15 lifted WR 56.8%→66.7%; zeroing RSI positive side (keeping only penalties) lifted to 70.4%. RSI is a level signal that adds noise in Indian markets — only downside (overbought penalty) matters
-- **What didn't work**: ADX floor 20→25 worsened WR; pivot proximity replacement regressed; consolidation breakout recalibration never fires (ATR expansion in momentum universe makes 0.70 threshold unreachable for Indian large caps, min observed ~0.76)
+- **2026-05-31 swing v32**: Bearish distribution hard gates added (hanging man/doji/evening star at resistance). Gate inert on 109-stock universe — WR flat at 57.1% (63 trades). Evening star `near_resistance` guard cut false positives 40% with zero trade count impact.
+- **Universe expansion (midcap150)**: Adding 150 midcaps to 109 large-caps dropped WR 57.1%→52.1%. Midcap-only standalone = 53.1% WR. Verdict: do not expand — midcap volatility not calibrated, crowds better large-cap slots.
+- **What didn't work**: ADX floor 20→25 worsened WR; pivot proximity replacement regressed; consolidation breakout recalibration never fires (ATR expansion in momentum universe makes 0.70 threshold unreachable for Indian large caps, min observed ~0.76); universe expansion (midcap150) degraded WR
 - **Sideways/bear regime**: All 8 losses came from sideways/bear; existing −10 penalty insufficient — needs heavier regime filter
 - **Pattern score saturation**: Non-discriminating at 10-12 pts for both wins/losses — low predictive power
 - **NSE library v2.1.2 broken**: delivery data was 0 in all previous sims; upgrade to v3.0.0 fixed historical delivery
@@ -588,6 +594,7 @@ There are **three separate signal generation paths** in the codebase. Every new 
 13. Swing ADX floor (<20 → force HOLD)
 14. Swing VIX gate (>25 → force HOLD, >20 → −10)
 15. Long large-cap gate (<75 confidence → force HOLD)
+16. FII gate (all modes): sustained FII net selling → confidence penalty (live-only)
 
 **Update rule**: When adding a new gate → add it in `_generate_signal_from_df()` at the appropriate position in the sequence above.
 
@@ -617,6 +624,7 @@ There are **three separate signal generation paths** in the codebase. Every new 
 - ❌ Ascending flag bonus
 - ❌ Weak fundamentals penalty (btst/swing)
 - ❌ Long VIX pre-gate
+- ❌ FII gate (no FII data in sim)
 - ❌ R:R is hard reject (not proportional penalty)
 - ❌ Gate ordering differs: ADX/VIX applied **before** signal_type (live applies **after**)
 
@@ -642,8 +650,8 @@ When adding a scoring gate or adjustment:
 Reproduces `_best_tier_signal()` flow for swing mode (7–15 d).
 
 **1. Base Scoring (max 100)**
-- **Volume (20 pts)** — spike vs 20d avg (0–10), accumulation up/down ratio (0–10), delivery z-score (0–10, live only)
-- **Momentum (25 pts)** — 60d high proximity PRIMARY (10 pts), 5d trend (~8 pts), ATR-normalized 1d move (~6 pts), RS vs Nifty (±5), consolidation breakout (+3), RSI slope bonus (+3 in sideways/bear)
+- **Volume (10 pts)** — delivery z-score ONLY (live-only; spike + accumulation both zeroed as confirmed loss predictors). Sim = 0.
+- **Momentum (35 pts)** — 60d high proximity PRIMARY (~23 pts), 5d trend (~12 pts), RS vs Nifty (±5), RSI slope bonus (+3 in sideways/bear). ATR 1d move + consolidation breakout both zeroed.
 - **Technical (40 pts)** — RSI trending zone (18 pts), MACD histogram (12 pts), SMA50 alignment (14 pts), SMA200 slope (8 pts). ADX < 20 gates whole technical score to 0. ADX cross-20 bonus (+3), ADX exhaustion penalty (−3)
 - **Pattern (15 pts)** — close position in range (6 pts), trend alignment (6 pts), candlestick bonus (3 pts), bearish reversal penalty
 
@@ -657,7 +665,9 @@ Reproduces `_best_tier_signal()` flow for swing mode (7–15 d).
 7. Weak fundamentals (score ≤ 1/5): −10
 8. R:R gate: penalty if below 1.5 floor
 9. RS gate: must outperform Nifty for BUY in sideways/bear (_determine_signal_type)
-10. VIX gate: VIX > 25 → force HOLD, VIX > 20 → −10 confidence
-11. ADX floor: ADX < 20 → force HOLD
+10. Distribution pattern gate (swing): Hanging man / doji / evening star at resistance → force HOLD
+11. VIX gate: VIX > 25 → force HOLD, VIX > 20 → −10 confidence
+12. ADX floor: ADX < 20 → force HOLD
+13. FII gate: sustained FII net selling streak → confidence penalty (live-only; sim blind)
 
 ---

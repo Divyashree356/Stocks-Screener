@@ -1,0 +1,96 @@
+# ROADMAP — BTST Screener (Swing-Only Focus)
+
+**Scope**: Swing mode only (7–15d). BTST and Long modes are out of scope — not actively developed.
+
+**Core thesis**: Stop tuning against a broken sim. Fix the measuring instrument first, then tune the wins we already found, then build features. Order matters: `fix sim → tune → features`.
+
+**Why fix-first**: CLAUDE.md history is full of "sim showed +5pp → reverted in 2y sim." That whipsaw is overfitting surfacing. Every scoring decision is validated against the sim — if the sim lies, every decision inherits the lie.
+
+---
+
+## Phase 1 — Fix the Measuring Instrument (do first)
+
+> Until these are done, do NOT touch scoring. Tuning against a broken sim is a treadmill.
+> Expect the WR number to possibly DROP after this — today's sim is optimistic (passes trades live would reject). That's the lie surfacing, not a regression.
+
+- [ ] **1. Paper trader gate alignment**
+  - Add missing gates to `paper_trader._try_open_tier()`: earnings filter, ascending flag bonus, weak fundamentals penalty, **FII gate** (live screener has it via `fii_fetcher`; sim is blind — confirmed no `fii` ref in paper_trader).
+  - Goal: sim path == live path. Mirror exact gate ordering from `screener._generate_signal_from_df()`.
+  - Ref: CLAUDE.md "Signal Pipelines" → Pipeline 2 missing gates list.
+
+- [ ] **2. Walk-forward split**
+  - Tune on one period (e.g. 2024), validate untouched on later period (e.g. 2025).
+  - Kills in-sample overfitting. Tells us which past "wins" were real.
+
+- [ ] **3. Delivery in sim** (CORE — not optional)
+  - Backfill NSE bhavcopy so sim scores delivery z-score like live.
+  - **Why core for swing**: swing volume is delivery-ONLY (spike+accum zeroed). Sim delivery=0 → sim swing has ZERO volume signal, scores out of 90 not 100. Every swing backtest is missing 10% of the score. Can't trust sim for swing tuning until this is fixed.
+
+- [ ] **3b. Survivorship bias fix** (from TODO)
+  - Backtest runs on current index constituents; dropped stocks excluded → inflates absolute WR ~5–10pp.
+  - Same theme as Phase 1: sim is optimistic vs reality. Low priority until absolute P&L accuracy matters, but it belongs here, not in tuning.
+
+## Phase 2 — Tune What We Have (on honest sim)
+
+- [ ] **4. RSI zeroing**
+  - Kill RSI positive side, keep overbought/downtrend penalties only.
+  - Evidence: 2026-05-28 notes — zeroing positive side lifted WR 56.8% → 70.4%.
+  - Validate walk-forward this time.
+
+- [ ] **5. Regime hardening**
+  - All 8 losses came from sideways/bear; current −10/−25 penalty insufficient.
+  - Test levers via sim: hard block BUY in bear (WATCH only) / raise sideways threshold +10 / both.
+  - Sub-item (from TODO): **regime ADX gradient** — ADX=24=sideways, ADX=26=bull, no gradient. Binary threshold may be too coarse. Validate with 30+ outcomes.
+
+- [ ] **6. Volume floor gate**
+  - Volume is strongest positive predictor. Add min volume score → reject or force WATCH.
+  - Find threshold via sim.
+
+- [ ] **6b. Outcome weight retuning** (from TODO, blocked on data)
+  - Use component correlation to rebalance swing weights (Tech 40 / Mom 25 / Vol 20 / Pattern 15) after 20–30 logged trades.
+  - Blocked: needs logged outcome data first.
+
+- [ ] **6c. Ascending flag threshold validation** (from TODO, blocked on data)
+  - `flag_range < pole * 0.35` is intuition, not researched. After 30–50 logged flag trades, check threshold vs WR.
+  - Consider ATR-relative threshold for volatile names. Blocked on outcome pipeline.
+
+## Phase 3 — Features (after scoring stable)
+
+- [ ] **7. Daily automation + alerts** (absorbs TODO "Alerts/notifications")
+  - Cron EOD scan, save results, push notification on SL hit / target reached / new signal.
+  - Telegram bot the concrete channel (~4h work per TODO).
+  - Today: manual `btst scan` + `btst positions` babysitting.
+
+- [ ] **7b. Re-entry cooldown** (from TODO — build with automation)
+  - SL-hit symbol shouldn't reappear as BUY next day. Add cooldown in live scan.
+  - Natural pairing with #7 (both touch the daily scan loop).
+
+- [ ] **8. F&O expiry gate**
+  - Swing holds 7–15d, span weekly Thursday expiry → IV spike + forced unwinding.
+  - Penalize entries 2–3d before expiry. India-specific, currently unmodeled.
+
+## Cleanup (anytime, low priority)
+
+- [ ] **9. `market_cap_category` bug**
+  - `get_dynamic_target()` takes the param but screener/paper_trader/position_tracker omit it.
+  - All stocks default to large-cap target caps → mid-caps get wrong (tighter) targets.
+
+- [ ] **10. Dead code removal**
+  - `scan_persistence.py` (signal persistence gate removed), shadowed `outcomes.py`.
+
+---
+
+## Parked (out of swing scope)
+
+- **Position graduation (short → long)** (from TODO) — positions held >30d get `graduated` status: widen SL 7–10%, raise target 20–30%, run long-mode recovery analysis. Long-mode adjacent; out of swing-only scope. Revisit only if you actually hold positions that long.
+
+## Done / stale (from old TODO.md — verified 2026-05-31)
+
+- ✅ MultiIndex guard restored in `paper_trader._fetch_data` (guard present at `paper_trader.py:1198`).
+- ✅ `fii_fetcher.py` now tracked + imported by screener. (Its sim-side mirror is folded into Phase 1 #1.)
+- ⚠️ TODO referenced automated `btst accuracy` — command deleted, now `btst report`. Wording stale.
+
+---
+
+*Each item gets an individual detailed plan when picked up. This file tracks order + rationale only.*
+*TODO.md content merged here 2026-05-31; TODO.md can be deleted once confirmed.*

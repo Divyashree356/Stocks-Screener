@@ -130,6 +130,8 @@ class DatabaseManager:
             cursor.execute("ALTER TABLE signal_records ADD COLUMN long_patterns TEXT DEFAULT ''")
         if "fundamentals_score" not in existing_cols:
             cursor.execute("ALTER TABLE signal_records ADD COLUMN fundamentals_score INTEGER")
+        if "scoring_version" not in existing_cols:
+            cursor.execute("ALTER TABLE signal_records ADD COLUMN scoring_version INTEGER")
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_signals_symbol ON signal_records(symbol)
         """)

@@ -170,12 +170,19 @@ def _compute_correlation(rows: list) -> dict:
     show_default=True,
     help="Filter by signal mode",
 )
-def report(source: str, mode: str) -> None:
+@click.option(
+    "--scoring-version", "-v",
+    default=None,
+    type=int,
+    help="Filter sim trades by scoring version (e.g. --scoring-version 32)",
+)
+def report(source: str, mode: str, scoring_version: int) -> None:
     """Performance report — summary, breakdowns, trade log, component correlation.
 
     Examples:
       btst report
       btst report --source sim --mode swing
+      btst report --source sim --scoring-version 32
       btst report --source live
     """
     utils.print_banner()
@@ -198,10 +205,15 @@ def report(source: str, mode: str) -> None:
         conn = get_db()
         try:
             mode_clause = "AND mode = ?" if mode != "all" else ""
-            params: list = ["simulation"] + ([mode] if mode != "all" else [])
+            ver_clause = "AND scoring_version = ?" if scoring_version is not None else ""
+            params: list = ["simulation"]
+            if mode != "all":
+                params.append(mode)
+            if scoring_version is not None:
+                params.append(scoring_version)
             rows = conn.execute(
                 f"SELECT * FROM signal_records "
-                f"WHERE source = ? AND status != 'pending' {mode_clause}",
+                f"WHERE source = ? AND status != 'pending' {mode_clause} {ver_clause}",
                 params,
             ).fetchall()
             for row in rows:
@@ -233,10 +245,11 @@ def report(source: str, mode: str) -> None:
 
     source_label = {"live": "live", "sim": "simulation", "all": "all sources"}[source]
     mode_label = f" · {mode}" if mode != "all" else ""
+    ver_label = f" · v{scoring_version}" if scoring_version is not None else ""
     sep = "━" * 60
 
     # ── Section 1: Summary ──────────────────────────────────────
-    console.print(f"\n[bold]Report — {source_label}{mode_label}[/bold]")
+    console.print(f"\n[bold]Report — {source_label}{mode_label}{ver_label}[/bold]")
     console.print(f"[dim]{sep}[/dim]")
 
     stats_table = Table(box=box.SIMPLE, show_header=False)
