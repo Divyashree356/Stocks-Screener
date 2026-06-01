@@ -36,7 +36,7 @@ from src.core.scoring import (
 )
 from src.core.models import Stock
 from src.core.scoring_long import long_large_cap_gate
-from src.core.indicators.volatility import detect_consolidation_breakout
+from src.core.indicators.volatility import detect_consolidation_breakout, detect_ascending_flag
 from src.data.delivery_history import get_historical_delivery, get_delivery_zscore_as_of
 from src.data.breadth_history import store_breadth, get_historical_breadth_penalty
 from src.market.sector_strength import SECTOR_INDEX_MAP, INDUSTRY_INDEX_MAP, PENALTY_WEAK_SECTOR, BONUS_STRONG_SECTOR
@@ -123,6 +123,12 @@ class SimulationResult:
 
 class PaperTrader:
     """Replay historical OHLCV to generate simulated trades with component scores."""
+
+    # Ascending-flag confidence bonus by mode + regime (mirrors BTSTScreener)
+    _FLAG_REGIME_BONUS = {
+        "btst":  {"bull": 3, "sideways": 1, "bear": 0, "unknown": 0},
+        "swing": {"bull": 2, "sideways": 1, "bear": 0, "unknown": 0},
+    }
 
     def __init__(
         self,
@@ -638,53 +644,40 @@ class PaperTrader:
         breadth_penalty, _breadth_reason = get_historical_breadth_penalty(day)
         confidence = max(0, confidence - breadth_penalty)
 
-        # Swing ADX floor gate (mirrors screener.py:722 and backtester.py:534)
-        if eff_mode == "swing":
-            if _cached_sig is not None:
-                _adx_val = _adx_val_cached
-            else:
-                _adx_raw = latest.get("ADX")
-                _adx_val = float(_adx_raw) if _adx_raw is not None and not pd.isna(_adx_raw) else None
-            if _adx_val is None or _adx_val < config.SWING_ADX_FLOOR:
-                _reject("swing:reject:adx_below_floor")
-                return None
+        # --- Confidence adjustments applied BEFORE signal_type (mirrors live screener order) ---
+        # Task 1 gate alignment: live applies ascending-flag bonus + R:R penalty before
+        # _determine_signal_type, then ADX/VIX/distribution/sector/large-cap gates AFTER it.
+        # Sim previously applied those gates before signal_type and hard-rejected on R:R.
 
-        # VIX gate for swing (mirrors screener.py) — high fear spikes SL hit rate on 7-15d holds
-        if eff_mode == "swing":
-            _vix = self._get_vix(all_data, day)
-            if _vix is not None:
-                if _vix > config.VIX_HIGH:
-                    _reject("swing:reject:vix_high")
-                    return None
-                elif _vix > config.VIX_LONG_GATE:
-                    confidence -= 10
+        # A1. Ascending flag bonus — regime-weighted (btst/swing; bull=full, sideways=partial, bear=0)
+        if eff_mode in ("btst", "swing"):
+            if eff_mode == "btst":
+                _is_flag, _ = detect_ascending_flag(
+                    completed_df, pole_bars=5, flag_bars=2,
+                    min_pole_pct=6.0, max_retrace_ratio=0.20, vol_ratio=0.70, pole_slides=3,
+                )
+            else:  # swing
+                _is_flag, _ = detect_ascending_flag(
+                    completed_df, pole_bars=10, flag_bars=5,
+                    min_pole_pct=5.0, max_retrace_ratio=0.33, vol_ratio=0.80,
+                )
+            if _is_flag:
+                _flag_bonus = self._FLAG_REGIME_BONUS.get(eff_mode, {}).get(regime, 0)
+                if _flag_bonus > 0:
+                    confidence = min(100, confidence + _flag_bonus)
 
-        # Distribution pattern hard gate for swing (mirrors screener.py)
-        # Evening star / doji at resistance / hanging man at resistance → reject trade
-        if eff_mode == "swing":
-            from src.core.scoring_swing import detect_swing_distribution_pattern
-            _is_dist, _dist_pattern = detect_swing_distribution_pattern(
-                completed_df, current_price, resistance or 0.0
-            )
-            if _is_dist:
-                _pat_key = (_dist_pattern or "unknown").lower().replace(" ", "_")
-                _reject(f"swing:reject:distribution:{_pat_key}")
-                return None
-
-        # Sector momentum gate for swing in sideways — sector index must be above SMA20.
-        # Data shows Consumer Cyclical (32% WR) and Healthcare (29% WR) drag in sideways;
-        # sector-level weakness predicts individual stock failure regardless of setup quality.
-        if eff_mode == "swing" and regime == "sideways":
-            if sector_adj < 0:
-                _reject("swing:reject:sector_weak:sideways")
-                return None
-
-        # Large-cap long confidence gate (mirrors screener.py:737 and backtester.py:501)
-        if eff_mode == "long":
-            _mcap_cat = "large_cap" if (_mktcap is None or _mktcap >= 2e12) else ("mid_cap" if _mktcap >= 20e9 else "small_cap")
-            if long_large_cap_gate(confidence, _mcap_cat):
-                _reject("long:reject:large_cap_low_confidence")
-                return None
+        # A2. R:R penalty — proportional (mirrors live), NOT hard reject. Lets RS/quality
+        # compensate; genuinely bad setups still fall below threshold naturally.
+        _rr = risk.get("risk_reward", 0) or 0
+        _rr_floor = (
+            config.MIN_RISK_REWARD_SWING if eff_mode == "swing"
+            else config.MIN_RISK_REWARD_LONG if eff_mode == "long"
+            else config.MIN_RISK_REWARD
+        )
+        if _rr < _rr_floor:
+            _rr_penalty = min(round((_rr_floor - _rr) * 10), 15)
+            if _rr_penalty > 0:
+                confidence = max(0, confidence - _rr_penalty)
 
         # Signal type gate — mirrors _determine_signal_type (regime + RS gate)
         signal_type = self._signal_type(confidence, regime, eff_mode, tier, delivery_available, rs_value, price_change, self.min_confidence)
@@ -713,22 +706,59 @@ class PaperTrader:
                 )
             return None
 
+        # --- Gates applied AFTER signal_type (mirror live screener order) ---
+        # Live order: earnings(skip — no historical source) → ADX → VIX → FII(skip — no
+        # historical FII data) → distribution → sector-sideways → long large-cap.
+
+        # Swing ADX floor (mirrors screener.py)
+        if eff_mode == "swing":
+            if _cached_sig is not None:
+                _adx_val = _adx_val_cached
+            else:
+                _adx_raw = latest.get("ADX")
+                _adx_val = float(_adx_raw) if _adx_raw is not None and not pd.isna(_adx_raw) else None
+            if _adx_val is None or _adx_val < config.SWING_ADX_FLOOR:
+                _reject("swing:reject:adx_below_floor")
+                return None
+
+        # Swing VIX gate (mirrors screener.py) — high fear spikes SL hit rate on 7-15d holds
+        if eff_mode == "swing":
+            _vix = self._get_vix(all_data, day)
+            if _vix is not None:
+                if _vix > config.VIX_HIGH:
+                    _reject("swing:reject:vix_high")
+                    return None
+                elif _vix > config.VIX_LONG_GATE:
+                    confidence -= 10
+
+        # Swing distribution pattern hard gate (mirrors screener.py)
+        if eff_mode == "swing":
+            from src.core.scoring_swing import detect_swing_distribution_pattern
+            _is_dist, _dist_pattern = detect_swing_distribution_pattern(
+                completed_df, current_price, resistance or 0.0
+            )
+            if _is_dist:
+                _pat_key = (_dist_pattern or "unknown").lower().replace(" ", "_")
+                _reject(f"swing:reject:distribution:{_pat_key}")
+                return None
+
+        # Swing sector-momentum gate in sideways (mirrors screener.py)
+        if eff_mode == "swing" and regime == "sideways" and sector_adj < 0:
+            _reject("swing:reject:sector_weak:sideways")
+            return None
+
+        # Large-cap long confidence gate (mirrors screener.py)
+        if eff_mode == "long":
+            _mcap_cat = "large_cap" if (_mktcap is None or _mktcap >= 2e12) else ("mid_cap" if _mktcap >= 20e9 else "small_cap")
+            if long_large_cap_gate(confidence, _mcap_cat):
+                _reject("long:reject:large_cap_low_confidence")
+                return None
+
         raw_target = risk.get("target_price")
         raw_sl = risk.get("stop_loss_price")
         target = float(raw_target) if raw_target is not None and pd.notna(raw_target) else current_price * 1.04
         stop_loss = float(raw_sl) if raw_sl is not None and pd.notna(raw_sl) else current_price * 0.98
-
-        # R:R gate — mode-specific floor
-        risk_reward = risk.get("risk_reward", 0) or 0
-        if eff_mode == "swing":
-            rr_min = config.MIN_RISK_REWARD_SWING
-        elif eff_mode == "long":
-            rr_min = config.MIN_RISK_REWARD_LONG
-        else:
-            rr_min = config.MIN_RISK_REWARD
-        if risk_reward < rr_min:
-            _reject(f"rr_gate:{risk_reward:.1f}")
-            return None
+        risk_reward = risk.get("risk_reward", 0) or 0  # stored on the position; R:R now penalised pre-signal_type (A2)
 
         # Position sizing — confidence-aware, risk-based
         position_value = self._capital / self.max_positions  # fallback if no sizer

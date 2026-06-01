@@ -54,6 +54,11 @@
   - `flag_range < pole * 0.35` is intuition, not researched. After 30–50 logged flag trades, check threshold vs WR.
   - Consider ATR-relative threshold for volatile names. Blocked on outcome pipeline.
 
+- [ ] **6d. Pullback-entry vs breakout-entry research** (entry-timing bias)
+  - **Problem**: swing momentum is dominated by 60d-high proximity → screener prefers stocks that have ALREADY run. Two consequences: (a) buys extended names → vulnerable to mean reversion ("buy up then it drops"), (b) skips strong stocks pulling back to support in an uptrend ("miss buys when market dips"). Two faces of the same breakout bias.
+  - **Idea**: add/test a pullback entry — in a *confirmed uptrend* (regime + RS still positive), reward a leader dipping to support (RSI cooled ~40–50, price at rising SMA/EMA) instead of pressing new highs. NOT "buy when market down" — regime filter stays; only entry timing within the move changes. Lower entry, tighter stop, better R:R.
+  - **Blocked**: core scoring-architecture change. Must validate walk-forward on an HONEST sim (delivery in sim + gate alignment done first). Tuning entry style on today's broken sim = overfitting. Belongs after Phase 1.
+
 ## Phase 3 — Features (after scoring stable)
 
 - [ ] **7. Daily automation + alerts** (absorbs TODO "Alerts/notifications")

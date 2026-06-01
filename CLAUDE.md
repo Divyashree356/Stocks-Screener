@@ -104,10 +104,12 @@ External APIs — yfinance, NSE, nsemine
 
 #### `delivery_history.py` — DeliveryHistory
 - **Per-stock 60-day rolling baseline** for z-score calculation
-- **`record_delivery()`**: Appends daily delivery % to SQLite `delivery_history` table
-- **`get_delivery_zscore()`**: Computes z-score vs 60-day mean/std (min 10 days history, 20 non-zero days)
+- **Bhavcopy-first delivery**: Last completed day's delivery % read from bhavcopy DB (deterministic, complete). Live per-symbol fetch (`DeliveryFetcher`) used only as fallback.
+- **`record_delivery()`**: Appends daily delivery % to SQLite `delivery_history` table. **Removed from live scan** — was polluting history with intraday partials. Kept for tests + sim bootstrap.
+- **`get_delivery_zscore()`**: Computes z-score vs 60-day mean/std (min 10 days history, 20 non-zero days). Now delegates to `get_delivery_zscore_as_of()` (sim's clean path).
 - **`get_delivery_trend_score()`**: Long mode only — sustained accumulation trend over 20 days
 - **`bulk_refresh_delivery()`**: One HTTP call/day refreshes all symbols; 90-day backfill on first run
+- **Completeness guard**: `_MIN_BHAVCOPY_EQ_ROWS=1500` — partial bhavcopy files (~100 rows despite HTTP 200) are not marked "done", forcing refetch. `any_incomplete` flag holds `last_refresh` back so same-day rescans retry.
 
 #### Other fetchers
 - `futures_fetcher.py`: Front-month futures premium (BTST mode only, market hours)
@@ -123,6 +125,7 @@ External APIs — yfinance, NSE, nsemine
 - **Smart-tiers**: `_best_tier_signal()` evaluates all holding periods for the mode, picks best via `(confidence / threshold) × risk_reward`
 - **Precomputation optimization**: Indicators + S/R + RSI (14/21/28) calculated once, reused across tier iterations
 - **Signal type determination**: `_determine_signal_type()` → `_compute_effective_threshold()` (single source of truth for thresholds)
+- **RS determinism (v33)**: Partial-candle detection moved above RS block. RS computed from `completed_df` (drops today's moving partial bar). Both stock and Nifty endpoints anchored to last closed candle — kills intraday BUY/WATCH flap.
 - **Post-scoring adjustments** (applied in order):
   1. Market regime: sideways −10, bear −25 (tier-aware scaling)
   2. Earnings gate: −10 if within `hold_gate + 2` days; force HOLD if inside window
@@ -348,7 +351,7 @@ External APIs — yfinance, NSE, nsemine
 
 **Weight validation**: Must sum to 100 per mode (raises ValueError at import).
 
-**SCORING_VERSION**: 32 (swing distribution pattern hard gates). Bump when scoring logic changes (invalidates caches).
+**SCORING_VERSION**: 34 (v33 RS determinism, v34 bhavcopy delivery). Bump when scoring logic changes (invalidates caches).
 
 ---
 
@@ -387,10 +390,11 @@ External APIs — yfinance, NSE, nsemine
 3. **Price fallback**: `fast_info.last_price` → `info.currentPrice` → `info.regularMarketPrice`
 4. **Delivery %**: Live-only — backtesting always uses 0
 5. **RSI warmup**: Needs 3 months of data (14+ candles for Wilder's smoothing)
-6. **Partial candle**: If volume < 60% of 20d avg, use yesterday's completed candle
-7. **Sector strength**: Must pass BOTH `sector` AND `industry` to `get_adjustment()`
-8. **Auto mode**: Fetches 1y OHLCV (needs SMA200). BTST/swing fetch 3mo.
-9. **Consistency**: `analyze` and `scan` use identical `_best_tier_signal()` dispatch
+6. **Partial candle**: If volume < 60% of 20d avg, use yesterday's completed candle. RS calculations also drop today's partial bar — both stock and Nifty anchored to last closed candle (v33).
+7. **Delivery source**: Live delivery % comes from bhavcopy (completed day), not intraday per-symbol fetch. `record_delivery` no longer called during live scan (v34).
+8. **Sector strength**: Must pass BOTH `sector` AND `industry` to `get_adjustment()`
+9. **Auto mode**: Fetches 1y OHLCV (needs SMA200). BTST/swing fetch 3mo.
+10. **Consistency**: `analyze` and `scan` use identical `_best_tier_signal()` dispatch
 
 ---
 
@@ -606,29 +610,28 @@ There are **three separate signal generation paths** in the codebase. Every new 
 
 **Data**: Historical OHLCV DataFrame (no live `Stock` object; sector/industry in separate `_stock_meta` dict). Delivery from historical bhavcopy.
 
-**Gate order** (exact):
+**Gate order** (exact, post ROADMAP Task 1 alignment — now mirrors live):
 1. Base scoring (same scoring functions as live)
 2. ATR volatility penalty (−5 / −10)
 3. Sector strength (+3 / −5)
 4. Market breadth penalty
-5. Swing ADX floor (reject if <20)
-6. Swing VIX gate (reject if >25, −10 if >20)
-7. Long large-cap gate (reject if below threshold)
-8. Signal type gate (`_signal_type` with RS gate)
-9. R:R gate (hard reject if below floor)
-10. Position sizing
+5. **Ascending flag bonus** (btst/swing, regime-weighted) — *aligned Task 1*
+6. **R:R proportional penalty** (`min((floor−rr)*10, 15)`, NOT hard reject) — *aligned Task 1*
+7. Signal type gate (`_signal_type` with RS gate)
+8. Swing ADX floor (reject if < `SWING_ADX_FLOOR`) — *moved after signal_type, Task 1*
+9. Swing VIX gate (reject if > VIX_HIGH, −10 if > VIX_LONG_GATE) — *moved after signal_type*
+10. Swing distribution pattern hard gate — *moved after signal_type*
+11. Swing sector-sideways gate (reject if sideways & sector_adj<0) — *moved after signal_type*
+12. Long large-cap gate (reject if below threshold) — *moved after signal_type*
+13. Position sizing
 
-**Missing gates** (vs live):
-- ❌ Earnings filter
-- ❌ Futures premium
-- ❌ Ascending flag bonus
-- ❌ Weak fundamentals penalty (btst/swing)
-- ❌ Long VIX pre-gate
-- ❌ FII gate (no FII data in sim)
-- ❌ R:R is hard reject (not proportional penalty)
-- ❌ Gate ordering differs: ADX/VIX applied **before** signal_type (live applies **after**)
+**Still missing (data-blocked — intentionally NOT mirrored)**:
+- ❌ **Earnings filter** — no historical earnings source (`earnings_fetcher` fetches only upcoming dates). Would need a historical earnings DB. Deferred.
+- ❌ **FII gate** — `fii_fetcher` confirms historical FII is NOT available via free NSE API; `fii_history` only accumulates forward. Permanent sim blind spot.
+- ❌ **Weak fundamentals penalty** — skipped to avoid look-ahead (sim only has *current* fundamentals snapshot; applying to past trades = look-ahead bias). Revisit if a fundamentals-history table is built.
+- ❌ **Futures premium** (btst-only, live intraday) / **Long VIX pre-gate** — out of swing scope.
 
-**Update rule**: When adding a new gate → add it in `_try_open_tier()` AND mirror the exact ordering from live. If the gate uses live-only data (futures premium, live VIX), decide if it can be approximated historically or skipped with a comment.
+**Update rule**: When adding a new gate → add it in `_try_open_tier()` AND mirror the exact ordering from live. If the gate uses live-only data (futures premium, live VIX, FII, earnings), decide if it can be approximated historically or skipped with a comment.
 
 ---
 
