@@ -15,6 +15,15 @@ _DB_PATH = "data/btst.db"
 # looks complete — otherwise leave it unmarked so the next run refetches the full file.
 _MIN_BHAVCOPY_EQ_ROWS = 1500
 
+# Retention for delivery history. Live only needs a 60-day baseline, but the simulator
+# backtests over long windows and needs deep history. 2 years covers any realistic sim
+# period; delivery rows are tiny (~2460/trading day). Was 85 days — too short for sim.
+_DELIVERY_RETENTION_DAYS = 730
+
+# Calendar days of delivery to fetch BEFORE a sim's start_date, so day-1 trades already
+# have a z-score baseline (z-score needs ~60 trading days ≈ 90 calendar days of history).
+_DELIVERY_BASELINE_LOOKBACK_DAYS = 90
+
 # Per-process guard: each symbol bootstrapped at most once per run
 _bootstrap_attempted: set = set()
 
@@ -390,9 +399,9 @@ def bulk_refresh_delivery() -> int:
 
             check_date += timedelta(days=1)
 
-        # Prune rows older than 85 calendar days (≈ 60 trading days)
+        # Prune rows older than the retention window (2y — deep enough for sim backtests)
         if stored > 0 or last_refresh is not None:
-            cutoff = (today - timedelta(days=85)).isoformat()
+            cutoff = (today - timedelta(days=_DELIVERY_RETENTION_DAYS)).isoformat()
             with _get_conn() as conn:
                 conn.execute("DELETE FROM delivery_history WHERE date < ?", (cutoff,))
                 conn.execute("DELETE FROM delivery_bulk_dates WHERE date < ?", (cutoff,))
@@ -533,15 +542,20 @@ def get_delivery_trend_score(symbol: str, min_signal_coverage: int = 15) -> Opti
 
 
 def bootstrap_bulk(symbols: list, start_date: date) -> int:
-    """Download bhavcopy CSVs once per trading day and store delivery % for all requested symbols.
+    """Download bhavcopy CSVs once per trading day and store delivery % for the sim window.
 
-    Much faster than per-symbol bootstrap: one HTTP request per day covers all symbols.
-    Returns total rows stored across all symbols.
+    One HTTP request per day covers the whole market. Stores the FULL bhavcopy (all EQ
+    symbols), not just `symbols` — so the sim and live share one complete, clean store and
+    a date is never marked "done" while sparse (which would make live skip it). `symbols`
+    is now only a hint for what the caller cares about; it does not restrict what's stored.
+
+    Fetches from `start_date − _DELIVERY_BASELINE_LOOKBACK_DAYS` so day-1 trades already
+    have a z-score baseline. Returns total rows stored.
     """
     import requests
 
-    clean_symbols = {s.upper().replace(".NS", "").replace(".BO", "") for s in symbols}
     stored = 0
+    fetch_from = start_date - timedelta(days=_DELIVERY_BASELINE_LOOKBACK_DAYS)
 
     try:
         session = requests.Session()
@@ -556,7 +570,7 @@ def bootstrap_bulk(symbols: list, start_date: date) -> int:
             pass
 
         today = date.today()
-        check_date = start_date
+        check_date = fetch_from
 
         while check_date < today:
             if check_date.weekday() >= 5:
@@ -605,7 +619,7 @@ def bootstrap_bulk(symbols: list, start_date: date) -> int:
                         if len(parts) <= max(sym_idx, series_idx, deliv_idx):
                             continue
                         sym = parts[sym_idx]
-                        if sym not in clean_symbols or parts[series_idx] != "EQ":
+                        if parts[series_idx] != "EQ":  # store full market, not just `symbols`
                             continue
                         try:
                             pct = float(parts[deliv_idx])
@@ -616,12 +630,14 @@ def bootstrap_bulk(symbols: list, start_date: date) -> int:
                             day_stored += 1
                         except (ValueError, IndexError):
                             pass
+                    # Completeness guard (same as bulk_refresh): only mark done if full,
+                    # so a partial file doesn't lock live out of refetching the date.
+                    if day_stored >= _MIN_BHAVCOPY_EQ_ROWS:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO delivery_bulk_dates (date) VALUES (?)", (date_iso,)
+                        )
 
                 stored += day_stored
-                with _get_conn() as conn:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO delivery_bulk_dates (date) VALUES (?)", (date_iso,)
-                    )
                 logger.debug(f"bootstrap_bulk {date_str}: stored {day_stored} rows")
 
             except Exception as exc:
@@ -632,5 +648,5 @@ def bootstrap_bulk(symbols: list, start_date: date) -> int:
     except Exception as e:
         logger.debug(f"bootstrap_bulk failed: {e}")
 
-    logger.info(f"bootstrap_bulk: total {stored} rows stored for {len(clean_symbols)} symbols")
+    logger.info(f"bootstrap_bulk: total {stored} rows stored (full-market bhavcopy)")
     return stored

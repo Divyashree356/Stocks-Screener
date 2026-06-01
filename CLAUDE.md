@@ -100,7 +100,7 @@ External APIs — yfinance, NSE, nsemine
 - **Cookie initialization**: Hits `nseindia.com` homepage first (`_init_cookies()`), then API calls
 - **Dual fetch**: `nsemine` library → NSE API fallback
 - **Caching**: 5-min in-memory + disk cache; None values cached for 60s (retry soon)
-- **CRITICAL**: Live-only — backtesting always gets delivery=0
+- **CRITICAL**: This live fetcher is live-only. Backtesting does NOT use it — sim reads delivery from the bhavcopy DB (`delivery_history`, via `bootstrap_bulk`). (Was "backtesting always gets delivery=0" — fixed in ROADMAP Task 3.)
 
 #### `delivery_history.py` — DeliveryHistory
 - **Per-stock 60-day rolling baseline** for z-score calculation
@@ -108,8 +108,10 @@ External APIs — yfinance, NSE, nsemine
 - **`record_delivery()`**: Appends daily delivery % to SQLite `delivery_history` table. **Removed from live scan** — was polluting history with intraday partials. Kept for tests + sim bootstrap.
 - **`get_delivery_zscore()`**: Computes z-score vs 60-day mean/std (min 10 days history, 20 non-zero days). Now delegates to `get_delivery_zscore_as_of()` (sim's clean path).
 - **`get_delivery_trend_score()`**: Long mode only — sustained accumulation trend over 20 days
-- **`bulk_refresh_delivery()`**: One HTTP call/day refreshes all symbols; 90-day backfill on first run
-- **Completeness guard**: `_MIN_BHAVCOPY_EQ_ROWS=1500` — partial bhavcopy files (~100 rows despite HTTP 200) are not marked "done", forcing refetch. `any_incomplete` flag holds `last_refresh` back so same-day rescans retry.
+- **`bulk_refresh_delivery()`**: One HTTP call/day refreshes all symbols (live path); 130-day backfill on first run
+- **`bootstrap_bulk(symbols, start_date)`**: Sim path — backfills full-market bhavcopy from `start_date − 90d` (so day-1 trades have a z-score baseline) through today. Stores ALL EQ symbols (not just `symbols`) so sim+live share one complete store; applies the completeness guard so a sparse date is never marked done.
+- **Retention**: `_DELIVERY_RETENTION_DAYS=730` (2y) — deep enough for sim backtests. Prune in `bulk_refresh_delivery` uses it (was 85d — too short for sim).
+- **Completeness guard**: `_MIN_BHAVCOPY_EQ_ROWS=1500` — partial bhavcopy files (~100 rows despite HTTP 200) are not marked "done", forcing refetch. `any_incomplete` flag holds `last_refresh` back so same-day rescans retry. Applied in both `bulk_refresh_delivery` and `bootstrap_bulk`.
 
 #### Other fetchers
 - `futures_fetcher.py`: Front-month futures premium (BTST mode only, market hours)
@@ -176,7 +178,7 @@ External APIs — yfinance, NSE, nsemine
 **Volume scoring (max 10pts — delivery-only)**:
 - **Spike score: ZEROED** (v25 sim — confirmed loss predictor: wins 2.3 vs losses 4.4, ~2× gap). Field kept for display.
 - **Accumulation score: ZEROED** (v26–v28 — confirmed loss predictor across 3 consecutive runs: wins 6.4 vs losses 7.1–7.3). Field kept for display.
-- **Delivery score (0–10pts, SOLE component)**: Z-score path (>1.5=max, >0.5=60%, >-0.5=30%); fixed-threshold fallback. **Live-only — backtesting gets delivery=0, so the entire volume component contributes 0 in sim** (sim swing effectively scores out of 90).
+- **Delivery score (0–10pts, SOLE component)**: Z-score path (>1.5=max, >0.5=60%, >-0.5=30%); fixed-threshold fallback. **Sim now scores delivery from the bhavcopy DB** (ROADMAP Task 3 — `bootstrap_bulk` backfills the sim window incl. 90d baseline lead). Previously sim got delivery=0 and swing scored out of 90; that's fixed. Requires the sim's date range to be bootstrapped (the `simulate` command does this automatically).
 
 **Momentum scoring (max 35pts)**:
 - **60d high proximity (65% = ~23pts)**: PRIMARY signal. At/above 60d high = 65%, within −3% = 45%, within −7% = 15%, below −15% = −15% penalty. (Weight raised 0.40→0.65 — absorbed weight freed by zeroing ATR.)

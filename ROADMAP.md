@@ -22,9 +22,10 @@
   - Tune on one period (e.g. 2024), validate untouched on later period (e.g. 2025).
   - Kills in-sample overfitting. Tells us which past "wins" were real.
 
-- [ ] **3. Delivery in sim** (CORE — not optional)
+- [x] **3. Delivery in sim** (CORE — not optional) — DONE
   - Backfill NSE bhavcopy so sim scores delivery z-score like live.
   - **Why core for swing**: swing volume is delivery-ONLY (spike+accum zeroed). Sim delivery=0 → sim swing has ZERO volume signal, scores out of 90 not 100. Every swing backtest is missing 10% of the score. Can't trust sim for swing tuning until this is fixed.
+  - **Done**: `bootstrap_bulk` now (a) fetches from `start_date − 90d` so day-1 trades have a z-score baseline, (b) stores the FULL bhavcopy (all EQ symbols, not just sim's) so sim+live share one clean store, (c) applies the completeness guard. Prune raised 85d→730d (`_DELIVERY_RETENTION_DAYS`) so deep sim history survives live scans. Sim already read `get_delivery_zscore_as_of` from the DB (wired in Task 1). **Validate**: run a sim and confirm swing volume component now scores >0 across the window.
 
 - [ ] **3b. Survivorship bias fix** (from TODO)
   - Backtest runs on current index constituents; dropped stocks excluded → inflates absolute WR ~5–10pp.
