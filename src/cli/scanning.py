@@ -270,7 +270,6 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     _yf_sem = _threading.Semaphore(10)
 
     client = screener.client
-    delivery_fetcher = screener.delivery_fetcher
 
     def _fetch_stock(sym):
         with _yf_sem:
@@ -287,7 +286,8 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         return sym, "earnings", r
 
     def _fetch_delivery(sym):
-        return sym, "delivery", delivery_fetcher.get_delivery_percent(sym)
+        # DB-first (bhavcopy, last completed day) with live fallback — see screener._get_delivery
+        return sym, "delivery", screener._get_delivery(sym)
 
     def _fetch_fundamentals(sym):
         from src.analysis.fundamentals_fetcher import fetch_fundamentals
@@ -564,7 +564,14 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                 console.print(f"[dim]{losing_count} position(s) in loss — run [bold]btst avg-candidates --portfolio {portfolio}[/bold] for averaging advice.[/dim]")
         else:
             if regime_name in ("sideways", "bear", "unknown"):
-                console.print(f"\n[dim]No signals — RS gate: needs RS >+2% (BUY) or >0% (WATCH); min confidence: {min_confidence}.[/dim]")
+                # Operative gate = regime RS-gate confidences (matches header), NOT the
+                # swing default. The 80 default is only applied when user passes -c.
+                is_bear = regime_name == "bear"
+                buy_c   = config.RS_BUY_CONFIDENCE_BEAR   if is_bear else config.RS_BUY_CONFIDENCE_SIDEWAYS
+                watch_c = config.RS_WATCH_CONFIDENCE_BEAR if is_bear else config.RS_WATCH_CONFIDENCE_SIDEWAYS
+                if user_set_confidence:  # user -c floor raises the bar
+                    buy_c, watch_c = max(buy_c, min_confidence), max(watch_c, min_confidence)
+                console.print(f"\n[dim]No signals — needs RS >+2% & conf ≥{buy_c} (BUY), or RS >0% & conf ≥{watch_c} (WATCH).[/dim]")
             else:
                 console.print(f"\n[dim]No signals met threshold ({min_confidence}).[/dim]")
     

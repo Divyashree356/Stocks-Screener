@@ -10,6 +10,11 @@ logger = logging.getLogger(__name__)
 
 _DB_PATH = "data/btst.db"
 
+# A full NSE EQ bhavcopy has ~2400-2470 rows. NSE sometimes serves a partial/early
+# file (~100 rows) that returns HTTP 200. Only mark a date "done" when the row count
+# looks complete — otherwise leave it unmarked so the next run refetches the full file.
+_MIN_BHAVCOPY_EQ_ROWS = 1500
+
 # Per-process guard: each symbol bootstrapped at most once per run
 _bootstrap_attempted: set = set()
 
@@ -224,6 +229,24 @@ def get_delivery_zscore_as_of(symbol: str, as_of_date: date, min_days: int = Non
         return None
 
 
+def get_latest_bulk_date() -> Optional[date]:
+    """Return the newest trading day for which a full bhavcopy was bulk-loaded.
+
+    This is the last COMPLETED trading day's delivery (published EOD). Used as the
+    authoritative live delivery source: deterministic, complete, no per-symbol NSE
+    hammering. Returns None if no bulk fetch has run yet.
+    """
+    try:
+        with _get_conn() as conn:
+            row = conn.execute(
+                "SELECT MAX(date) FROM delivery_bulk_dates"
+            ).fetchone()
+        return date.fromisoformat(row[0]) if row and row[0] else None
+    except Exception as e:
+        logger.debug(f"get_latest_bulk_date failed: {e}")
+        return None
+
+
 def get_historical_delivery(symbol: str, trade_date: date) -> Optional[float]:
     """Return delivery % for a specific symbol + date from stored history. Returns None if not found."""
     try:
@@ -285,6 +308,7 @@ def bulk_refresh_delivery() -> int:
             pass
 
         stored = 0
+        any_incomplete = False  # a date returned a partial file → don't advance last_refresh
         check_date = fetch_from
 
         while check_date < today:
@@ -345,9 +369,18 @@ def bulk_refresh_delivery() -> int:
                             day_stored += 1
                         except (ValueError, IndexError):
                             pass
-                    conn.execute(
-                        "INSERT OR IGNORE INTO delivery_bulk_dates (date) VALUES (?)", (date_iso,)
-                    )
+                    # Completeness guard: only mark this date done if the file looked full.
+                    # A partial file (HTTP 200 but ~100 rows) stays unmarked → refetched next run.
+                    if day_stored >= _MIN_BHAVCOPY_EQ_ROWS:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO delivery_bulk_dates (date) VALUES (?)", (date_iso,)
+                        )
+                    else:
+                        any_incomplete = True
+                        logger.debug(
+                            f"bulk_refresh {date_str}: only {day_stored} rows (<{_MIN_BHAVCOPY_EQ_ROWS}) — "
+                            f"partial file, not marking done; will refetch"
+                        )
 
                 stored += day_stored
                 logger.debug(f"bulk_refresh {date_str}: stored {day_stored} rows")
@@ -364,12 +397,15 @@ def bulk_refresh_delivery() -> int:
                 conn.execute("DELETE FROM delivery_history WHERE date < ?", (cutoff,))
                 conn.execute("DELETE FROM delivery_bulk_dates WHERE date < ?", (cutoff,))
 
-        # Record last refresh date
-        with _get_conn() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO delivery_meta (key, value) VALUES ('last_refresh', ?)",
-                (today.isoformat(),),
-            )
+        # Record last refresh date — but only if every target date came in complete.
+        # If a partial file was served, leave last_refresh stale so the next scan retries
+        # (instead of the once-per-day skip locking in a partial day until tomorrow).
+        if not any_incomplete:
+            with _get_conn() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO delivery_meta (key, value) VALUES ('last_refresh', ?)",
+                    (today.isoformat(),),
+                )
 
         logger.info(f"bulk_refresh_delivery: stored {stored} rows, pruned rows before {cutoff if stored > 0 or last_refresh is not None else 'n/a'}")
         return stored

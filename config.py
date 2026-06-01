@@ -7,7 +7,7 @@ load_dotenv()
 
 # Scoring version — bump this whenever scoring logic changes in scoring_*.py / scoring_long.py /
 # scoring_swing.py. Included in signal cache hash so stale caches are never silently loaded.
-SCORING_VERSION = int(os.getenv("SCORING_VERSION", "32"))  # swing: distribution pattern hard gate (hanging man/doji/evening star at resistance → force HOLD)
+SCORING_VERSION = int(os.getenv("SCORING_VERSION", "34"))  # 33: RS off completed candle (not today's partial bar); 34: live delivery from bhavcopy DB (last completed day) not flaky per-symbol fetch → deterministic scans, matches sim path
 
 # Screener Settings
 MIN_CONFIDENCE_THRESHOLD = int(os.getenv("MIN_CONFIDENCE_THRESHOLD", "75"))

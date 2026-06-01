@@ -100,6 +100,23 @@ class BTSTScreener:
         else:  # btst (default)
             self._smart_tiers = [1, 3, 5]
 
+    def _get_delivery(self, symbol: str) -> Optional[float]:
+        """Authoritative delivery %: last completed trading day from bhavcopy DB.
+
+        Bhavcopy (one CSV/day, all EQ stocks) is loaded by bulk_refresh_delivery() at
+        scan start. Reading from it is deterministic and complete — no per-symbol NSE
+        flap. Falls back to live per-symbol fetch only when the DB has no row (brand-new
+        listing or a holiday gap before bulk_refresh catches up).
+        """
+        from src.data.delivery_history import get_latest_bulk_date, get_historical_delivery
+        bulk_date = get_latest_bulk_date()
+        if bulk_date is not None:
+            clean = symbol.replace(".NS", "").replace(".BO", "")
+            val = get_historical_delivery(clean, bulk_date)
+            if val is not None:
+                return val
+        return self.delivery_fetcher.get_delivery_percent(symbol)  # fallback: live
+
     def set_holding_period(self, days: int):
         """Set the target holding period in days."""
         self.holding_days = max(1, min(days, 30))  # Limit to 1-30 days
@@ -132,7 +149,7 @@ class BTSTScreener:
         if history.empty:
             return None
 
-        delivery_pct = self.delivery_fetcher.get_delivery_percent(symbol)
+        delivery_pct = self._get_delivery(symbol)
         earnings_date = self.client.fetch_earnings_date(symbol)
 
         if self.mode in ("long", "auto"):
@@ -180,7 +197,7 @@ class BTSTScreener:
                 return None
 
         if not _delivery_prefetched:
-            delivery_pct = self.delivery_fetcher.get_delivery_percent(symbol)
+            delivery_pct = self._get_delivery(symbol)
         if not _earnings_prefetched:
             earnings_date = self.client.fetch_earnings_date(symbol)
         if not _fundamentals_prefetched:
@@ -365,16 +382,30 @@ class BTSTScreener:
             week_52_high = None
             week_52_low = None
 
+        # --- Partial-candle detection (computed early: RS must use completed bar) ---
+        # Today's intraday bar moves price/volume continuously during the session.
+        # Scoring uses the completed candle (yesterday) when today's volume is partial;
+        # RS must do the same or its endpoint drifts every fetch → non-deterministic signals.
+        avg_vol = df['Volume'].rolling(20).mean().iloc[-1]
+        if pd.isna(avg_vol):
+            avg_vol = df['Volume'].mean()
+        is_partial_candle = latest['Volume'] < avg_vol * config.PARTIAL_CANDLE_VOLUME_THRESHOLD and len(df) > 1
+        completed_row = df.iloc[-2] if is_partial_candle else latest
+        completed_df = df.iloc[:-1] if is_partial_candle else df
+
         # --- Relative Strength vs Nifty ---
         rs_value = None
         rs_lookback = _RS_LOOKBACK.get(eff_mode, config.RS_LOOKBACK_SWING)
         regime = self.get_market_regime()
         nifty_history = regime.get("nifty_history")
-        if nifty_history is not None and not nifty_history.empty and len(df) >= rs_lookback + 1:
+        if nifty_history is not None and not nifty_history.empty and len(completed_df) >= rs_lookback + 1:
             # Normalize both indexes to tz-naive date-only before alignment.
             # yf.download() returns UTC-based dates; yf.Ticker().history() returns IST.
             # Stripping time component (not just tz) ensures isin() matches regardless of source.
-            df_idx = df.copy()
+            # Use completed_df (drops today's partial bar) so the RS endpoint is a closed
+            # candle. Nifty endpoint auto-drops today too: nifty_tail aligns to stock dates
+            # via isin(), and today's date is absent from completed_df.
+            df_idx = completed_df.copy()
             if df_idx.index.tz is not None:
                 df_idx.index = df_idx.index.tz_convert("UTC").tz_localize(None)
             df_idx.index = df_idx.index.normalize()  # floor to midnight
@@ -405,23 +436,22 @@ class BTSTScreener:
         futures_premium = None  # populated only in btst mode
         delivery_trend_available = False  # populated only in long mode
 
-        # --- Delivery Z-Score (passive accumulation; bootstrap handled by analyze_stock) ---
+        # --- Delivery Z-Score (passive accumulation) ---
+        # Score the last COMPLETED trading day's delivery vs the 60 days before it
+        # (get_delivery_zscore_as_of — same look-ahead-free path the simulator uses).
+        # Baseline history is maintained by bulk_refresh_delivery (bhavcopy); we no
+        # longer record_delivery() the live value — that polluted history with
+        # intraday partials.
         delivery_zscore = None
         clean_sym = stock.symbol.replace('.NS', '').replace('.BO', '')
         if delivery_pct is not None:
             try:
-                from src.data.delivery_history import record_delivery, get_delivery_zscore
-                record_delivery(clean_sym, delivery_pct)
-                delivery_zscore = get_delivery_zscore(clean_sym)
+                from src.data.delivery_history import get_latest_bulk_date, get_delivery_zscore_as_of
+                bulk_date = get_latest_bulk_date()
+                if bulk_date is not None:
+                    delivery_zscore = get_delivery_zscore_as_of(clean_sym, bulk_date)
             except Exception:
                 pass
-
-        avg_vol = df['Volume'].rolling(20).mean().iloc[-1]
-        if pd.isna(avg_vol):
-            avg_vol = df['Volume'].mean()
-        is_partial_candle = latest['Volume'] < avg_vol * config.PARTIAL_CANDLE_VOLUME_THRESHOLD and len(df) > 1
-        completed_row = df.iloc[-2] if is_partial_candle else latest
-        completed_df = df.iloc[:-1] if is_partial_candle else df
 
         # Compute once — passed to scoring AND used for reasoning (avoids double call)
         is_cb, cb_compression_ratio = detect_consolidation_breakout(df)
@@ -1073,7 +1103,7 @@ class BTSTScreener:
 
         def _fetch_delivery_and_fund(sym):
             clean = sym.replace(".NS", "").replace(".BO", "")
-            delivery = self.delivery_fetcher.get_delivery_percent(sym)
+            delivery = self._get_delivery(sym)
             if _full_fund_fetch:
                 fund = fetch_fundamentals(clean)
             else:
