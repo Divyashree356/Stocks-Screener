@@ -959,7 +959,12 @@ def stocks(index_name: str):
               help="Days to ignore stop-loss after entry (default: 3). Higher = more breathing room.")
 @click.option("--no-cache", "no_cache", is_flag=True, default=False,
               help="Force re-fetch OHLCV and stock metadata (ignore 24h disk cache).")
-def simulate(index, indices, period, holding_days, capital, max_positions, min_confidence, mode, skip_bootstrap, sideways_adj, bear_adj, adaptive_holding, lower_ext_gates, sl_grace_days, no_cache):
+@click.option("--overfit-check", "overfit_check", is_flag=True, default=False,
+              help="Split the window into TRAIN (older) + HOLDOUT (recent), report WR on each + verdict. "
+                   "A change is only real if it also lifts HOLDOUT. Best with --period 1y/2y.")
+@click.option("--split", default=0.6, type=float, show_default=True,
+              help="TRAIN fraction for --overfit-check (rest is HOLDOUT).")
+def simulate(index, indices, period, holding_days, capital, max_positions, min_confidence, mode, skip_bootstrap, sideways_adj, bear_adj, adaptive_holding, lower_ext_gates, sl_grace_days, no_cache, overfit_check, split):
     """Paper-trade last N months historically to generate outcome data for weight retuning.
 
     Downloads NSE bhavcopy (delivery %) once, then replays OHLCV day-by-day with your
@@ -1035,16 +1040,56 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
         stored = bootstrap_bulk(all_symbols, start_date)
         console.print(f"[dim]Delivery data: {stored} rows stored.[/dim]\n")
 
-    # Run simulation
-    trader = PaperTrader(mode=mode, max_positions=max_positions, min_confidence=min_confidence, sideways_adj=sideways_adj, bear_adj=bear_adj, adaptive_holding=adaptive_holding, lower_ext_gates=lower_ext_gates, sl_grace_days=sl_grace_days, use_cache=not no_cache)
-    result = trader.run(
-        symbols=all_symbols,
-        holding_days=holding_days,
-        start_date=start_date,
-        end_date=end_date,
-        capital=effective_capital,
-        fetch_period=period,
-    )
+    def _run_sim(s_date, e_date):
+        """Fresh PaperTrader per run (state isolation) over [s_date, e_date]."""
+        t = PaperTrader(mode=mode, max_positions=max_positions, min_confidence=min_confidence,
+                        sideways_adj=sideways_adj, bear_adj=bear_adj, adaptive_holding=adaptive_holding,
+                        lower_ext_gates=lower_ext_gates, sl_grace_days=sl_grace_days, use_cache=not no_cache)
+        return t.run(symbols=all_symbols, holding_days=holding_days, start_date=s_date,
+                     end_date=e_date, capital=effective_capital, fetch_period=period)
+
+    # --- Overfit check: TRAIN (older) tuned-on vs HOLDOUT (recent) unseen ---
+    if overfit_check:
+        span = (end_date - start_date).days
+        split_date = start_date + timedelta(days=int(span * split))
+        console.print(
+            f"[bold]Overfit check[/bold]  TRAIN {start_date} → {split_date} ({int(split*100)}%)  |  "
+            f"HOLDOUT {split_date} → {end_date} ({int((1-split)*100)}%)\n"
+        )
+        train = _run_sim(start_date, split_date)
+        hold = _run_sim(split_date, end_date)
+
+        cmp = Table(box=box.SIMPLE)
+        cmp.add_column("Split", style="cyan")
+        cmp.add_column("Trades", justify="right")
+        cmp.add_column("Win Rate", justify="right")
+        cmp.add_column("Avg Ret", justify="right")
+        cmp.add_column("Net P&L", justify="right")
+        for lbl, r in (("TRAIN", train), ("HOLDOUT", hold)):
+            wrc = "green" if r.win_rate >= 55 else "yellow" if r.win_rate >= 45 else "red"
+            ar = f"{r.avg_return_pct:+.2f}%" if r.avg_return_pct is not None else "N/A"
+            cmp.add_row(lbl, str(r.total_trades), f"[{wrc}]{r.win_rate:.1f}%[/{wrc}]", ar,
+                        f"₹{r.total_pnl_amount:+,.0f}")
+        console.print(cmp)
+
+        delta = hold.win_rate - train.win_rate
+        if delta >= -3:
+            vc, vm = "green", f"Holdout holds (Δ {delta:+.1f}pp) — generalizes, not just train-fit."
+        elif delta >= -10:
+            vc, vm = "yellow", f"Holdout weaker (Δ {delta:+.1f}pp) — treat with caution."
+        else:
+            vc, vm = "red", f"Holdout collapses (Δ {delta:+.1f}pp) — likely OVERFIT to train."
+        console.print(f"\n[{vc}]TRAIN {train.win_rate:.1f}% → HOLDOUT {hold.win_rate:.1f}%  —  {vm}[/{vc}]")
+        if train.total_trades < 20 or hold.total_trades < 20:
+            console.print(
+                f"[yellow]⚠ Small sample (train {train.total_trades}, holdout {hold.total_trades}) — "
+                f"use --period 1y/2y for a reliable read.[/yellow]"
+            )
+        console.print("\n[dim]Workflow: note HOLDOUT WR, make your change, rerun — only keep changes that lift HOLDOUT.[/dim]")
+        return
+
+    # Run simulation (single full-period path)
+    result = _run_sim(start_date, end_date)
 
     if result.total_trades == 0:
         console.print("[yellow]No trades generated. Try lowering --min-confidence or changing --period.[/yellow]")

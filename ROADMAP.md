@@ -18,9 +18,10 @@
   - Goal: sim path == live path. Mirror exact gate ordering from `screener._generate_signal_from_df()`.
   - Ref: CLAUDE.md "Signal Pipelines" → Pipeline 2 missing gates list.
 
-- [ ] **2. Walk-forward split**
+- [x] **2. Walk-forward split** — DONE
   - Tune on one period (e.g. 2024), validate untouched on later period (e.g. 2025).
   - Kills in-sample overfitting. Tells us which past "wins" were real.
+  - **Done**: `btst simulate --overfit-check [--split 0.6]` splits the window into TRAIN (older 60%) + HOLDOUT (recent 40%), runs each with a fresh PaperTrader, prints WR/trades/P&L per side + an overfit verdict (holdout Δ vs train). One delivery bootstrap covers both (90d baseline lead handles train start; holdout baseline sits inside train). Workflow: note HOLDOUT WR → make change → rerun → only keep changes that lift HOLDOUT. v1 shows summary metrics per side; full per-side component tables not yet (use a normal run for those).
 
 - [x] **3. Delivery in sim** (CORE — not optional) — DONE
   - Backfill NSE bhavcopy so sim scores delivery z-score like live.
