@@ -13,10 +13,11 @@
 > Until these are done, do NOT touch scoring. Tuning against a broken sim is a treadmill.
 > Expect the WR number to possibly DROP after this — today's sim is optimistic (passes trades live would reject). That's the lie surfacing, not a regression.
 
-- [ ] **1. Paper trader gate alignment**
+- [x] **1. Paper trader gate alignment** — DONE
   - Add missing gates to `paper_trader._try_open_tier()`: earnings filter, ascending flag bonus, weak fundamentals penalty, **FII gate** (live screener has it via `fii_fetcher`; sim is blind — confirmed no `fii` ref in paper_trader).
   - Goal: sim path == live path. Mirror exact gate ordering from `screener._generate_signal_from_df()`.
   - Ref: CLAUDE.md "Signal Pipelines" → Pipeline 2 missing gates list.
+  - **Done**: ascending flag bonus + R:R proportional penalty + gate reorder mirrored to live (commit `17b4fd2`). Earnings / FII / weak-fundamentals stay skipped — data-blocked (no historical source). See CLAUDE.md Pipeline 2 "still missing".
 
 - [x] **2. Walk-forward split** — DONE
   - Tune on one period (e.g. 2024), validate untouched on later period (e.g. 2025).
@@ -34,15 +35,34 @@
 
 ## Phase 2 — Tune What We Have (on honest sim)
 
-- [ ] **4. RSI zeroing**
+- [x] **4. RSI zeroing** — CORE DONE (already in code since v9)
   - Kill RSI positive side, keep overbought/downtrend penalties only.
   - Evidence: 2026-05-28 notes — zeroing positive side lifted WR 56.8% → 70.4%.
-  - Validate walk-forward this time.
+  - **Status**: positive side already zeroed in `scoring_swing.py` (50–75 → 0) since v9; downtrend penalties (<40 = −25%, 40–50 = −15%) kept. So the validated change is live.
+  - **PENDING sub-experiment**: overbought (`>75`) penalty was `−6` in v9 but deliberately dropped to `0` in v32 ("hot but valid"). v9 data showed RSI penalties fired *more on winners* (−3.8 vs −1.5) → evidence leans against re-adding. Cheap to test later: re-add `>75 = −6`, run `simulate --period 1y --mode swing --overfit-check`, keep only if HOLDOUT > baseline (50.5%). Low priority.
 
-- [ ] **5. Regime hardening**
-  - All 8 losses came from sideways/bear; current −10/−25 penalty insufficient.
-  - Test levers via sim: hard block BUY in bear (WATCH only) / raise sideways threshold +10 / both.
-  - Sub-item (from TODO): **regime ADX gradient** — ADX=24=sideways, ADX=26=bull, no gradient. Binary threshold may be too coarse. Validate with 30+ outcomes.
+- [x] **5. Regime hardening — PREMISE DEAD, do not pursue**
+  - **Killed by honest 2y sim** (`data/sim_results/2026-06-02_swing_2y_v34_honest_baseline_regime_premise_bust.md`).
+  - "All losses from sideways/bear" was a BROKEN-SIM artifact. Honest sim (492 trades): bear 50% / bull 50% / sideways 49% WR. Sideways does NOT underperform.
+  - Penalizing sideways would kill ~95% of trades (468/492 are sideways) for zero WR benefit. Do NOT harden regime penalties.
+  - Sub-item (regime ADX gradient) survives — promoted to standalone Task A3 below (95%-sideways proves detector is broken).
+
+- [x] **A1. Raise sideways BUY floor 70→75 — TESTED, WASH, REVERTED** (2026-06-02)
+  - Premise (full-run): `<75` conf band = 46% WR vs `75–84` = 52%. Tried `RS_BUY_CONFIDENCE_SIDEWAYS=75`, validated via overfit-check (floor 70 vs 75, same command).
+  - **Result — wash**: HOLDOUT WR +1.7pp (53.9→55.6) BUT HOLDOUT P&L −₹1,514 (5,303→3,789) and avg ret −0.11pp. WR (proxy) up, money (truth) down — cut net-winning trades. TRAIN WR went the WRONG way (44.7→42.0) — `<75` not uniformly worst. Net P&L both-sides ≈flat (+₹185).
+  - **Why premise didn't translate**: capital-constrained portfolio — cutting `<75` BUYs frees slots → different trades fill the book (reshuffle, not clean delete). Full-run band table (184 `<75` @46%) ≠ same trades removed in split.
+  - Reverted floor 75→70, SCORING_VERSION 35→34. No config churn for noise. Lesson: full-run conf-band tables don't predict capital-constrained removal effects — always validate the actual change via overfit-check, not the band table.
+
+- [x] **A2. Confidence 85–94 inversion — PREMISE DEAD (version-mixing artifact)** (2026-06-02)
+  - Claimed (premise-bust note): `75–84` = 52% WR but `85–94` = 43% — higher conf loses more. Investigated at trade level via `signal_records`.
+  - **Premise dead — the inversion only exists in version-mixed DB rows.** Clean v34-only swing sim: `<75`=44.4%, `75–84`=49.5%, `85–94`=**55.0%**, `95+`=100% — MONOTONIC, no inversion. The note's "492 trades" were the 502 `scoring_version IS NULL` rows = pooled v18–v33+ scoring. Mixed conf→outcome maps fake an inversion. CLAUDE.md gotcha #8 forbids exactly this (no-version-filter DB analysis).
+  - **Chasing hypothesis also dead**: high60_pts (stored as `rs_score` for swing — fields are mode-overloaded) = 19.4/19.7/20.9/22.0 across bands, all near the 22 max. Ceiling effect → no variance → can't drive an inversion.
+  - **Root lesson (A1 + A2 both)**: DB band tables LIE — A1 (capital-reshuffle) and A2 (version-mixing). Only `--overfit-check` (fresh single-version in-memory PaperTrader) is honest. ROADMAP said this; we drifted twice. Retire band-table analysis.
+  - The premise-bust note's whole analysis (48.9% "honest baseline", regime bands, conf bands, correlation) was computed on the NULL-version mixed rows → tainted. Regime conclusion (Task 5) may still hold directionally but is unverified on v34.
+
+- [ ] **A3. Regime ADX gradient** (promoted from dead Task 5 sub-item — now justified)
+  - Honest sim lumps 468/492 = 95% of 2y into "sideways". 2 years can't be 95% sideways → binary regime threshold (ADX=24 sideways, ADX=26 bull) is too coarse to be useful.
+  - Make regime classification a gradient, not a binary cutoff. Bigger fix in `market_regime.py`. Validate 30+ outcomes before trusting.
 
 - [ ] **6. Volume floor gate**
   - Volume is strongest positive predictor. Add min volume score → reject or force WATCH.
@@ -82,8 +102,10 @@
   - `get_dynamic_target()` takes the param but screener/paper_trader/position_tracker omit it.
   - All stocks default to large-cap target caps → mid-caps get wrong (tighter) targets.
 
-- [ ] **10. Dead code removal**
-  - `scan_persistence.py` (signal persistence gate removed), shadowed `outcomes.py`.
+- [x] **10. Dead code removal** — DONE
+  - `scan_persistence.py` source was already deleted; removed leftover stale artifacts (`.pyc`, `data/cache/*.bak`).
+  - `outcomes.py` is NOT dead — it's the live `btst outcomes log` command (manual fill entry, write-side; `report` is read-side). Original ROADMAP wording was wrong; the actual dead code (outcomes display in `positions.py`) was removed earlier.
+  - Fixed stale CLI hint `positions.py:727` → was suggesting non-existent `btst outcomes --portfolio`, now points to `btst report --source live`.
 
 ---
 

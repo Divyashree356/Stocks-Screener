@@ -724,7 +724,7 @@ def positions(capital, portfolio: str):
         f"Current: [bold]₹{total_current:,.0f}[/bold]   "
         f"Total P&L: [{pnl_color}]₹{total_pnl:+,.0f} ({total_pnl_pct:+.1f}%)[/{pnl_color}]"
     )
-    console.print("\n[dim]Closed trade analysis: btst outcomes --portfolio {portfolio}[/dim]".format(portfolio=portfolio))
+    console.print("\n[dim]Closed trade analysis: btst report --source live[/dim]")
 
     # ── Recovery assessment for losing positions (≥ 2% down only) ──
     losers = [p for p in open_pos if p.current_pnl_pct <= -2.0]
