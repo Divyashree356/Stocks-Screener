@@ -8,6 +8,7 @@
 import math
 import sqlite3
 import tempfile
+import pytest
 from datetime import date, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -176,6 +177,12 @@ class TestBestTierSelection:
 
 class TestADXSlopeSwingBonus:
     """ADX crossing 20 from below over 5 days = +3 bonus in swing technical score."""
+
+    # breakout scorer (pullback now default ON) — pin flag off to test the breakout bonus
+    @pytest.fixture(autouse=True)
+    def _breakout(self, monkeypatch):
+        import config as _cfg
+        monkeypatch.setattr(_cfg, "SWING_PULLBACK_ENABLED", False)
 
     def _make_swing_df_with_adx(self, adx_history: list) -> pd.DataFrame:
         """Build df with explicit ADX column values."""

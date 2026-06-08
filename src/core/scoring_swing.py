@@ -105,8 +105,131 @@ def calculate_swing_volume_score(
 
 
 # ---------------------------------------------------------------------------
-# Momentum scoring  (max = SWING_MOMENTUM_WEIGHT = 25)
+# Momentum scoring  (max = SWING_MOMENTUM_WEIGHT = 35)
 # ---------------------------------------------------------------------------
+
+def _calculate_pullback_momentum(
+    stock: Stock,
+    indicators_data: pd.Series,
+    df: Optional[pd.DataFrame],
+    rs_value: Optional[float],
+    regime: str,
+) -> SwingMomentumBreakdown:
+    """PULLBACK momentum (flag-gated alternative to the default breakout scorer).
+
+    Rewards a healthy DIP near a rising EMA20/SMA50 in a confirmed uptrend; penalizes
+    chasing extended price near the 60d high (the breakout the premise check showed loses).
+    Reuses SwingMomentumBreakdown fields, overloaded:
+      high60_pts → pullback-proximity (PRIMARY), trend5d_pts → uptrend + RSI turn-up,
+      rs_pts → RS vs Nifty. atr_pts/cb_pts stay 0.
+    """
+    W = config.SWING_MOMENTUM_WEIGHT
+    score = 0
+    atr_pts = trend5d_pts = high60_pts = cb_pts = rs_pts = 0
+    price = stock.current_price
+
+    _ema = indicators_data.get("EMA_20")
+    _s50 = indicators_data.get("SMA_50")
+    _atr = indicators_data.get("ATR")
+    _rsi = indicators_data.get("RSI")
+    _rsi_slope = indicators_data.get("RSI_Slope")
+    ema20 = None if (_ema is None or pd.isna(_ema)) else float(_ema)
+    sma50 = None if (_s50 is None or pd.isna(_s50)) else float(_s50)
+    atr = None if (_atr is None or pd.isna(_atr)) else float(_atr)
+
+    # --- Pullback proximity (PRIMARY): price at/near a support MA, not extended ---
+    if price > 0 and atr and atr > 0 and (ema20 is not None or sma50 is not None):
+        band = config.SWING_PULLBACK_MA_ATR_MULT * atr
+        ext = config.SWING_PULLBACK_EXTENDED_ATR * atr
+        near_ema = ema20 is not None and abs(price - ema20) <= band
+        near_sma = sma50 is not None and abs(price - sma50) <= band
+        above_sma50 = sma50 is not None and price >= sma50
+        extended = (
+            ema20 is not None and (price - ema20) > ext
+            and (sma50 is None or (price - sma50) > ext)
+        )
+        if (near_ema or near_sma) and above_sma50:
+            high60_pts = int(W * 0.55)          # healthy dip to support, still above 50d
+        elif near_ema or near_sma:
+            high60_pts = int(W * 0.25)          # dipped below 50d — deeper, partial
+        elif extended:
+            high60_pts = -int(W * 0.15)         # chasing extended price — penalize
+        score += high60_pts
+
+    # --- Uptrend confirmation (rising 50d + 200d) ---
+    sma50_rising = sma200_rising = False
+    if df is not None and len(df) >= 61:
+        s50s = df["Close"].rolling(50).mean()
+        if not pd.isna(s50s.iloc[-11]):
+            sma50_rising = float(s50s.iloc[-1]) > float(s50s.iloc[-11])
+    if df is not None and len(df) >= 221:
+        s200s = df["Close"].rolling(200).mean()
+        if not pd.isna(s200s.iloc[-21]):
+            sma200_rising = float(s200s.iloc[-1]) > float(s200s.iloc[-21])
+    if sma50_rising and sma200_rising:
+        trend5d_pts += int(W * 0.20)            # confirmed uptrend behind the dip
+    elif sma50_rising:
+        trend5d_pts += int(W * 0.10)
+
+    # --- Reversal turn-up: RSI cooled into healthy-dip band AND ticking back up ---
+    if _rsi is not None and not pd.isna(_rsi):
+        rsi_f = float(_rsi)
+        if config.SWING_PULLBACK_RSI_LOW <= rsi_f <= config.SWING_PULLBACK_RSI_HIGH:
+            if _rsi_slope is not None and not pd.isna(_rsi_slope) and float(_rsi_slope) > 0:
+                trend5d_pts += int(W * 0.12)    # dip ending — momentum turning up
+    score += trend5d_pts
+
+    # --- RS vs Nifty (same as breakout — leader filter) ---
+    if rs_value is not None:
+        if rs_value > 3.0:    rs_pts = config.RS_SCORE_T3
+        elif rs_value > 2.0:  rs_pts = config.RS_SCORE_T2
+        elif rs_value > 1.0:  rs_pts = config.RS_SCORE_T1
+        elif rs_value > 0.0:  rs_pts = config.RS_SCORE_T0
+        elif rs_value < -2.0: rs_pts = config.RS_SCORE_NEG2
+        elif rs_value < -1.0: rs_pts = config.RS_SCORE_NEG1
+        score += rs_pts
+
+    total = max(0, min(score, W))
+    return SwingMomentumBreakdown(total, atr_pts, trend5d_pts, high60_pts, cb_pts, rs_pts)
+
+
+def pullback_uptrend_guard(
+    df: Optional[pd.DataFrame],
+    price: float,
+    rs_value: Optional[float],
+) -> Tuple[bool, str]:
+    """Falling-knife guard for pullback entries (ROADMAP 6d).
+
+    A dip is only a BUY if the uptrend is genuinely intact — else the 'dip' is a
+    breakdown. ALL must hold: price above a RISING 50d, 200d rising, still beating
+    Nifty, dip not too deep. Shared by live screener + sim paper_trader (single
+    source of truth — do not reimplement). Returns (passed, reason).
+    Mirrors the validated premise-check definition (2026-06-05).
+    """
+    if df is None or len(df) < 221:
+        return False, "pullback guard: need 220+ bars for SMA200"
+    close = df["Close"]
+    sma50 = close.rolling(50).mean()
+    sma200 = close.rolling(200).mean()
+    s50_now, s50_prev = float(sma50.iloc[-1]), float(sma50.iloc[-11])
+    s200_now, s200_prev = float(sma200.iloc[-1]), float(sma200.iloc[-21])
+
+    if price < s50_now:
+        return False, "pullback guard: price below SMA50 — trend not intact"
+    if s50_now <= s50_prev:
+        return False, "pullback guard: SMA50 not rising"
+    if s200_now <= s200_prev:
+        return False, "pullback guard: SMA200 not rising — no structural uptrend"
+    if rs_value is None or rs_value <= 0:
+        return False, "pullback guard: not outperforming Nifty (RS<=0)"
+
+    high_60 = float(df["High"].rolling(60).max().iloc[-1])
+    if high_60 > 0:
+        depth = (high_60 - price) / high_60 * 100
+        if depth > config.SWING_PULLBACK_MAX_DEPTH_PCT:
+            return False, f"pullback guard: {depth:.1f}% below 60d high — too deep, likely breakdown"
+    return True, "pullback guard: uptrend intact"
+
 
 def calculate_swing_momentum_score(
     stock: Stock,
@@ -123,6 +246,9 @@ def calculate_swing_momentum_score(
     1-day ATR move: strong moves (>1.5× ATR) = GOOD for breakout (not overextended).
     Returns SwingMomentumBreakdown(total, atr_pts, trend5d_pts, high60_pts, cb_pts, rs_pts).
     """
+    if config.SWING_PULLBACK_ENABLED:
+        return _calculate_pullback_momentum(stock, indicators_data, df, rs_value, regime)
+
     score = 0
     atr_pts = trend5d_pts = high60_pts = cb_pts = rs_pts = 0
     change_percent = stock.change_percent
@@ -223,14 +349,23 @@ def calculate_swing_technical_score(
     rsi = None if (_rsi_raw is None or pd.isna(_rsi_raw)) else float(_rsi_raw)
 
     if rsi is not None:
-        if 50 <= rsi <= 75:
-            rsi_pts = 0                                            # trending zone — neutral
-        elif rsi > 75:
-            rsi_pts = 0                                            # hot but valid — neutral
-        elif 40 <= rsi < 50:
-            rsi_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.15)  # not trending — wrong setup
-        elif rsi < 40:
-            rsi_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.25)  # downtrend — hard pass
+        if config.SWING_PULLBACK_ENABLED:
+            # Pullback: a cooled RSI (~40-52) IS the setup, not a penalty. Only punish a
+            # still-falling RSI below the dip band (real downtrend, not a pause).
+            if rsi >= config.SWING_PULLBACK_RSI_LOW:
+                rsi_pts = 0                                       # in/above healthy-dip band — neutral
+            else:
+                rsi_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.25)  # below band — still in downtrend
+        else:
+            # Breakout (default): 55-70 trending zone ideal; <50 = wrong setup.
+            if 50 <= rsi <= 75:
+                rsi_pts = 0                                       # trending zone — neutral
+            elif rsi > 75:
+                rsi_pts = 0                                       # hot but valid — neutral
+            elif 40 <= rsi < 50:
+                rsi_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.15)  # not trending — wrong setup
+            elif rsi < 40:
+                rsi_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.25)  # downtrend — hard pass
         score += rsi_pts
 
     # --- MACD histogram: only gate out deteriorating momentum ---
@@ -242,14 +377,20 @@ def calculate_swing_technical_score(
     macd_sig      = None if (_macd_sig_raw is None or pd.isna(_macd_sig_raw)) else float(_macd_sig_raw)
 
     if macd is not None and macd_sig is not None:
-        hist_falling = False
+        h0 = h1 = h2 = None
         if df is not None and 'MACD_Hist' in df.columns:
             _hist = df['MACD_Hist'].dropna()
             if len(_hist) >= 3:
                 h0, h1, h2 = float(_hist.iloc[-1]), float(_hist.iloc[-2]), float(_hist.iloc[-3])
-                hist_falling = h0 < h1 < h2 and h0 < 0
-        if hist_falling:
-            macd_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.15)  # deteriorating — wrong direction
+        if config.SWING_PULLBACK_ENABLED:
+            # Pullback: a cooling histogram IS the dip — don't penalize it. Reward a
+            # histogram turning back up (3 rising bars) = dip ending, momentum resuming.
+            if h0 is not None and h0 > h1 > h2:
+                macd_pts = int(config.SWING_TECHNICAL_WEIGHT * 0.10)   # turn-up — dip ending
+        else:
+            # Breakout (default): only gate out deteriorating momentum.
+            if h0 is not None and h0 < h1 < h2 and h0 < 0:
+                macd_pts = -int(config.SWING_TECHNICAL_WEIGHT * 0.15)  # deteriorating — wrong direction
         score += macd_pts
 
     # --- SMA50: split into position (how far above/below) + slope (is SMA50 rising?) ---
@@ -309,32 +450,53 @@ def calculate_swing_technical_score(
     if pd.notna(support) and pd.notna(resistance) and resistance > support:
         raw_pos = (current_price - support) / (resistance - support)
         range_pos_pct = int(max(0, min(100, raw_pos * 100)))
-        if range_pos_pct >= 80:
-            score += int(config.SWING_TECHNICAL_WEIGHT * 0.20)   # 8 pts — in breakout zone
-        elif range_pos_pct >= 60:
-            score += int(config.SWING_TECHNICAL_WEIGHT * 0.10)   # 4 pts — approaching
+        if config.SWING_PULLBACK_ENABLED:
+            # Pullback: near SUPPORT (bottom of band) = the dip to buy. Near resistance =
+            # extended / chasing → penalize. Mirror of the breakout thesis.
+            if range_pos_pct <= 30:
+                score += int(config.SWING_TECHNICAL_WEIGHT * 0.20)   # 8 pts — dip into support
+            elif range_pos_pct <= 45:
+                score += int(config.SWING_TECHNICAL_WEIGHT * 0.10)   # 4 pts — near support
+            elif range_pos_pct >= 80:
+                score -= int(config.SWING_TECHNICAL_WEIGHT * 0.10)   # extended — chasing
+        else:
+            # Breakout (default): near resistance = approaching breakout zone = good.
+            if range_pos_pct >= 80:
+                score += int(config.SWING_TECHNICAL_WEIGHT * 0.20)   # 8 pts — in breakout zone
+            elif range_pos_pct >= 60:
+                score += int(config.SWING_TECHNICAL_WEIGHT * 0.10)   # 4 pts — approaching
 
     # --- ADX gate: no trend = no breakout setup ---
     _adx_raw = indicators_data.get('ADX')
     adx = None if (_adx_raw is None or pd.isna(_adx_raw)) else float(_adx_raw)
-    if adx is not None:
-        if adx < 20:
+    if config.SWING_PULLBACK_ENABLED:
+        # Pullback: a cooling ADX IS the dip — the trend is pausing before it resumes.
+        # The falling-knife guard already enforces a rising 50d + 200d (real uptrend), so
+        # gating on ADX here would double-punish the exact setup we want. Only kill if the
+        # trend is truly dead (ADX < 12). Skip the breakout cross-20 bonus + exhaustion
+        # penalty (falling-from-peak = the healthy pause for a pullback, not distribution).
+        if adx is not None and adx < 12:
             return SwingTechnicalBreakdown(0, rsi_pts, macd_pts, sma50_pos_pts, sma50_slope_pts, sma200_pts, range_pos_pct)
-        if df is not None and "ADX" in df.columns and len(df) >= 6:
-            adx_5ago = float(df["ADX"].iloc[-6])
-            if adx_5ago < 20 and (adx - adx_5ago) > 2:
-                # ADX just crossed 20 — trend freshly confirmed; bonus goes to slope (trend direction signal)
-                score += 3
-                sma50_slope_pts += 3
+    else:
+        if adx is not None:
+            if adx < 20:
+                # no trend = no breakout setup — kill technical (original baseline gate)
+                return SwingTechnicalBreakdown(0, rsi_pts, macd_pts, sma50_pos_pts, sma50_slope_pts, sma200_pts, range_pos_pct)
+            if df is not None and "ADX" in df.columns and len(df) >= 6:
+                adx_5ago = float(df["ADX"].iloc[-6])
+                if adx_5ago < 20 and (adx - adx_5ago) > 2:
+                    # ADX just crossed 20 — trend freshly confirmed; bonus goes to slope (trend direction signal)
+                    score += 3
+                    sma50_slope_pts += 3
 
-    # --- ADX slope: trend exhaustion penalty ---
-    # Falling ADX from strong peak = distribution phase risk on 7-15d hold
-    if adx is not None and adx > 20 and df is not None and "ADX" in df.columns:
-        adx_series = df["ADX"].dropna()
-        if len(adx_series) >= 10:
-            recent_peak = float(adx_series.iloc[-10:].max())
-            if recent_peak >= 35 and (recent_peak - adx) >= 10:
-                score -= 3
+        # --- ADX slope: trend exhaustion penalty ---
+        # Falling ADX from strong peak = distribution phase risk on 7-15d hold
+        if adx is not None and adx > 20 and df is not None and "ADX" in df.columns:
+            adx_series = df["ADX"].dropna()
+            if len(adx_series) >= 10:
+                recent_peak = float(adx_series.iloc[-10:].max())
+                if recent_peak >= 35 and (recent_peak - adx) >= 10:
+                    score -= 3
 
     total = max(0, min(score, config.SWING_TECHNICAL_WEIGHT))
     return SwingTechnicalBreakdown(total, rsi_pts, macd_pts, sma50_pos_pts, sma50_slope_pts, sma200_pts, range_pos_pct)

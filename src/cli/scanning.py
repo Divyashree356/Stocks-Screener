@@ -258,8 +258,9 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     # 1. Bulk OHLCV — one HTTP call for all symbols
     if fresh:
         fetcher.cache = {}
-    # Long/auto mode needs 1y data for SMA200 (200+ candles)
-    bulk_period = "1y" if mode in ("long", "auto") else "3mo"
+    # Long/auto/swing need 1y data for SMA200 (200+ candles).
+    # Swing (pullback-entry): uptrend guard + SMA200 slope need 220+ bars; 3mo skipped them.
+    bulk_period = "1y" if mode in ("long", "auto", "swing") else "3mo"
     bulk_history = fetcher.fetch_ohlcv_bulk(ns_symbols, period=bulk_period)
 
     # 2. Parallel: stock info + earnings + delivery per symbol
@@ -934,7 +935,7 @@ def stocks(index_name: str):
 @cli.command()
 @click.option("--index", "-i", default=None, help="NSE index (default: profile default_index)")
 @click.option("--indices", default=None, help="Comma-separated indices, e.g. nifty50,niftybank")
-@click.option("--period", default="6mo", type=click.Choice(["3mo", "6mo", "1y", "2y"]), show_default=True,
+@click.option("--period", default="6mo", type=click.Choice(["3mo", "6mo", "1y", "2y", "3y"]), show_default=True,
               help="Lookback period for simulation")
 @click.option("--holding-days", "-d", default=None, type=int,
               help="Holding period per trade in days (default: 5 btst / 10 swing / 25 long)")
@@ -1012,7 +1013,7 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
         return
 
     # Date range
-    period_days = {"3mo": 91, "6mo": 182, "1y": 365, "2y": 730}[period]
+    period_days = {"3mo": 91, "6mo": 182, "1y": 365, "2y": 730, "3y": 1095}[period]
     start_date = date.today() - timedelta(days=period_days)
     end_date = date.today() - timedelta(days=1)
 

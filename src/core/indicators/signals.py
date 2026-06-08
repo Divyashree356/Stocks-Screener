@@ -51,6 +51,7 @@ def get_dynamic_target(
     max_stop_loss_large_cap: float = 3.0,
     max_stop_loss_midsmall_cap: float = 5.0,
     support_level: float | None = None,
+    pullback_mode: bool = False,
 ) -> dict:
     """Calculate dynamic target and stop loss based on stock's own ATR."""
     # Drop NaN rows from tail (e.g. weekend/holiday partial candles from yfinance)
@@ -143,10 +144,32 @@ def get_dynamic_target(
             atr_cap = max_stop_loss_midsmall_cap
         stop_loss_pct = max(min(raw_stop_loss_pct, atr_cap), sl_floor)
 
+        # Pullback stop (piece 4): for swing pullback entries (mid tier, 7-15d) the
+        # rising 50-day average IS the support — price has dipped toward it. Anchor the
+        # SL just below the SMA50 instead of a generic ATR distance. Because price sits
+        # near the average, this stop is tighter → better reward-for-risk. If price
+        # breaks the 50-day, the uptrend thesis is dead (clean exit reason).
+        # Floor at 1×ATR (never tighter than normal daily noise); skip the mid-tier %
+        # floor on purpose — that floor would erase the tight-stop benefit. Cap unchanged
+        # (deep dips already rejected by the pullback guard at SWING_PULLBACK_MAX_DEPTH_PCT).
+        if pullback_mode and tier == "mid" and len(historical_df) >= 50:
+            sma50 = historical_df["Close"].rolling(50).mean().iloc[-1]
+            if pd.notna(sma50) and 0 < sma50 < current_price:
+                try:
+                    _pb_buf = config.SWING_PULLBACK_SL_BUFFER_PCT
+                except (NameError, AttributeError):
+                    _pb_buf = 0.3
+                pb_sl_pct = (current_price - sma50) / current_price * 100 + _pb_buf
+                pb_sl_pct = max(pb_sl_pct, daily_move_pct * 1.0)   # floor: 1×ATR noise guard
+                pb_sl_pct = min(pb_sl_pct, atr_cap)                # cap unchanged
+                stop_loss_pct = pb_sl_pct
+
         # Support-anchored SL: when swing support is below entry, place SL just
         # below it. This avoids tight caps causing SL < 1×ATR (H2 root cause).
         # Only applies when support gives a wider (safer) SL, up to cap×multiplier.
-        if support_level is not None and 0 < support_level < current_price:
+        # Skipped in pullback mode — SMA50 is already the anchor; widening to generic
+        # S/R support would undo the tight pullback stop.
+        if not pullback_mode and support_level is not None and 0 < support_level < current_price:
             try:
                 import config as _cfg
                 _buf = _cfg.SUPPORT_SL_BUFFER_PCT

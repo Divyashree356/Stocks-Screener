@@ -1141,6 +1141,11 @@ class TestSwingVolumeScore:
 
 
 class TestSwingMomentumScore:
+    # breakout scorer (pullback now default ON) — pin flag off to test the breakout path
+    @pytest.fixture(autouse=True)
+    def _breakout(self, monkeypatch):
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", False)
+
     def test_bounds(self):
         from src.core.scoring_swing import calculate_swing_momentum_score
         stock = make_stock(change_pct=2.0)
