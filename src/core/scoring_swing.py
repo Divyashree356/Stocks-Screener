@@ -148,10 +148,10 @@ def _calculate_pullback_momentum(
             ema20 is not None and (price - ema20) > ext
             and (sma50 is None or (price - sma50) > ext)
         )
+        # NOTE: no "below-SMA50 partial" tier — pullback_uptrend_guard rejects any price
+        # below SMA50 before this can trade, so that branch would be dead code.
         if (near_ema or near_sma) and above_sma50:
             high60_pts = int(W * 0.55)          # healthy dip to support, still above 50d
-        elif near_ema or near_sma:
-            high60_pts = int(W * 0.25)          # dipped below 50d — deeper, partial
         elif extended:
             high60_pts = -int(W * 0.15)         # chasing extended price — penalize
         score += high60_pts

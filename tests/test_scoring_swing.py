@@ -667,11 +667,11 @@ class TestSwingPullback:
         m = calculate_swing_momentum_score(make_stock(price=100.0), ind, df=None, rs_value=0.0, regime="bull")
         assert m.high60_pts == int(self.W * 0.55)
 
-    def test_dip_below_50_partial(self, pb_on):
-        # near a MA but price slipped below SMA50 → deeper/riskier dip → partial
+    def test_below_50_no_credit(self, pb_on):
+        # price below SMA50 → no proximity credit (pullback guard rejects these anyway)
         ind = make_indicators({"Close": 97.0, "EMA_20": 98.0, "SMA_50": 98.5, "ATR": 2.0, "RSI": 44.0})
         m = calculate_swing_momentum_score(make_stock(price=97.0), ind, df=None, rs_value=0.0, regime="bull")
-        assert m.high60_pts == int(self.W * 0.25)
+        assert m.high60_pts == 0
 
     def test_extended_price_penalized(self, pb_on):
         # price far above both MAs (chasing the breakout we want to avoid) → penalty
