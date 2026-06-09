@@ -12,6 +12,7 @@ from src.core.scoring_swing import (
     calculate_swing_pattern_score,
     _detect_swing_candlestick,
 )
+from src.core.indicators.signals import get_dynamic_target
 import config
 
 
@@ -142,6 +143,11 @@ class TestSwingVolumeScore:
 # ---------------------------------------------------------------------------
 
 class TestSwingMomentumScore:
+    # breakout scorer (pullback now default ON) — pin flag off to test the breakout path
+    @pytest.fixture(autouse=True)
+    def _breakout(self, monkeypatch):
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", False)
+
     def test_score_capped_at_swing_momentum_weight(self):
         # Perfect 5-day trend + ATR-healthy 1-day move + near 60d high
         closes = [95.0 + i * 0.5 for i in range(65)]
@@ -210,6 +216,11 @@ class TestSwingMomentumScore:
 # ---------------------------------------------------------------------------
 
 class TestSwingTechnicalScore:
+    # breakout scorer (pullback now default ON) — pin flag off to test the breakout path
+    @pytest.fixture(autouse=True)
+    def _breakout(self, monkeypatch):
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", False)
+
     def test_adx_below_20_returns_zero(self):
         ind = make_indicators({"ADX": 18.0})
         df  = make_df([100.0] * 60)
@@ -629,3 +640,297 @@ class TestSwingModeThreshold:
         # 54 with no delivery should be BUY (threshold normalized to ~53)
         result = s._determine_signal_type(54, make_stock(), tier="short", delivery_available=False)
         assert result == "BUY"
+
+
+# ---------------------------------------------------------------------------
+# Pullback-entry scoring (SWING_PULLBACK_ENABLED) — ROADMAP 6d
+# Uses make_indicators overrides (exact price/MA/ATR/RSI) so each branch is
+# deterministic, instead of reverse-engineering OHLC. df=None isolates the
+# proximity logic (uptrend-rising-MA points need df, tested separately).
+# ---------------------------------------------------------------------------
+
+class TestSwingPullback:
+    W = config.SWING_MOMENTUM_WEIGHT
+    T = config.SWING_TECHNICAL_WEIGHT
+
+    @pytest.fixture
+    def pb_on(self, monkeypatch):
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", True)
+
+    def test_on_by_default(self):
+        # validated 2026-06-08 (nifty100 3y) → pullback is now the default swing entry
+        assert config.SWING_PULLBACK_ENABLED is True
+
+    def test_dip_to_support_full_primary(self, pb_on):
+        # price right at EMA20, still above SMA50, RSI cooled → full dip-to-support tier
+        ind = make_indicators({"Close": 100.0, "EMA_20": 99.5, "SMA_50": 98.0, "ATR": 2.0, "RSI": 45.0})
+        m = calculate_swing_momentum_score(make_stock(price=100.0), ind, df=None, rs_value=0.0, regime="bull")
+        assert m.high60_pts == int(self.W * 0.55)
+
+    def test_below_50_no_credit(self, pb_on):
+        # price below SMA50 → no proximity credit (pullback guard rejects these anyway)
+        ind = make_indicators({"Close": 97.0, "EMA_20": 98.0, "SMA_50": 98.5, "ATR": 2.0, "RSI": 44.0})
+        m = calculate_swing_momentum_score(make_stock(price=97.0), ind, df=None, rs_value=0.0, regime="bull")
+        assert m.high60_pts == 0
+
+    def test_extended_price_penalized(self, pb_on):
+        # price far above both MAs (chasing the breakout we want to avoid) → penalty
+        ind = make_indicators({"Close": 120.0, "EMA_20": 110.0, "SMA_50": 105.0, "ATR": 2.0, "RSI": 60.0})
+        m = calculate_swing_momentum_score(make_stock(price=120.0), ind, df=None, rs_value=0.0, regime="bull")
+        assert m.high60_pts < 0
+
+    def test_rsi_turnup_bonus(self, pb_on):
+        # RSI in dip band AND turning up (slope>0) → reversal bonus vs still-falling
+        base = {"Close": 100.0, "EMA_20": 99.5, "SMA_50": 98.0, "ATR": 2.0, "RSI": 45.0}
+        m_up   = calculate_swing_momentum_score(make_stock(price=100.0), make_indicators({**base, "RSI_Slope": 2.0}),  df=None, rs_value=0.0, regime="bull")
+        m_down = calculate_swing_momentum_score(make_stock(price=100.0), make_indicators({**base, "RSI_Slope": -1.0}), df=None, rs_value=0.0, regime="bull")
+        assert m_up.trend5d_pts > m_down.trend5d_pts
+
+    def test_technical_rsi_band_not_penalized(self, pb_on):
+        # pullback: cooled RSI (45) is the setup, not a penalty
+        ind = make_indicators({"RSI": 45.0, "ADX": 28.0})
+        t = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=None)
+        assert t.rsi_pts == 0
+
+    def test_technical_rsi_below_band_penalized(self, pb_on):
+        # RSI below the dip band = still falling (real downtrend) → penalty
+        ind = make_indicators({"RSI": 35.0, "ADX": 28.0})
+        t = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=35.0, df=None)
+        assert t.rsi_pts == -int(self.T * 0.25)
+
+    def test_rsi45_flag_flips_sign(self, monkeypatch):
+        # same RSI=45: breakout penalizes it, pullback treats it as neutral
+        ind = make_indicators({"RSI": 45.0, "ADX": 28.0})
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", False)
+        t_off = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=None)
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", True)
+        t_on = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=None)
+        assert t_off.rsi_pts < 0
+        assert t_on.rsi_pts == 0
+
+    def test_dip_beats_extended_overall(self, pb_on):
+        # end-to-end momentum: a dip-to-support outscores an extended chaser
+        dip = make_indicators({"Close": 100.0, "EMA_20": 99.5, "SMA_50": 98.0, "ATR": 2.0, "RSI": 45.0})
+        ext = make_indicators({"Close": 120.0, "EMA_20": 110.0, "SMA_50": 105.0, "ATR": 2.0, "RSI": 60.0})
+        m_dip = calculate_swing_momentum_score(make_stock(price=100.0), dip, df=None, rs_value=0.0, regime="bull")
+        m_ext = calculate_swing_momentum_score(make_stock(price=120.0), ext, df=None, rs_value=0.0, regime="bull")
+        assert m_dip.total > m_ext.total
+
+
+# ---------------------------------------------------------------------------
+# ADX hard gate (v34 baseline, restored v39): adx<20 → technical 0, >=20 → scores.
+# The v36 "15-20 half credit" graduation was untested + had leaked into the
+# breakout/baseline path; reverted. Breakout = no trend, no setup.
+# ---------------------------------------------------------------------------
+
+class TestSwingAdxBand:
+    # breakout scorer (pullback now default ON) — pin flag off to test the breakout ADX gate
+    @pytest.fixture(autouse=True)
+    def _breakout(self, monkeypatch):
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", False)
+
+    # flat-then-jump df → sma50_rising=True → positive pre-gate technical base
+    DF = staticmethod(lambda: make_df([80.0] * 55 + [95.0] * 10))
+
+    def test_adx_full_above_20(self):
+        ind = make_indicators({"ADX": 25.0})
+        assert calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=60.0, df=self.DF()).total > 0
+
+    def test_adx_15_to_20_hard_zero(self):
+        full = calculate_swing_technical_score(make_indicators({"ADX": 25.0}), 95.0, 110.0, period_rsi=60.0, df=self.DF()).total
+        gated = calculate_swing_technical_score(make_indicators({"ADX": 17.0}), 95.0, 110.0, period_rsi=60.0, df=self.DF()).total
+        assert full > 0
+        assert gated == 0   # below 20 → killed, no partial credit
+
+    def test_adx_below_15_zero(self):
+        ind = make_indicators({"ADX": 12.0})
+        assert calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=60.0, df=self.DF()).total == 0
+
+
+# ---------------------------------------------------------------------------
+# Pullback falling-knife guard (shared live+sim helper) — ROADMAP 6d
+# ---------------------------------------------------------------------------
+
+class TestPullbackGuard:
+    @staticmethod
+    def _rising(n=230, lo=100.0, hi=200.0):
+        return make_df(list(np.linspace(lo, hi, n)))
+
+    def test_passes_intact_uptrend(self):
+        from src.core.scoring_swing import pullback_uptrend_guard
+        df = self._rising()
+        price = float(df["Close"].iloc[-1])
+        ok, reason = pullback_uptrend_guard(df, price, rs_value=1.0)
+        assert ok is True
+
+    def test_fails_insufficient_history(self):
+        from src.core.scoring_swing import pullback_uptrend_guard
+        ok, reason = pullback_uptrend_guard(make_df([100.0] * 50), 100.0, rs_value=1.0)
+        assert ok is False and "220" in reason
+
+    def test_fails_price_below_sma50(self):
+        from src.core.scoring_swing import pullback_uptrend_guard
+        df = self._rising()
+        ok, reason = pullback_uptrend_guard(df, 120.0, rs_value=1.0)   # well below SMA50
+        assert ok is False and "SMA50" in reason
+
+    def test_fails_rs_not_positive(self):
+        from src.core.scoring_swing import pullback_uptrend_guard
+        df = self._rising()
+        price = float(df["Close"].iloc[-1])
+        ok, reason = pullback_uptrend_guard(df, price, rs_value=0.0)
+        assert ok is False and "Nifty" in reason
+
+    def test_fails_flat_trend_sma50_not_rising(self):
+        from src.core.scoring_swing import pullback_uptrend_guard
+        df = make_df([100.0] * 230)            # flat → SMA50 not rising
+        ok, reason = pullback_uptrend_guard(df, 100.0, rs_value=1.0)
+        assert ok is False and "rising" in reason
+
+    def test_fails_too_deep_pullback(self):
+        from src.core.scoring_swing import pullback_uptrend_guard
+        # flat base then a recent sharp run-up: SMA50 lags well below the 60d high,
+        # so a price above SMA50 can still be >15% below the high → breakdown depth.
+        df = make_df([100.0] * 180 + list(np.linspace(100.0, 200.0, 50)))
+        ok, reason = pullback_uptrend_guard(df, 160.0, rs_value=1.0)
+        assert ok is False and "deep" in reason
+
+
+# ---------------------------------------------------------------------------
+# Piece 4 — pullback stop (SMA50-anchored) in get_dynamic_target
+# ---------------------------------------------------------------------------
+class TestPullbackStop:
+    HOLD = 10  # mid tier (7-15d) — pullback stop only applies here
+
+    @staticmethod
+    def _dip_df():
+        # Long rising trend then a shallow pullback toward the rising 50-day average.
+        rising = list(np.linspace(100.0, 150.0, 220))
+        dip = [149.0, 147.0, 145.5, 146.0, 146.5]
+        return make_df(rising + dip)
+
+    @staticmethod
+    def _at_ma_df():
+        # Rises then nearly flat (tiny upslope) → price just above SMA50 → distance ~0
+        # → 1×ATR floor bites. Strict price>SMA50 needed for the pullback branch to fire.
+        return make_df(list(np.linspace(100.0, 150.0, 180)) + list(np.linspace(150.0, 150.5, 50)))
+
+    @staticmethod
+    def _extended_df():
+        # Flat base then a sharp recent rally → SMA50 far below price → cap bites.
+        return make_df([100.0] * 180 + list(np.linspace(100.0, 200.0, 50)))
+
+    def test_off_unchanged(self):
+        df = self._dip_df()
+        a = get_dynamic_target(df, holding_days=self.HOLD, pullback_mode=False)
+        b = get_dynamic_target(df, holding_days=self.HOLD, pullback_mode=False)
+        assert a["stop_loss_pct"] == b["stop_loss_pct"]
+
+    def test_pullback_tighter_than_default(self):
+        df = self._dip_df()
+        off = get_dynamic_target(df, holding_days=self.HOLD, pullback_mode=False)
+        on  = get_dynamic_target(df, holding_days=self.HOLD, pullback_mode=True)
+        assert on["stop_loss_pct"] < off["stop_loss_pct"]
+
+    def test_floor_at_one_atr(self):
+        df = self._at_ma_df()
+        on = get_dynamic_target(df, holding_days=self.HOLD, pullback_mode=True)
+        # distance≈0 + buffer → floored to 1×ATR (daily_move_pct)
+        assert abs(on["stop_loss_pct"] - on["daily_move_pct"]) < 0.4
+
+    def test_cap_holds_when_extended(self):
+        df = self._extended_df()
+        cap = config.MAX_STOP_LOSS_LARGE_CAP
+        on = get_dynamic_target(df, holding_days=self.HOLD,
+                                max_stop_loss_large_cap=cap, pullback_mode=True)
+        assert on["stop_loss_pct"] == round(cap, 2)
+
+    def test_rr_still_respected(self):
+        df = self._dip_df()
+        on = get_dynamic_target(df, holding_days=self.HOLD, pullback_mode=True)
+        assert on is not None
+        assert on["risk_reward"] >= 1.29   # R:R≥1.3 guard, rounding slack
+
+    def test_pullback_inert_on_short_tier(self):
+        # Short tier (≤5d) uses day-low SL path — pullback flag must not change it.
+        df = self._dip_df()
+        off = get_dynamic_target(df, holding_days=3, pullback_mode=False)
+        on  = get_dynamic_target(df, holding_days=3, pullback_mode=True)
+        assert on["stop_loss_pct"] == off["stop_loss_pct"]
+
+
+# ---------------------------------------------------------------------------
+# Option 1 — pullback-specific technical scorer
+# (ADX relaxed, range rewards near-support, MACD turn-up bonus)
+# ---------------------------------------------------------------------------
+class TestSwingPullbackTechnical:
+    _RISING_DF = staticmethod(lambda: make_df([80.0] * 55 + [95.0] * 10))  # SMA50 rising
+
+    def test_low_adx_not_zeroed_in_pullback(self, monkeypatch):
+        # ADX 15: breakout halves technical (<20); pullback keeps full credit (cooling=dip).
+        ind = make_indicators({"ADX": 15.0, "SMA_50": 95.0, "Close": 96.0, "RSI": 45.0})
+        df = self._RISING_DF()
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", False)
+        off = calculate_swing_technical_score(ind, 95.0, 130.0, period_rsi=45.0, df=df)
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", True)
+        on = calculate_swing_technical_score(ind, 95.0, 130.0, period_rsi=45.0, df=df)
+        assert on.total > off.total
+
+    def test_truly_dead_adx_still_killed_in_pullback(self, monkeypatch):
+        # ADX < 12 = no trend at all → killed even in pullback.
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", True)
+        ind = make_indicators({"ADX": 10.0, "SMA_50": 95.0, "Close": 96.0, "RSI": 45.0})
+        df = self._RISING_DF()
+        assert calculate_swing_technical_score(ind, 95.0, 130.0, period_rsi=45.0, df=df).total == 0
+
+    def test_pullback_rewards_near_support_over_resistance(self, monkeypatch):
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", True)
+        df = self._RISING_DF()
+        ind_sup = make_indicators({"ADX": 25.0, "SMA_50": 95.0, "Close": 96.0, "RSI": 45.0})   # near support
+        ind_res = make_indicators({"ADX": 25.0, "SMA_50": 95.0, "Close": 128.0, "RSI": 45.0})  # near resistance
+        near_sup = calculate_swing_technical_score(ind_sup, 95.0, 130.0, period_rsi=45.0, df=df)
+        near_res = calculate_swing_technical_score(ind_res, 95.0, 130.0, period_rsi=45.0, df=df)
+        assert near_sup.total > near_res.total
+
+    def test_breakout_still_rewards_near_resistance(self, monkeypatch):
+        # Regression: with flag OFF, near-resistance must still beat near-support.
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", False)
+        df = self._RISING_DF()
+        ind_sup = make_indicators({"ADX": 25.0, "SMA_50": 95.0, "Close": 96.0, "RSI": 60.0})
+        ind_res = make_indicators({"ADX": 25.0, "SMA_50": 95.0, "Close": 128.0, "RSI": 60.0})
+        near_sup = calculate_swing_technical_score(ind_sup, 95.0, 130.0, period_rsi=60.0, df=df)
+        near_res = calculate_swing_technical_score(ind_res, 95.0, 130.0, period_rsi=60.0, df=df)
+        assert near_res.total > near_sup.total
+
+    @staticmethod
+    def _hist_df(hist):
+        closes = [100.0] * 30
+        idx = pd.date_range("2024-01-01", periods=30, freq="D")
+        return pd.DataFrame({"Open": closes, "High": closes, "Low": closes,
+                             "Close": closes, "Volume": [1_000_000] * 30,
+                             "MACD_Hist": hist}, index=idx)
+
+    def test_pullback_macd_turnup_bonus(self, monkeypatch):
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", True)
+        df = self._hist_df([0.0] * 27 + [0.1, 0.2, 0.3])   # rising 3 bars
+        ind = make_indicators({"ADX": 25.0, "MACD": 0.1, "MACD_Signal": 0.05,
+                               "EMA_20": None, "SMA_50": None})
+        s = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df)
+        assert s.macd_pts > 0
+
+    def test_pullback_macd_falling_no_penalty(self, monkeypatch):
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", True)
+        df = self._hist_df([0.0] * 27 + [-0.1, -0.2, -0.3])  # falling, h0<0
+        ind = make_indicators({"ADX": 25.0, "MACD": 0.1, "MACD_Signal": 0.05,
+                               "EMA_20": None, "SMA_50": None})
+        s = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df)
+        assert s.macd_pts == 0   # cooling histogram is the dip — not punished
+
+    def test_breakout_macd_falling_penalised(self, monkeypatch):
+        # Regression: flag OFF still penalises a deteriorating histogram.
+        monkeypatch.setattr(config, "SWING_PULLBACK_ENABLED", False)
+        df = self._hist_df([0.0] * 27 + [-0.1, -0.2, -0.3])
+        ind = make_indicators({"ADX": 25.0, "MACD": 0.1, "MACD_Signal": 0.05,
+                               "EMA_20": None, "SMA_50": None})
+        s = calculate_swing_technical_score(ind, 95.0, 110.0, period_rsi=45.0, df=df)
+        assert s.macd_pts < 0

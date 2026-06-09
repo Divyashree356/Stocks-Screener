@@ -100,6 +100,7 @@ class _OpenPosition:
     highest_price: float = 0.0  # peak price seen during hold (for trailing stop)
     peak_return_pct: float = 0.0  # max favorable excursion % seen during hold
     grace_extended: bool = False  # grace period extension applied once already
+    entry_dip_pct: float = 0.0  # % below 60d high at entry (diagnostic — knife vs shallow pullback)
 
 
 @dataclass
@@ -194,7 +195,10 @@ class PaperTrader:
             self._precompute_indicators(symbols, all_data)
             progress.update(t_ind, completed=True)
 
-            self._load_sig_cache(symbols, fetch_period)
+            # --no-cache must mean fresh scoring too — sig cache keyed on config hash,
+            # not on warmup/data shape, so stale entries survive data changes otherwise.
+            if self.use_cache:
+                self._load_sig_cache(symbols, fetch_period)
 
             trading_days = self._trading_days(all_data, symbols, start_date, end_date)
 
@@ -535,6 +539,7 @@ class PaperTrader:
                 max_stop_loss_large_cap=_sl_large_f,
                 max_stop_loss_midsmall_cap=_sl_midsmall_f,
                 support_level=round(support, 2) if support else None,
+                pullback_mode=(config.SWING_PULLBACK_ENABLED and eff_mode == "swing"),
             )
             if risk is None:
                 _reject("invalid_rr:target_lte_sl")
@@ -562,6 +567,13 @@ class PaperTrader:
                 "entry_price": current_price,
                 "price_change_pct": price_change,
                 "daily_move_pct": _daily_mv,
+                # Pullback SL is anchored to SMA50 (not derivable from daily_move_pct
+                # alone) — cache it so the cached-path recompute matches the fresh path.
+                "pullback_sl_pct": (
+                    risk.get("stop_loss_pct")
+                    if (config.SWING_PULLBACK_ENABLED and eff_mode == "swing")
+                    else None
+                ),
                 "support_level": round(support, 2) if support else None,
                 "adx_value": _adx_val_c,
                 # sub-scores
@@ -710,6 +722,15 @@ class PaperTrader:
         # Live order: earnings(skip — no historical source) → ADX → VIX → FII(skip — no
         # historical FII data) → distribution → sector-sideways → long large-cap.
 
+        # Pullback falling-knife guard (mirrors screener.py) — shared helper, no drift.
+        # Only when pullback entry enabled; rejects dips where the uptrend isn't intact.
+        if config.SWING_PULLBACK_ENABLED and eff_mode == "swing":
+            from src.core.scoring_swing import pullback_uptrend_guard
+            _pb_ok, _pb_reason = pullback_uptrend_guard(df, current_price, rs_value)
+            if not _pb_ok:
+                _reject("swing:reject:pullback_guard")
+                return None
+
         # Swing ADX floor (mirrors screener.py)
         if eff_mode == "swing":
             if _cached_sig is not None:
@@ -838,11 +859,15 @@ class PaperTrader:
                 else _smom.rs_pts if eff_mode == "swing" else 0
             )
 
+        _high60 = float(df["Close"].tail(60).max())
+        _entry_dip = round((_high60 - current_price) / _high60 * 100, 2) if _high60 > 0 else 0.0
+
         return _OpenPosition(
             trade_id=str(uuid.uuid4()),
             symbol=symbol,
             signal_date=day,
             entry_price=current_price,
+            entry_dip_pct=_entry_dip,
             target_price=target,
             stop_loss=stop_loss,
             holding_days=holding_days,
@@ -998,6 +1023,9 @@ class PaperTrader:
             "resolution_date": exit_date.isoformat(),
             "position_value": pos.position_value,
             "extensions": pos.extensions,
+            "entry_dip_pct": pos.entry_dip_pct,
+            "peak_return_pct": pos.peak_return_pct,
+            "rs_score": pos.rs_score,
         })
 
     # ── data helpers ───────────────────────────────────────────────────────────
@@ -1038,6 +1066,11 @@ class PaperTrader:
                 "LONG_VOLUME_WEIGHT", "LONG_MOMENTUM_WEIGHT", "LONG_TECHNICAL_WEIGHT", "LONG_FLAT_BASE_BONUS",
                 "RS_LOOKBACK_BTST", "RS_LOOKBACK_SWING", "RS_LOOKBACK_LONG",
                 "ATR_STOP_LOSS_MULTIPLIER", "ATR_TARGET_MULTIPLIER",
+                # pullback-entry (ROADMAP 6d) — flag + thresholds MUST be in the cache key,
+                # else flag-flip A/B collides with stale cache (the trap hit 2026-06-05).
+                "SWING_PULLBACK_ENABLED", "SWING_PULLBACK_MA_ATR_MULT",
+                "SWING_PULLBACK_EXTENDED_ATR", "SWING_PULLBACK_RSI_LOW", "SWING_PULLBACK_RSI_HIGH",
+                "SWING_PULLBACK_MAX_DEPTH_PCT", "SWING_PULLBACK_SL_BUFFER_PCT",
             ]
         ]
         return hashlib.md5(str(vals).encode()).hexdigest()[:8]
@@ -1103,7 +1136,12 @@ class PaperTrader:
         sl_floor = max(daily_move_pct * 1.0, _pct_floor)
         stop_loss_pct = max(min(raw_sl_pct, atr_cap), sl_floor)
 
-        if support_level and 0 < support_level < entry_price:
+        # Pullback SL (piece 4): SMA50-anchored stop cached at scoring time. Use it
+        # directly and skip the support-anchor widening (would undo the tight stop).
+        pullback_sl_pct = entry.get("pullback_sl_pct")
+        if pullback_sl_pct and pullback_sl_pct > 0:
+            stop_loss_pct = pullback_sl_pct
+        elif support_level and 0 < support_level < entry_price:
             buf = getattr(config, "SUPPORT_SL_BUFFER_PCT", 0.3)
             max_mult = getattr(config, "SUPPORT_SL_MAX_MULTIPLIER", 1.5)
             support_sl_pct = (entry_price - support_level) / entry_price * 100 + buf
@@ -1174,7 +1212,10 @@ class PaperTrader:
     def _fetch_data(self, symbols: List[str], start_date: date, fetch_period: str = "1y") -> pd.DataFrame:
         """Bulk OHLCV fetch via yfinance. Cached to JSON for 24h."""
         _CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        warmup_days = 400 if self.mode in ("long", "auto") else 90
+        # Swing needs 400-bar warmup too: SMA200 slope (technical, 8pts) + the pullback
+        # uptrend guard both require 220+ bars. 90 starved TRAIN → 0 trades early (mirror
+        # of the live piece-1 fix that bumped swing OHLCV fetch 3mo → 1y).
+        warmup_days = 400 if self.mode in ("long", "auto", "swing") else 90
         key = self._cache_key(list(symbols) + [NIFTY_TICKER, VIX_TICKER] + _ALL_SECTOR_TICKERS + [fetch_period, self.mode, f"w{warmup_days}"])
         data_path = _CACHE_DIR / f"ohlcv_{key}.json"
 

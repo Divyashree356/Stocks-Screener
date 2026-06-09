@@ -60,13 +60,25 @@
   - **Root lesson (A1 + A2 both)**: DB band tables LIE — A1 (capital-reshuffle) and A2 (version-mixing). Only `--overfit-check` (fresh single-version in-memory PaperTrader) is honest. ROADMAP said this; we drifted twice. Retire band-table analysis.
   - The premise-bust note's whole analysis (48.9% "honest baseline", regime bands, conf bands, correlation) was computed on the NULL-version mixed rows → tainted. Regime conclusion (Task 5) may still hold directionally but is unverified on v34.
 
-- [ ] **A3. Regime ADX gradient** (promoted from dead Task 5 sub-item — now justified)
-  - Honest sim lumps 468/492 = 95% of 2y into "sideways". 2 years can't be 95% sideways → binary regime threshold (ADX=24 sideways, ADX=26 bull) is too coarse to be useful.
-  - Make regime classification a gradient, not a binary cutoff. Bigger fix in `market_regime.py`. Validate 30+ outcomes before trusting.
+- [x] **A3. Regime ADX gradient — TESTED, NO HOLDOUT EDGE, dead** (2026-06-05)
+  - Premise confirmed: Nifty ADX median 19.2 → ~118 uptrend days mislabeled sideways (binary ADX>25 bull gate too coarse). So diagnosis was right.
+  - **But the FIX fails**: lowered bull ADX gate 25→18, ran overfit-check. HOLDOUT 48.3% / −₹1,049 vs baseline 50.0% / +₹377 — loses. Relabeling sideways→bull just promotes WATCH→BUY at the same confidence = mimics a confidence-floor cut. A1 already proved floor changes are a wash (capital reshuffle). Reverted.
+  - Root: regime relabel has no independent edge — it rides the same break-even signal. Dead.
 
-- [ ] **6. Volume floor gate**
-  - Volume is strongest positive predictor. Add min volume score → reject or force WATCH.
-  - Find threshold via sim.
+- [x] **6. Volume floor gate — PREMISE DEAD, do not build as specced** (2026-06-04)
+  - Premise was "volume is strongest positive predictor" — a broken-sim/live finding.
+  - **Killed by honest sim** (`data/sim_results/2026-06-04_swing_1y_v34_delivery_neutrality.md`).
+  - On honest sim, swing volume = delivery-only, and delivery is NEUTRAL: wins 3.65 vs losses 3.69 avg; WR by band non-monotonic (0=47.7%, 3=49.2%, 6=42.5%, 10=50.8%) — no gradient. A volume floor would gate on noise.
+  - NOT a Task-3 bug: delivery z-score spreads clean (0/3/6/10 all populated), math correct — the signal itself has no edge on nifty50 large-caps.
+  - Surviving thread: delivery≥10-only band hints at weak edge (50.8% WR, +0.27% avg ret, sole positive) but n=59 — too thin. Revisit only if a larger run reproduces it.
+  - Root: every swing component is neutral (ceiling effect, same as long mode) — universe too clean, gates do all discrimination. That's the real blocker, not volume.
+
+- [x] **6e. Exit mechanics (trailing + breakeven stop) — TESTED, BOTH FAIL via whipsaw, dead** (2026-06-05)
+  - Chased the win/loss asymmetry (avg win ≈ avg loss ≈ ±3% → 1:1 payoff → break-even by construction) into EXIT logic. Sim caps winners at fixed target (~+3.8%); losers run deeper (−4 to −5%).
+  - **Trailing stop** (let winners run, trail 2×ATR below peak): HOLDOUT 50.0%→40.7%, +₹377→−₹1,845. Winners got SMALLER — trail sits ~5% below peak, gives back the move before firing. Winners mean-revert, they don't run.
+  - **Breakeven stop** (cut losers, raise SL to entry after +1.5%): HOLDOUT 50.0%→25.0% (Δ−13.7pp OVERFIT), +₹377→−₹2,032. Cut avg loss as designed (−3.0%→−2.1%) but crushed WR — stock tags +1.5%, wiggles to entry, exits flat → the would-be winner is killed by normal noise.
+  - **Both fail identically**: universe oscillates → any in-trade protective stop whipsaws. Fixed target + ATR SL + 3-day grace already near-optimal for mean-reverting large-caps. Leave exits as-is.
+  - Log: `data/sim_results/2026-06-05_swing_1y_v34_exit_mechanics_dead.md`. This is what flips 6d from "blocked idea" to "lead candidate".
 
 - [ ] **6b. Outcome weight retuning** (from TODO, blocked on data)
   - Use component correlation to rebalance swing weights (Tech 40 / Mom 25 / Vol 20 / Pattern 15) after 20–30 logged trades.
@@ -76,10 +88,12 @@
   - `flag_range < pole * 0.35` is intuition, not researched. After 30–50 logged flag trades, check threshold vs WR.
   - Consider ATR-relative threshold for volatile names. Blocked on outcome pipeline.
 
-- [ ] **6d. Pullback-entry vs breakout-entry research** (entry-timing bias)
+- [x] **6d. Pullback-entry — SHIPPED as DEFAULT swing entry (v40, validated nifty100 3y)** (2026-06-08)
   - **Problem**: swing momentum is dominated by 60d-high proximity → screener prefers stocks that have ALREADY run. Two consequences: (a) buys extended names → vulnerable to mean reversion ("buy up then it drops"), (b) skips strong stocks pulling back to support in an uptrend ("miss buys when market dips"). Two faces of the same breakout bias.
   - **Idea**: add/test a pullback entry — in a *confirmed uptrend* (regime + RS still positive), reward a leader dipping to support (RSI cooled ~40–50, price at rising SMA/EMA) instead of pressing new highs. NOT "buy when market down" — regime filter stays; only entry timing within the move changes. Lower entry, tighter stop, better R:R.
-  - **Blocked**: core scoring-architecture change. Must validate walk-forward on an HONEST sim (delivery in sim + gate alignment done first). Tuning entry style on today's broken sim = overfitting. Belongs after Phase 1.
+  - **Now actively motivated (2026-06-05)**: 5 digs (delivery, all components, regime relabel, trailing stop, breakeven stop) all break-even — see `data/sim_results/2026-06-05_swing_1y_v34_exit_mechanics_dead.md`. The two exit-stop failures both whipsawed → proved **the universe mean-reverts**. Current breakout strategy fights that (buys 60d-highs right before reversion → winners cap +3.8%, stops whipsaw). Pullback-entry is the one structural idea that works WITH mean-reversion. Every tuning knob is exhausted; this is the remaining lever.
+  - **Step 0 pre-check DONE — PREMISE PASSES (2026-06-05)**: `scripts/pullback_premise_check.py`, log `data/sim_results/2026-06-05_swing_pullback_premise_step0.md`. Read-only setup→forward-return test, no stop. Pullback beats breakout on win rate (54% vs 47% @7–10d) and median (typical pullback +0.63% @10d vs breakout −0.22%). Breakout median negative at every horizon — confirms buying 60d-highs loses in this universe. Catch: pullback *average* still ~flat (−0.03%) from a few falling-knife losers — but the test has NO stop; a stop caps those → avg moves toward the positive median. So it understates pullback. Only 185 setups/2y (~4/stock) → thin live screen. Enough to build.
+  - **Step 1 — BUILT + VALIDATED (2026-06-08)**: pullback scorer is a separate path (`SWING_PULLBACK_ENABLED`, default **true**); breakout kept via flag=false. Momentum PRIMARY = healthy dip near rising EMA20/SMA50 in confirmed uptrend. Falling-knife guard (price > rising SMA50, SMA200 rising, RS>0, depth ≤15% below 60d high). SMA50-anchored stop. Swing now fetches 1y OHLCV (SMA200). Walk-forward 3y nifty100: HOLDOUT pullback 60.3% WR / +0.64%/trade / ₹+7,397 vs breakout 51.5% / +0.09% / ₹+4,433 — wins every axis + generalizes. **Root unlock = universe (nifty100 dispersion), not knobs** — reverses "don't expand universe". Default swing universe nifty50→nifty100 (pullback starves on nifty50, ~22 trades/2y). Detail: `data/sim_results/2026-06-08_swing_pullback_nifty100_validated.md`.
 
 ## Phase 3 — Features (after scoring stable)
 

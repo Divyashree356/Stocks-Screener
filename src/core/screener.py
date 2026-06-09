@@ -143,8 +143,10 @@ class BTSTScreener:
         if not stock:
             return None
 
-        # Long/auto mode needs SMA200 — requires 1y of data (200+ candles)
-        fetch_period = "1y" if self.mode in ("long", "auto") else "3mo"
+        # Long/auto/swing need SMA200 — requires 1y of data (200+ candles).
+        # Swing added (pullback-entry): uptrend guard + SMA200 slope need 220+ bars;
+        # 3mo (~63 bars) silently skipped SMA200 in live, diverging from the 1y sim.
+        fetch_period = "1y" if self.mode in ("long", "auto", "swing") else "3mo"
         history = self.client.fetch_history(symbol, period=fetch_period)
         if history.empty:
             return None
@@ -656,6 +658,7 @@ class BTSTScreener:
             max_stop_loss_large_cap=_sl_large,
             max_stop_loss_midsmall_cap=_sl_midsmall,
             support_level=round(support, 2) if support else None,
+            pullback_mode=(config.SWING_PULLBACK_ENABLED and eff_mode == "swing"),
         )
         if risk_metrics is None:
             return None
@@ -796,6 +799,17 @@ class BTSTScreener:
                 and signal_type in ("BUY", "WATCH")):
             signal_type = "HOLD"
 
+        # Pullback falling-knife guard (ROADMAP 6d) — only when pullback entry enabled.
+        # A pullback BUY is only valid in a genuinely intact uptrend; else the dip is a
+        # breakdown. Shared helper = same logic as sim paper_trader (no drift).
+        if (config.SWING_PULLBACK_ENABLED and eff_mode == "swing"
+                and signal_type in ("BUY", "WATCH")):
+            from src.core.scoring_swing import pullback_uptrend_guard
+            _pb_ok, _pb_reason = pullback_uptrend_guard(df, stock.current_price, rs_value)
+            if not _pb_ok:
+                signal_type = "HOLD"
+                reasoning.append(_pb_reason)
+
         # ADX floor for swing — weak trend stocks get stopped out during market corrections
         # regardless of other signal quality (confirmed 2y nifty100 backtest: ADX<30 → 0% WR quick exits)
         if eff_mode == "swing" and signal_type in ("BUY", "WATCH"):
@@ -833,12 +847,18 @@ class BTSTScreener:
                     store_fii_today()
                     fii_sig = get_fii_signal(lookback_days=5)
                 if fii_sig["penalty"] < 0:
-                    confidence += fii_sig["penalty"]
+                    # Do NOT subtract from confidence here — this runs AFTER signal_type is
+                    # locked (line ~792), so the penalty can never demote a BUY/WATCH; it only
+                    # made the displayed score disagree with the label (BUY shown below the gate
+                    # floor) and slightly skewed allocation. Surface FII selling as a caution
+                    # line only. (To make FII actually gate, move this block above
+                    # _determine_signal_type — parked: FII has no historical source, can't be
+                    # backtested, so changing live gating on it is unvalidated.)
                     streak = fii_sig["consecutive_selling"]
                     net5 = fii_sig.get("net_5d")
                     net5_str = f", 5d net ₹{net5:.0f}cr" if net5 is not None else ""
                     reasoning.append(
-                        f"FII selling {streak}d streak{net5_str} — institutional outflow ({fii_sig['penalty']}pts)"
+                        f"FII selling {streak}d streak{net5_str} — institutional outflow, position with caution"
                     )
             except Exception:
                 logger.debug("FII gate skipped (fetch/db error)", exc_info=True)
@@ -1086,7 +1106,7 @@ class BTSTScreener:
         ]
 
         # 1. Bulk OHLCV — single HTTP call for all symbols
-        fetch_period = "1y" if self.mode in ("long", "auto") else "3mo"
+        fetch_period = "1y" if self.mode in ("long", "auto", "swing") else "3mo"
         bulk_history = self.client.stock_fetcher.fetch_ohlcv_bulk(ns_symbols, period=fetch_period)
 
         # 2. Bulk static meta from DB cache (sector, industry, shares, earnings)
@@ -1186,7 +1206,7 @@ class BTSTScreener:
         display indicators and signal generation.
         """
         stock = self.client.fetch_stock(symbol, force_fresh=force_fresh)
-        fetch_period = "1y" if self.mode in ("long", "auto") else "3mo"
+        fetch_period = "1y" if self.mode in ("long", "auto", "swing") else "3mo"
         history = self.client.fetch_history(symbol, period=fetch_period, force_fresh=force_fresh)
 
         if not stock or history.empty:

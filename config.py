@@ -7,7 +7,7 @@ load_dotenv()
 
 # Scoring version — bump this whenever scoring logic changes in scoring_*.py / scoring_long.py /
 # scoring_swing.py. Included in signal cache hash so stale caches are never silently loaded.
-SCORING_VERSION = int(os.getenv("SCORING_VERSION", "34"))  # 33: RS off completed candle (not today's partial bar); 34: live delivery from bhavcopy DB (last completed day) not flaky per-symbol fetch → deterministic scans, matches sim path
+SCORING_VERSION = int(os.getenv("SCORING_VERSION", "40"))  # 33: RS off completed candle (not today's partial bar); 34: live delivery from bhavcopy DB (last completed day) not flaky per-symbol fetch → deterministic scans, matches sim path; 37: swing pullback entry (flag SWING_PULLBACK_ENABLED, default OFF) — pullback scorer + falling-knife guard + SMA50-anchored stop + pullback technical branches (pieces 2-4 + option 1), all flag-gated; 39: revert untested ADX 15-20 graduation that had leaked into the breakout/baseline path — restored v34 hard adx<20→0 gate (OFF-path = true HEAD baseline); 40: pullback entry now DEFAULT for swing (validated nifty100 3y walk-forward — beats breakout on WR/per-trade/total P&L + generalizes); default swing universe nifty50→nifty100
 
 # Screener Settings
 MIN_CONFIDENCE_THRESHOLD = int(os.getenv("MIN_CONFIDENCE_THRESHOLD", "75"))
@@ -113,6 +113,23 @@ SWING_PATTERN_WEIGHT   = int(os.getenv("SWING_PATTERN_WEIGHT",   "15"))
 
 if SWING_VOLUME_WEIGHT + SWING_MOMENTUM_WEIGHT + SWING_TECHNICAL_WEIGHT + SWING_PATTERN_WEIGHT != 100:
     raise ValueError("Swing scoring weights must sum to 100")
+
+# --- Swing pullback-entry (ROADMAP 6d) — OFF by default ---
+# When True, swing momentum/technical reward a healthy DIP in a confirmed uptrend
+# (price pulled back near a rising EMA20/SMA50, RSI cooled to ~40-50) instead of the
+# default breakout thesis (at the 60d high). VALIDATED 2026-06-08 on nifty100 3y
+# walk-forward: pullback HOLDOUT 60.3% WR / +0.64% per trade / ₹+7,397 vs breakout
+# 51.5% / +0.09% / ₹+4,433 — wins WR, per-trade, total P&L AND generalizes (Δ+1.6pp
+# vs breakout Δ−5.6pp). Robust across both regimes (bull train + bear holdout). Now the
+# DEFAULT swing entry. Set SWING_PULLBACK_ENABLED=false to fall back to breakout.
+# NOTE: needs a dispersed universe (nifty100) — nifty50 starves it (~22 trades/2y).
+SWING_PULLBACK_ENABLED        = os.getenv("SWING_PULLBACK_ENABLED", "true").lower() == "true"
+SWING_PULLBACK_MA_ATR_MULT    = float(os.getenv("SWING_PULLBACK_MA_ATR_MULT",    "1.0"))   # within N×ATR of EMA20/SMA50 = "at support"
+SWING_PULLBACK_EXTENDED_ATR   = float(os.getenv("SWING_PULLBACK_EXTENDED_ATR",   "2.5"))   # beyond N×ATR above MA = extended (chasing) → penalty
+SWING_PULLBACK_RSI_LOW        = float(os.getenv("SWING_PULLBACK_RSI_LOW",        "40"))    # healthy-dip RSI band low
+SWING_PULLBACK_RSI_HIGH       = float(os.getenv("SWING_PULLBACK_RSI_HIGH",       "52"))    # healthy-dip RSI band high
+SWING_PULLBACK_MAX_DEPTH_PCT  = float(os.getenv("SWING_PULLBACK_MAX_DEPTH_PCT",  "15"))    # dip deeper than N% below 60d high = breakdown, not pullback (falling-knife guard)
+SWING_PULLBACK_SL_BUFFER_PCT  = float(os.getenv("SWING_PULLBACK_SL_BUFFER_PCT",  "0.3"))   # SL sits this % below SMA50 anchor (piece 4 — stop under the dip)
 
 MIN_CONFIDENCE_LONG = int(os.getenv("MIN_CONFIDENCE_LONG", "60"))  # bull only, 20-30d positional holds
 LONG_FLAT_BASE_BONUS = int(os.getenv("LONG_FLAT_BASE_BONUS", "10"))  # confidence bonus for flat base pattern (was 8; consistently +1.9-2.6pp WR lift)
