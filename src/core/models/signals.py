@@ -122,6 +122,9 @@ class SignalRecord(BaseModel):
     # Scan mode that generated this signal
     mode: Optional[str] = Field(default=None, description="btst, swing, long, or auto")
 
+    # Scoring version that generated this signal (for clean version-filtered analysis)
+    scoring_version: Optional[int] = Field(default=None, description="config.SCORING_VERSION at signal time")
+
     # Fundamentals score at signal time (0-5 scale)
     fundamentals_score: Optional[int] = Field(None, ge=0, le=5)
 

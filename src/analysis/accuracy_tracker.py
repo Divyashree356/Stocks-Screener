@@ -9,6 +9,7 @@ from typing import Dict, List, Optional
 import yfinance as yf
 from rich.console import Console
 
+import config
 from src.core.models import BTSTSignal, SignalRecord
 
 console = Console()
@@ -67,8 +68,9 @@ class AccuracyTracker:
                             holding_days, confidence_score, component_scores,
                             delivery_percent, delivery_available, market_regime, source, mode,
                             status, exit_price, exit_date,
-                            actual_return_pct, outcome, resolution_date, fundamentals_score
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            actual_return_pct, outcome, resolution_date, fundamentals_score,
+                            scoring_version
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """, (
                         d["id"], d["symbol"], d.get("signal_date"),
                         d["entry_price"], d["target_price"], d["stop_loss"],
@@ -80,6 +82,7 @@ class AccuracyTracker:
                         d.get("exit_price"), d.get("exit_date"),
                         d.get("actual_return_pct"), d.get("outcome"), d.get("resolution_date"),
                         d.get("fundamentals_score"),
+                        d.get("scoring_version"),
                     ))
         except Exception as e:
             console.print(f"[red]Error saving signals: {e}[/red]")
@@ -121,6 +124,7 @@ class AccuracyTracker:
             delivery_available=signal.delivery_available,
             market_regime=regime_name,
             mode=signal.mode,
+            scoring_version=config.SCORING_VERSION,
             fundamentals_score=signal.fundamentals_score,
             status="pending"
         )
