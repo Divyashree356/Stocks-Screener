@@ -87,7 +87,7 @@ class UserProfile:
             "capital": None,
             "risk_per_trade_pct": 1.0,
             "default_index": "nifty100",
-            "default_indices": ["nifty100", "niftybank", "niftyit", "niftymidcap150"],
+            "default_indices": ["nifty100", "niftybank", "niftyit", "niftynext50", "niftymidcap150"],
             "default_holding_days": 30,
             "default_scan_mode": "swing",
             "paper_trading_mode": True,
@@ -142,7 +142,7 @@ class UserProfile:
     
     def get_default_indices(self) -> List[str]:
         """Get default indices for opportunities scanner."""
-        return self.get("default_indices", ["nifty100", "niftybank", "niftyit", "niftymidcap150"])
+        return self.get("default_indices", ["nifty100", "niftybank", "niftyit", "niftynext50", "niftymidcap150"])
 
     def get_default_scan_mode(self) -> str:
         """Get default scan mode (btst/swing/long/auto)."""
