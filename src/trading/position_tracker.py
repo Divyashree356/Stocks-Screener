@@ -496,6 +496,9 @@ class PositionTracker:
             multiplier_per_day=config.ATR_TARGET_MULTIPLIER,
             max_target_large_cap=config.MAX_TARGET_LARGE_CAP,
             max_target_midsmall_cap=config.MAX_TARGET_MIDSMALL_CAP,
+            # Bug 9 fix: Position carries market_cap_category — pass it so
+            # imported mid/small-caps use their wider target/SL caps.
+            market_cap_category=pos.market_cap_category or "large_cap",
             atr_stop_loss_multiplier=config.ATR_STOP_LOSS_MULTIPLIER,
             max_stop_loss_large_cap=config.MAX_STOP_LOSS_LARGE_CAP,
             max_stop_loss_midsmall_cap=config.MAX_STOP_LOSS_MIDSMALL_CAP,

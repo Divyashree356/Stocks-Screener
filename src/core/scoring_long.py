@@ -4,7 +4,7 @@ Entry thesis: breakout above SMA200 or 52-week high, strong confirmed trend
 (ADX > 30), RSI in 50-70 range. Fundamentals quality matters for 20-30d holds;
 institutional accumulation is more important than single-day volume spikes.
 
-Weights: Technical 35%, Fundamentals 30%, Momentum 20%, Volume 15%.
+Weights: Momentum 40%, Technical 30%, Volume 20%, Fundamentals 10% (config.py is source of truth).
 """
 
 from typing import Optional, NamedTuple

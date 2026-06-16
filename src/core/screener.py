@@ -647,6 +647,11 @@ class BTSTScreener:
         # Long mode uses 2× ATR SL — sim shows 54% SL hit rate at 1.5×; normal 25d noise exceeds 1.5× ATR
         _sl_mult = config.ATR_STOP_LOSS_MULTIPLIER_LONG if eff_mode == "long" else config.ATR_STOP_LOSS_MULTIPLIER
 
+        # Bug 9 fix: pass market_cap_category so mid/small-caps get their wider
+        # target+SL caps. Omitting it defaulted to large_cap → mid/small winners
+        # capped short and SLs too tight (stopped on normal mid-cap noise).
+        _mcap_cat = "large_cap" if (stock.market_cap or 0) >= 2e12 else "mid_cap"
+
         risk_metrics = indicators.get_dynamic_target(
             historical_df=df,
             holding_days=holding_days,
@@ -654,6 +659,7 @@ class BTSTScreener:
             multiplier_per_day=config.ATR_TARGET_MULTIPLIER,
             max_target_large_cap=config.MAX_TARGET_LARGE_CAP,
             max_target_midsmall_cap=config.MAX_TARGET_MIDSMALL_CAP,
+            market_cap_category=_mcap_cat,
             atr_stop_loss_multiplier=_sl_mult,
             max_stop_loss_large_cap=_sl_large,
             max_stop_loss_midsmall_cap=_sl_midsmall,

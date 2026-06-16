@@ -530,11 +530,15 @@ class PaperTrader:
             _sl_large_f = config.MAX_STOP_LOSS_LARGE_CAP_LONG if eff_mode == "long" else config.MAX_STOP_LOSS_LARGE_CAP
             _sl_midsmall_f = config.MAX_STOP_LOSS_MIDSMALL_CAP_LONG if eff_mode == "long" else config.MAX_STOP_LOSS_MIDSMALL_CAP
             _sl_mult_f = config.ATR_STOP_LOSS_MULTIPLIER_LONG if eff_mode == "long" else config.ATR_STOP_LOSS_MULTIPLIER
+            # Bug 9 fix: mirror live — pass market_cap_category so mid/small-caps
+            # get wider caps. _mktcap available here (cache or computed at ~460).
+            _mcap_cat_t = "large_cap" if (_mktcap is None or _mktcap >= 2e12) else "mid_cap"
             risk = indicators.get_dynamic_target(
                 historical_df=df, holding_days=holding_days, atr_period=14,
                 multiplier_per_day=config.ATR_TARGET_MULTIPLIER,
                 max_target_large_cap=config.MAX_TARGET_LARGE_CAP,
                 max_target_midsmall_cap=config.MAX_TARGET_MIDSMALL_CAP,
+                market_cap_category=_mcap_cat_t,
                 atr_stop_loss_multiplier=_sl_mult_f,
                 max_stop_loss_large_cap=_sl_large_f,
                 max_stop_loss_midsmall_cap=_sl_midsmall_f,

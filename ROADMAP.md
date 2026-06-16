@@ -112,9 +112,10 @@
 
 ## Cleanup (anytime, low priority)
 
-- [ ] **9. `market_cap_category` bug**
-  - `get_dynamic_target()` takes the param but screener/paper_trader/position_tracker omit it.
-  - All stocks default to large-cap target caps → mid-caps get wrong (tighter) targets.
+- [x] **9. `market_cap_category` bug** — DONE (v41, 2026-06-15)
+  - `get_dynamic_target()` took the param but screener/paper_trader/position_tracker omitted it → all stocks defaulted to large-cap target/SL caps → mid/small-caps got wrong (tighter) caps.
+  - Fix: all 3 callers now pass `market_cap_category` (from `stock.market_cap` / `_mktcap` / `pos.market_cap_category`). SCORING_VERSION 40→41.
+  - Re-validated nifty100 3y `--overfit-check`: HOLDOUT rupee-identical (60.3% / ₹+7,397) — inert on nifty100 (all ≥₹2T) = zero regression on validated edge. Benefit shows on mid/small universes.
 
 - [x] **10. Dead code removal** — DONE
   - `scan_persistence.py` source was already deleted; removed leftover stale artifacts (`.pyc`, `data/cache/*.bak`).

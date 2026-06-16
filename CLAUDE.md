@@ -191,12 +191,12 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 
 ## Gotchas & Anti-Patterns
 
-1. `scoring_long.py` docstring WRONG ("Tech35/Fund30/Mom20/Vol15"). config = Tech30/Mom40/Vol20/Fund10. **Trust config.py.**
+1. `scoring_long.py` docstring fixed (was "Tech35/Fund30/Mom20/Vol15"). config = Tech30/Mom40/Vol20/Fund10. **Trust config.py.**
 2. `models/signals.py`: `delivery_score` actual max ~17 (Pydantic `le=20` for flex).
-3. Tiered target caps `MAX_TARGET_*_SHORT/MID/LONG` wired in `get_dynamic_target()` BUT most callers (screener/paper_trader/position_tracker) omit `market_cap_category` → mid/small-caps wrongly use large_cap caps.
-4. Signal persistence gate removed; `scan_persistence.py` = dead code.
+3. **FIXED (v41, bug 9)**: tiered target caps `MAX_TARGET_*_SHORT/MID/LONG` in `get_dynamic_target()` — all 3 callers (screener/paper_trader/position_tracker) now pass `market_cap_category`, so mid/small-caps get their wider caps. Was defaulting large_cap → mid/small winners capped short, SLs too tight. Inert on nifty100 (all ≥₹2T); bites on mid/small universes.
+4. Signal persistence gate removed; `scan_persistence.py` already deleted (prior cleanup).
 5. Long small-cap filter: < ₹20B → `return None`.
-6. `get_dynamic_target()` caller mismatch: screener passes `support_level=` but omits `market_cap_category` → mid/small wrongly large_cap.
+6. **FIXED (v41, bug 9)** — see #3 (was: screener passed `support_level=` but omitted `market_cap_category`).
 7. Dual scoring paths (debt): screener + paper_trader implement gates independently. See Signal Pipelines.
 8. **Sim history — 2 paths, 1 trap**: Files `data/sim_results/*.md` (v18→current, WR + correlation + changelogs) = ground truth. DB `btst outcomes --source simulation` mixes ALL scoring versions (v18–v31+, no version filter) — do NOT use for historical sim analysis. Use `data/sim_results/` files.
 
@@ -238,6 +238,7 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 - **Universe expansion (midcap150)**: 109 large + 150 mid dropped WR 57.1%→52.1% **for breakout**. Midcap-only = 53.1%. Don't expand to midcap for *breakout* — volatility not calibrated. BUT see 2026-06-08: **nifty100 (next50) IS validated for PULLBACK** — dispersion fixed the ceiling effect; the prior "don't expand" was a breakout-on-nifty50 conclusion, not universal.
 - **2026-06-08 swing PULLBACK validated (v40, nifty100 3y walk-forward)**: pullback entry now DEFAULT swing. HOLDOUT 60.3% WR / +0.64% per trade / ₹+7,397 vs breakout 51.5% / +0.09% / ₹+4,433 — wins WR + per-trade + total P&L (1/3 the trades) + generalizes (Δ+1.6pp vs breakout −5.6pp). Regime-robust: bull train flat (doesn't chase), bear holdout outperforms (downside protection). Breakout *lost ₹10.6k buying 60d-highs in a +7.3% bull year*. Root unlock = **universe (nifty100 dispersion), not knobs** — reverses "pullback shelved" + "don't expand". Details: `data/sim_results/2026-06-08_swing_pullback_nifty100_validated.md`. NOT the lever: RS filter (wins≈losses RS), tighter knife-depth (nifty50-only), exit mechanics (dead). nifty50 starves pullback (~22 trades/2y).
 - **Didn't work**: ADX floor 20→25 worsened WR; pivot proximity replacement regressed; consolidation breakout recalibration never fires (ATR expansion in momentum universe, 0.70 unreachable, min observed ~0.76); universe expansion degraded.
+- **2026-06-15 pullback trend-RS gate (REJECTED, not shipped)**: hypothesis — pullback gates (falling-knife guard + signal-type RS gate) use 5d "dip-RS" which goes negative *by design* during the dip, so a 20d trend-RS should unblock good pullbacks wrongly rejected. A/B nifty100 3y: variant gave **+26% more HOLDOUT signals (73→92) but −3.8pp WR (60.3→56.5), lower per-trade (+0.66→+0.50%), lower P&L both splits**. The extra dips the 5d RS blocks are genuinely *worse* trades — short RS earns its keep. Loosening RS dilutes with marginal trades. Don't re-attempt RS-loosening (variants 2/3 = harder loosening → expected worse). Conclusion: RS gate is NOT the cause of sparse signals; quiet days = genuinely few qualifying pullbacks (correct conservatism).
 - **Sideways/bear**: all 8 losses from sideways/bear; −10 penalty insufficient — needs heavier filter.
 - **Pattern score saturation**: non-discriminating at 10–12pts (wins + losses), low predictive power.
 - **2026-06-02 v34 honest baseline**: 221 trades, ~48% WR. Only trustworthy after DB purge.

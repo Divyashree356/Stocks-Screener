@@ -9,6 +9,7 @@ from src.core.indicators import calculate_ema, calculate_adx
 import config
 
 _DISK_CACHE_TTL = 5 * 60  # 5 minutes — cross-process consistency
+_DISK_STALE_TTL = 7 * 24 * 60 * 60  # 7 days — emergency fallback when ^NSEI fetch fails
 _DISK_CACHE_KEY = "regime:nifty"
 
 
@@ -93,11 +94,27 @@ class RegimeDetector:
         """Fetch Nifty 50 data and classify regime."""
         try:
             ticker = yf.Ticker("^NSEI")
-            df = ticker.history(period="1y", interval="1d")
+
+            # ^NSEI intermittently returns an empty frame (transient yfinance/rate-limit
+            # hiccup). Retry with backoff before giving up — one flaky call must not nuke
+            # the whole scan to UNKNOWN (which forces RS=None → pullback guard rejects all
+            # → every stock HOLD).
+            df = None
+            for _attempt in range(3):
+                try:
+                    df = ticker.history(period="1y", interval="1d")
+                except Exception:
+                    df = None
+                if df is not None and not df.empty and len(df) >= 50:
+                    break
+                time.sleep(0.5 * (_attempt + 1))
 
             # Need at least EMA50 worth of candles; EMA200 is best-effort
-            if df.empty or len(df) < 50:
-                return self._unknown_regime()
+            if df is None or df.empty or len(df) < 50:
+                # Nifty unavailable after retries — reuse last good regime instead of
+                # degrading to UNKNOWN. Regime moves slowly; day-old nifty_history is
+                # fine for RS. Only UNKNOWN on true cold start (nothing cached anywhere).
+                return self._fallback_regime()
 
             # Calculate indicators — EMA200 needs 200 candles; fall back to EMA50-only when short history
             ema_50 = calculate_ema(df['Close'], 50)
@@ -182,11 +199,38 @@ class RegimeDetector:
             return result
 
         except Exception:
-            # Fresh fetch failed — return last known regime (preserves nifty_history for RS gate)
-            if RegimeDetector._last_known is not None:
-                stale_seconds = int(time.time() - RegimeDetector._last_known.get("_fetched_at", time.time()))
-                return {**RegimeDetector._last_known, "is_stale": True, "stale_seconds": stale_seconds}
-            return self._unknown_regime()
+            # Fresh fetch/classify failed — reuse last good regime (preserves nifty_history for RS gate)
+            return self._fallback_regime()
+
+    def _fallback_regime(self) -> dict:
+        """Reuse the last good regime when a fresh Nifty fetch fails.
+
+        Without this, one flaky ^NSEI call returns UNKNOWN → rs_value=None for every
+        stock → pullback guard rejects all → entire scan shows HOLD. Fallback chain:
+        in-memory last_known → stale disk cache (ignores 5-min TTL) → UNKNOWN (true cold start).
+        Day-old regime + nifty_history is acceptable: regime shifts slowly and RS only
+        needs a recent benchmark return.
+        """
+        # 1. In-memory last known (same process)
+        if RegimeDetector._last_known is not None:
+            stale_seconds = int(time.time() - RegimeDetector._last_known.get("_fetched_at", time.time()))
+            return {**RegimeDetector._last_known, "is_stale": True, "stale_seconds": stale_seconds}
+
+        # 2. Stale disk cache (cross-process) — ignore the 5-min TTL on purpose
+        try:
+            from src.storage.cache_store import cache_store
+            disk_data = cache_store.get(_DISK_CACHE_KEY, _DISK_STALE_TTL)
+            if (disk_data is not None
+                    and disk_data.get("nifty_price", 0) > 1000
+                    and disk_data.get("regime") in ("bull", "sideways", "bear")):
+                result = {**_regime_from_disk(disk_data), "is_stale": True, "stale_seconds": -1}
+                RegimeDetector._last_known = {**result, "_fetched_at": time.time()}
+                return result
+        except Exception:
+            pass
+
+        # 3. True cold start — nothing cached anywhere
+        return self._unknown_regime()
 
     @staticmethod
     def _unknown_regime() -> dict:
