@@ -391,7 +391,14 @@ class BTSTScreener:
         avg_vol = df['Volume'].rolling(20).mean().iloc[-1]
         if pd.isna(avg_vol):
             avg_vol = df['Volume'].mean()
-        is_partial_candle = latest['Volume'] < avg_vol * config.PARTIAL_CANDLE_VOLUME_THRESHOLD and len(df) > 1
+        # Market open → today's bar is always forming → never score off it (else confidence
+        # drifts every fetch as price/volume move, and the volume>60% heuristic flips
+        # mid-session). Closed → volume heuristic as fallback (stale data / half-day bars).
+        from src.market.market_hours import is_market_open_simple
+        is_partial_candle = len(df) > 1 and (
+            is_market_open_simple()
+            or latest['Volume'] < avg_vol * config.PARTIAL_CANDLE_VOLUME_THRESHOLD
+        )
         completed_row = df.iloc[-2] if is_partial_candle else latest
         completed_df = df.iloc[:-1] if is_partial_candle else df
 

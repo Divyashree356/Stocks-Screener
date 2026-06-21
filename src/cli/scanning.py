@@ -5,6 +5,7 @@ from datetime import date, timedelta
 
 import click
 import pandas as pd
+from yfinance.exceptions import YFRateLimitError
 
 import config
 from src.core.screener import BTSTScreener
@@ -261,7 +262,28 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     # Long/auto/swing need 1y data for SMA200 (200+ candles).
     # Swing (pullback-entry): uptrend guard + SMA200 slope need 220+ bars; 3mo skipped them.
     bulk_period = "1y" if mode in ("long", "auto", "swing") else "3mo"
-    bulk_history = fetcher.fetch_ohlcv_bulk(ns_symbols, period=bulk_period)
+
+    try:
+        bulk_history = fetcher.fetch_ohlcv_bulk(ns_symbols, period=bulk_period)
+        # Bulk sector/industry from DB cache (daily TTL). Populates DB on first daily run
+        # via ticker.info (10 workers). All subsequent same-day scans: zero ticker.info calls.
+        bulk_meta = client.fetch_meta_bulk(ns_symbols)
+    except YFRateLimitError:
+        console.print("[red]❌ yfinance rate limit hit. Wait 5–10 min and retry.[/red]")
+        raise SystemExit(1)
+    except Exception as e:
+        console.print(f"[red]❌ Data fetch failed: {str(e)[:100]}[/red]")
+        raise SystemExit(1)
+
+    # Silent failure check: if bulk_history nearly empty, yfinance likely rate-limited
+    # (raise_errors=False suppresses exception → returns empty DataFrame). Scans with
+    # 0 or <50% fetched history but 200+ symbols attempted = rate limit, not legitimate low data.
+    if len(bulk_history) == 0 or (len(ns_symbols) >= 200 and len(bulk_history) < len(ns_symbols) * 0.5):
+        console.print(
+            f"[red]❌ OHLCV fetch failed: {len(bulk_history)}/{len(ns_symbols)} symbols fetched. "
+            f"yfinance likely rate-limited or network down. Wait 5–10 min and retry.[/red]"
+        )
+        raise SystemExit(1)
 
     # 2. Parallel: stock info + earnings + delivery per symbol
     # Each op submitted as independent future rather than bundled serial calls.
@@ -272,6 +294,46 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 
     client = screener.client
 
+    def _stock_from_history(sym, hist, meta):
+        """Build a Stock from the bulk OHLCV last bar when live fast_info throttles.
+
+        Not stale: history is cached ≤15min (_HISTORY_TTL), matching yfinance's own
+        15-20min delay. Recovers stocks that would otherwise drop silently (no_stock)
+        purely because the per-symbol fast_info HTTP call was rate-limited.
+        """
+        from datetime import datetime as _dt
+        from src.core.models.market import Stock
+        if hist is None or hist.empty or len(hist) < 2:
+            return None
+        last = hist.iloc[-1]
+        price = float(last["Close"])
+        prev_close = float(hist["Close"].iloc[-2])
+        if not price or not prev_close:
+            return None
+        change = price - prev_close
+        shares = (meta or {}).get("shares_outstanding")
+        mcap = (shares * price) if shares else None
+        return Stock(
+            symbol=sym,
+            company_name=(meta or {}).get("long_name") or sym,
+            exchange="NSE" if sym.endswith(".NS") else "BSE",
+            current_price=price,
+            previous_close=prev_close,
+            open_price=float(last.get("Open") or 0),
+            day_high=float(last.get("High") or 0),
+            day_low=float(last.get("Low") or 0),
+            change=change,
+            change_percent=(change / prev_close * 100) if prev_close else 0.0,
+            volume=int(last.get("Volume") or 0),
+            avg_volume_20d=None,
+            volume_spike=None,
+            market_cap=mcap,
+            pe_ratio=None,
+            sector=(meta or {}).get("sector"),
+            industry=(meta or {}).get("industry"),
+            timestamp=_dt.now(),
+        )
+
     def _fetch_stock(sym):
         with _yf_sem:
             meta = bulk_meta.get(sym)
@@ -279,6 +341,10 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                 r = client.fetch_stock_fast(sym, meta)
             else:  # empty dict or missing = fetch failed, full fetch for correctness
                 r = client.fetch_stock(sym)
+        # fast_info throttled → fall back to the fresh (≤15min) OHLCV last bar rather
+        # than drop the stock silently. Live price unavailable, not the whole stock.
+        if r is None:
+            r = _stock_from_history(sym, bulk_history.get(sym), meta)
         return sym, "stock", r
 
     def _fetch_earnings(sym):
@@ -294,10 +360,6 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         from src.analysis.fundamentals_fetcher import fetch_fundamentals
         return sym, "fundamentals", fetch_fundamentals(sym)
 
-    # Bulk sector/industry from DB cache (daily TTL). Populates DB on first daily run
-    # via ticker.info (10 workers). All subsequent same-day scans: zero ticker.info calls.
-    bulk_meta = client.fetch_meta_bulk(ns_symbols)
-
     meta_stock: dict = {}
     meta_earnings: dict = {}
     meta_delivery: dict = {}
@@ -312,6 +374,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     if mode in ("long", "auto"):
         task_fns.append(_fetch_fundamentals)
 
+    failed_fetches = {}  # Track failures for debug
     with ThreadPoolExecutor(max_workers=20) as executor:
         futures = {
             executor.submit(fn, sym): (fn.__name__, sym)
@@ -329,8 +392,11 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                     meta_delivery[sym] = result
                 elif kind == "fundamentals":
                     meta_fundamentals[sym] = result
-            except Exception:
-                pass
+            except Exception as e:
+                fn_name, sym = futures[future]
+                if sym not in failed_fetches:
+                    failed_fetches[sym] = []
+                failed_fetches[sym].append((fn_name, str(e)[:50]))
 
     metadata = {
         sym: (
@@ -353,13 +419,21 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 
     # 4. Score each symbol sequentially (CPU-bound, no IO)
     signals = []
+    skipped_no_history = 0
+    skipped_no_meta = 0
+    skipped_no_stock = 0
     for orig_sym, ns_sym in ns_map.items():
         history = bulk_history.get(ns_sym)
         meta = metadata.get(ns_sym)
         if not meta or history is None or history.empty:
+            if history is None or history.empty:
+                skipped_no_history += 1
+            else:
+                skipped_no_meta += 1
             continue
         stock, earnings_date, delivery_pct, fundamentals_result = meta
         if not stock:
+            skipped_no_stock += 1
             continue
         sym_days = symbol_days.get(orig_sym, holding_days or config.DEFAULT_HOLDING_PERIOD)
         signal = screener.calculate_signal_from_df(
@@ -379,6 +453,29 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         if signal:
             signals.append(signal)
 
+    # Visible warning when stocks drop despite the history fallback — never silent.
+    # no_stock now means BOTH live price AND usable history failed (genuine data gap).
+    if skipped_no_stock > 0:
+        console.print(
+            f"[yellow]⚠ {skipped_no_stock} stock(s) skipped — no live price and no usable history "
+            f"(yfinance likely throttled). Re-run shortly for full coverage.[/yellow]"
+        )
+
+    # Debug: show fetch/scoring diagnostics
+    if debug:
+        total_evaluated = len(ns_map)
+        skipped_fetch = skipped_no_history + skipped_no_meta + skipped_no_stock
+        scored = len(signals)
+        console.print(
+            f"[dim]Debug: {total_evaluated} stocks → "
+            f"{skipped_fetch} skipped (no_history={skipped_no_history}, no_meta={skipped_no_meta}, no_stock={skipped_no_stock}) → "
+            f"{scored} scored[/dim]\n"
+        )
+        if failed_fetches:
+            stock_failures = {s: e for s, e in failed_fetches.items() if any(f[0] == "_fetch_stock" for f in e)}
+            if stock_failures:
+                console.print(f"[yellow]Debug: {len(stock_failures)} stock fetches failed. Sample: {list(stock_failures.items())[:3]}[/yellow]\n")
+
     # Rank by percentile within scanned universe, use as sort key.
     # A 1-pt raw score change rarely shifts percentile rank in a 60+ stock universe,
     # making repeated scan runs produce stable ordering.
@@ -396,21 +493,54 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     effective_threshold = min_confidence if user_set_confidence else 0
 
     # Debug mode: show all stocks with confidence + RS before filtering
-    if debug and signals:
+    if debug:
         from rich.table import Table
-        debug_table = Table(title="Debug: All Stocks (pre-filter)", show_lines=False)
-        debug_table.add_column("Symbol", style="cyan", no_wrap=True)
-        debug_table.add_column("Conf", justify="right")
-        debug_table.add_column("RS%", justify="right")
-        debug_table.add_column("Signal", justify="center")
-        color_map = {"BUY": "green", "WATCH": "yellow", "HOLD": "dim", "AVOID": "red"}
-        for s in signals:
-            rs_str = f"{s.rs_value:+.1f}" if s.rs_value is not None else "N/A"
-            color = color_map.get(s.signal_type, "white")
-            sym = s.symbol.replace(".NS", "").replace(".BO", "")
-            debug_table.add_row(sym, str(s.confidence), rs_str, f"[{color}]{s.signal_type}[/{color}]")
-        console.print(debug_table)
-        console.print()
+
+        def _blocker(sig) -> str:
+            """Why this stock is not a BUY/WATCH — the gate that forced HOLD."""
+            if sig.signal_type in ("BUY", "WATCH"):
+                return "—"
+            joined = " ".join(sig.reasoning or []).lower()
+            if "adx" in joined and "floor" in joined:
+                return "ADX<floor"
+            if "trend too weak" in joined or "uptrend" in joined or "knife" in joined:
+                return "knife-guard"
+            if "sector weak" in joined or "skip until sector" in joined:
+                return "sector-weak"
+            if "distribution" in joined:
+                return "distribution"
+            if "vix" in joined:
+                return "VIX"
+            if "earnings" in joined:
+                return "earnings"
+            # No gate phrase → fell through on confidence/RS thresholds
+            return "low conf/RS"
+
+        if signals:
+            debug_table = Table(title="Debug: All Stocks (pre-filter)", show_lines=False)
+            debug_table.add_column("Symbol", style="cyan", no_wrap=True)
+            debug_table.add_column("Conf", justify="right")
+            debug_table.add_column("RS%", justify="right")
+            debug_table.add_column("ADX", justify="right")
+            debug_table.add_column("Signal", justify="center")
+            debug_table.add_column("Blocker", style="dim")
+            color_map = {"BUY": "green", "WATCH": "yellow", "HOLD": "dim", "AVOID": "red"}
+            # Tally blockers so the dominant constraint is obvious
+            blocker_counts: dict = {}
+            for s in signals:
+                rs_str = f"{s.rs_value:+.1f}" if s.rs_value is not None else "N/A"
+                adx_str = f"{s.adx:.0f}" if s.adx is not None else "N/A"
+                color = color_map.get(s.signal_type, "white")
+                sym = s.symbol.replace(".NS", "").replace(".BO", "")
+                blk = _blocker(s)
+                blocker_counts[blk] = blocker_counts.get(blk, 0) + 1
+                debug_table.add_row(sym, str(s.confidence), rs_str, adx_str, f"[{color}]{s.signal_type}[/{color}]", blk)
+            console.print(debug_table)
+            # Blocker summary — the actual binding constraint across the universe
+            summary = ", ".join(f"{k}={v}" for k, v in sorted(blocker_counts.items(), key=lambda x: -x[1]))
+            console.print(f"[bold]Blocker tally:[/bold] {summary}\n")
+        else:
+            console.print("[yellow]Debug: No signals generated. Parallel fetch may have failed silently.[/yellow]\n")
 
     # Re-entry cooldown: suppress BUY for symbols stopped out in last N days
     stopped_symbols: set = set()

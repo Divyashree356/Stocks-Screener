@@ -97,9 +97,11 @@ def check_data_freshness(df: pd.DataFrame, symbol: str) -> dict:
 class StockDataFetcher:
     """Fetch historical OHLCV data using yfinance."""
 
-    # OHLCV history (3mo/6mo daily candles) doesn't change intraday — cache for full session.
+    # OHLCV history cached 15min — aligns with yfinance's own 15-20min delay, so the cache
+    # is never older than the source. Keeps the last bar fresh enough to source a Stock price
+    # when per-symbol fast_info throttles (avoids silently dropping stocks).
     # Live/intraday fetches (period="5d", interval != "1d") still expire quickly.
-    _HISTORY_TTL = 2 * 3600   # 2 hours — daily OHLCV history
+    _HISTORY_TTL = 15 * 60    # 15 minutes — daily OHLCV history
     _LIVE_TTL    = 300         # 5 minutes — intraday / live price fetches
 
     def __init__(self):
