@@ -8,6 +8,6 @@ numpy>=1.24.0
 python-dotenv>=1.0.0
 pytz>=2023.3
 yfinance>=0.2.35
-nse>=0.1.0
+nse>=3.0.0
 nsemine>=0.1.0
 groq>=0.9.0
