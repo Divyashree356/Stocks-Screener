@@ -1091,10 +1091,15 @@ class BTSTScreener:
         else:
             return "HOLD"
 
-    def get_market_regime(self) -> dict:
-        """Get current market regime with caching."""
-        if self.current_regime is None:
-            self.current_regime = self.regime_detector.get_regime()
+    def get_market_regime(self, force_fresh: bool = False) -> dict:
+        """Get current market regime with caching.
+
+        Args:
+            force_fresh: bypass regime caches (in-mem + disk) and re-fetch
+                ^NSEI live. Also re-runs even if already cached on this screener.
+        """
+        if self.current_regime is None or force_fresh:
+            self.current_regime = self.regime_detector.get_regime(force_fresh=force_fresh)
         return self.current_regime
 
     def scan_watchlist(self, symbols: Optional[List[str]] = None) -> List[BTSTSignal]:

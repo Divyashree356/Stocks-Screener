@@ -54,13 +54,25 @@ class RegimeDetector:
     # Last successful regime — returned as fallback when fresh fetch fails
     _last_known: Optional[dict] = None
 
-    def get_regime(self) -> dict:
+    def get_regime(self, force_fresh: bool = False) -> dict:
         """Get current market regime with caching.
+
+        Args:
+            force_fresh: skip both in-memory and disk caches, force a live
+                ^NSEI fetch. Used by `scan --fresh` so the Nifty header number
+                is the latest available bar, not a ≤5min disk-cached value.
 
         Returns:
             dict with regime, nifty_price, ema_50, ema_200, adx,
             confidence_adjustment, and message.
         """
+        # force_fresh bypasses both cache layers — go straight to _detect()
+        if force_fresh:
+            result = self._detect()
+            RegimeDetector._cache = result
+            RegimeDetector._cache_time = time.time()
+            return result
+
         # 1. In-memory cache (same process, fast)
         cache_seconds = config.REGIME_CACHE_MINUTES * 60
         if (RegimeDetector._cache is not None and

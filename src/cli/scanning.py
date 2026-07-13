@@ -207,8 +207,13 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     
     screener = BTSTScreener(holding_days=holding_days or config.DEFAULT_HOLDING_PERIOD, mode=mode)
 
-    # Get market regime for display
-    regime = screener.get_market_regime()
+    # Get market regime for display.
+    # --fresh: drop yfinance's own disk cache + bypass regime caches so the Nifty
+    # header is the latest available bar (still ~15min delayed — yfinance limit).
+    if fresh:
+        from src.data.stock_fetcher import clear_yfinance_cache
+        clear_yfinance_cache()
+    regime = screener.get_market_regime(force_fresh=fresh)
 
     # Get upcoming events
     events_calendar = EventsCalendar()
@@ -216,6 +221,8 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 
     # Display market regime header with events
     _print_regime_header(regime, min_confidence, upcoming_events)
+    if fresh:
+        console.print("[dim]--fresh: caches bypassed. Note: yfinance quotes are ~15min delayed — not real-time tick.[/dim]\n")
 
     # ── Regime-aware banner — no hard block, signals capped to WATCH in non-bull ─
     regime_name = regime.get("regime", "unknown")
