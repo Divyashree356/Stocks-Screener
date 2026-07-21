@@ -1,11 +1,12 @@
 """Swing mode scoring functions (7-15d holds).
 
-Entry thesis: momentum continuation breakout — stock making new 20d/60d highs
-with expanding volume, RSI 55-70 (already trending), SMA50 rising with price
-well above it, SMA200 slope positive. Volume confirms participation; high volume
-on breakout day is a positive signal (opposite of pullback setup).
+DEFAULT entry = PULLBACK (SWING_PULLBACK_ENABLED=true): buy a healthy dip to a
+rising EMA20/SMA50 in a confirmed uptrend (rising 50d + 200d, RS>0), RSI cooled
+into ~40-52 and turning up. Breakout (flag=false) is the fallback: new 60d high,
+RSI 55-70, price extended above a rising SMA50 with expanding volume.
 
-Weights: Technical 40%, Momentum 25%, Volume 20%, Pattern 15%.
+Weights (config.py — source of truth): Volume 10, Momentum 35, Technical 40,
+Pattern 15.
 """
 
 from typing import Optional, Tuple, NamedTuple
@@ -39,11 +40,12 @@ class SwingTechnicalBreakdown(NamedTuple):
 
 class SwingMomentumBreakdown(NamedTuple):
     total: int
-    atr_pts: int      # ATR-normalized 1d move (strong breakout day = good)
-    trend5d_pts: int  # 5-day trend strength
-    high60_pts: int   # 60d high proximity (primary breakout signal)
-    cb_pts: int       # consolidation breakout bonus
-    rs_pts: int       # RS vs Nifty adjustment
+    atr_pts: int      # breakout: ATR 1d move (zeroed). pullback: unused (0)
+    trend5d_pts: int  # breakout: 5d trend. pullback: uptrend-confirm + RSI turn-up
+    high60_pts: int   # breakout: 60d-high proximity. pullback: dip-to-MA proximity (PRIMARY)
+    cb_pts: int       # consolidation breakout bonus (both: 0 in swing)
+    rs_pts: int       # RS vs Nifty adjustment (both)
+    scorer: str = "breakout"  # which scorer produced this — separates the overloaded fields above
 
 
 # ---------------------------------------------------------------------------
@@ -59,9 +61,9 @@ def calculate_swing_volume_score(
 ) -> SwingVolumeBreakdown:
     """Volume score for swing mode.
 
-    Accumulation pattern (5-day up/down volume ratio) is primary.
-    Single-day spike is secondary confirmation.
-    Delivery still valued but max is smaller (SWING_VOLUME_WEIGHT // 2 = 10).
+    Spike + accumulation are ZEROED (confirmed loss predictors in breakout sims).
+    Delivery z-score is the SOLE component, scored up to the full
+    SWING_VOLUME_WEIGHT (10).
 
     Returns:
         SwingVolumeBreakdown(total, spike_score, accum_score, delivery_score, delivery_available)
@@ -189,8 +191,17 @@ def _calculate_pullback_momentum(
         elif rs_value < -1.0: rs_pts = config.RS_SCORE_NEG1
         score += rs_pts
 
+    # RSI slope bonus (mirrors breakout scorer): strong rising RSI in sideways/bear
+    # = genuine stock-level momentum resuming behind the dip. Distinct trigger from the
+    # 40-52 band turn-up above (fires on slope>3 at any RSI level). UNVALIDATED — needs
+    # nifty100 A/B before trust (v43).
+    if regime in ("sideways", "bear"):
+        _rsi_slope = indicators_data.get("RSI_Slope")
+        if _rsi_slope is not None and not pd.isna(_rsi_slope) and float(_rsi_slope) > 3.0:
+            score += 3
+
     total = max(0, min(score, W))
-    return SwingMomentumBreakdown(total, atr_pts, trend5d_pts, high60_pts, cb_pts, rs_pts)
+    return SwingMomentumBreakdown(total, atr_pts, trend5d_pts, high60_pts, cb_pts, rs_pts, "pullback")
 
 
 def pullback_uptrend_guard(

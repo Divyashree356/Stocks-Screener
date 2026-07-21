@@ -382,7 +382,7 @@ class PaperTrader:
         _tech = TechnicalBreakdown(0, 0, 0, 0, 0, 0)
         _mom = MomentumBreakdown(0, 0, 0, 0, 0, 0)
         _stech = SwingTechnicalBreakdown(0, 0, 0, 0, 0, 0, 0)
-        _smom = SwingMomentumBreakdown(0, 0, 0, 0, 0, 0)
+        _smom = SwingMomentumBreakdown(0, 0, 0, 0, 0, 0, "breakout")
         _ltech = LongTechnicalBreakdown(0, 0, 0)
         _lmom = LongMomentumBreakdown(0, 0, 0, 0, 0)
 

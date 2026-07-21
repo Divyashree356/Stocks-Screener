@@ -1,0 +1,16 @@
+{
+  "capital": 123456.0,
+  "risk_per_trade_pct": 1.0,
+  "default_index": "nifty50",
+  "default_indices": [
+    "nifty50",
+    "niftybank",
+    "niftyit",
+    "niftynext50",
+    "niftymidcap150"
+  ],
+  "default_holding_days": 30,
+  "paper_trading_mode": true,
+  "setup_date": null,
+  "name": null
+}
