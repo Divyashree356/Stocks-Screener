@@ -8,7 +8,7 @@ from rich.table import Table
 from rich import box
 
 from src.storage.profile import UserProfile
-from src import helpers as utilsa
+from src import helpers as utils
 from ._group import cli, console
 
 
