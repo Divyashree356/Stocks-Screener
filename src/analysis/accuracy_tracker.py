@@ -6,6 +6,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+import pandas as pd
 import yfinance as yf
 from rich.console import Console
 
@@ -173,8 +174,14 @@ class AccuracyTracker:
 
                 for sig in signals:
                     exit_limit = sig.signal_date + timedelta(days=sig.holding_days)
-                    window = {d: row for d, row in hist.iterrows()
-                              if sig.signal_date <= d <= min(exit_limit, date.today())}
+                    # Drop rows with NaN OHLC (yfinance data glitches / partial bars) —
+                    # a NaN High/Low/Close silently loses every comparison, which used to
+                    # let a NaN Close slip through as a fake "expired" exit price.
+                    window = {
+                        d: row for d, row in hist.iterrows()
+                        if sig.signal_date <= d <= min(exit_limit, date.today())
+                        and pd.notna(row["High"]) and pd.notna(row["Low"]) and pd.notna(row["Close"])
+                    }
 
                     resolved = False
                     for day in sorted(window):
@@ -195,14 +202,16 @@ class AccuracyTracker:
                             break
 
                     if not resolved and date.today() >= exit_limit:
-                        # Holding period over — exit at close on last day in window
+                        # Holding period over — exit at close on last day with valid data.
+                        # If every row in-window was NaN, leave pending rather than fabricate
+                        # an exit — better to retry next run than record a fake outcome.
                         if window:
                             last_day = max(window)
                             last_close = float(window[last_day]["Close"])
+                            sig.update_outcome(last_close, last_day, "expired")
+                            resolved = True
                         else:
-                            last_day = exit_limit
-                            last_close = sig.entry_price
-                        sig.update_outcome(last_close, last_day, "expired")
+                            console.print(f"  [yellow]{symbol}: no valid OHLC in window — leaving pending[/yellow]")
                         resolved = True
 
                     if resolved:

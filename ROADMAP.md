@@ -94,6 +94,7 @@
   - **Now actively motivated (2026-06-05)**: 5 digs (delivery, all components, regime relabel, trailing stop, breakeven stop) all break-even — see `data/sim_results/2026-06-05_swing_1y_v34_exit_mechanics_dead.md`. The two exit-stop failures both whipsawed → proved **the universe mean-reverts**. Current breakout strategy fights that (buys 60d-highs right before reversion → winners cap +3.8%, stops whipsaw). Pullback-entry is the one structural idea that works WITH mean-reversion. Every tuning knob is exhausted; this is the remaining lever.
   - **Step 0 pre-check DONE — PREMISE PASSES (2026-06-05)**: `scripts/pullback_premise_check.py`, log `data/sim_results/2026-06-05_swing_pullback_premise_step0.md`. Read-only setup→forward-return test, no stop. Pullback beats breakout on win rate (54% vs 47% @7–10d) and median (typical pullback +0.63% @10d vs breakout −0.22%). Breakout median negative at every horizon — confirms buying 60d-highs loses in this universe. Catch: pullback *average* still ~flat (−0.03%) from a few falling-knife losers — but the test has NO stop; a stop caps those → avg moves toward the positive median. So it understates pullback. Only 185 setups/2y (~4/stock) → thin live screen. Enough to build.
   - **Step 1 — BUILT + VALIDATED (2026-06-08)**: pullback scorer is a separate path (`SWING_PULLBACK_ENABLED`, default **true**); breakout kept via flag=false. Momentum PRIMARY = healthy dip near rising EMA20/SMA50 in confirmed uptrend. Falling-knife guard (price > rising SMA50, SMA200 rising, RS>0, depth ≤15% below 60d high). SMA50-anchored stop. Swing now fetches 1y OHLCV (SMA200). Walk-forward 3y nifty100: HOLDOUT pullback 60.3% WR / +0.64%/trade / ₹+7,397 vs breakout 51.5% / +0.09% / ₹+4,433 — wins every axis + generalizes. **Root unlock = universe (nifty100 dispersion), not knobs** — reverses "don't expand universe". Default swing universe nifty50→nifty100 (pullback starves on nifty50, ~22 trades/2y). Detail: `data/sim_results/2026-06-08_swing_pullback_nifty100_validated.md`.
+  - **v43 RSI-slope>3 bonus — A/B'd + REMOVED as dead code (v44, 2026-08-03)**: v43 wired a +3 bonus (sideways/bear regime + RSI_Slope>3) into the pullback scorer, shipped unvalidated. A/B on nifty100 3y walk-forward (with vs without, same window): **identical trade counts both sides** (TRAIN 228 @58.3%/+0.83%/₹+18,977 vs ₹+18,975; HOLDOUT 79 @59.5%/+0.54%/₹+6,564 vs ₹+6,561 — the ₹2-3 gap is rounding noise, not signal). Root cause: `pullback_uptrend_guard` requires rising SMA50 + rising SMA200 + RS>0 to admit a trade at all — that combination almost never coincides with a sideways/bear regime label, so the bonus's trigger condition essentially never fires. The guard that makes pullback safe also starves this bonus of any chance to matter. Removed the block entirely rather than leave unvalidated dead code; `SCORING_VERSION` 43→44.
 
 ## Phase 3 — Features (after scoring stable)
 
@@ -102,9 +103,9 @@
   - Telegram bot the concrete channel (~4h work per TODO).
   - Today: manual `btst scan` + `btst positions` babysitting.
 
-- [ ] **7b. Re-entry cooldown** (from TODO — build with automation)
+- [x] **7b. Re-entry cooldown** — DONE (found already implemented, checkbox was stale — 2026-08-03)
   - SL-hit symbol shouldn't reappear as BUY next day. Add cooldown in live scan.
-  - Natural pairing with #7 (both touch the daily scan loop).
+  - `SL_REENTRY_COOLDOWN_DAYS=5` (`config.py`), `PositionTracker.get_recently_stopped_symbols()` (`position_tracker.py`), wired into live `scan` (`scanning.py`) and reset per-run in `paper_trader.py`. No further work needed.
 
 - [ ] **8. F&O expiry gate**
   - Swing holds 7–15d, span weekly Thursday expiry → IV spike + forced unwinding.

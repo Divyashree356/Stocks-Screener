@@ -81,7 +81,11 @@ def fetch_market_context() -> MarketContext:
     pcr = _fetch_pcr()
 
     ctx = MarketContext(vix=vix, pcr=pcr, as_of=date.today().isoformat())
-    _save_cache(ctx)
+    # Only cache a full success — a partial/total fetch failure (network blip,
+    # rate limit) would otherwise lock the failed field at None for the rest of
+    # the day. Mirrors delivery_fetcher's short-TTL-on-failure pattern.
+    if vix is not None and pcr is not None:
+        _save_cache(ctx)
     return ctx
 
 

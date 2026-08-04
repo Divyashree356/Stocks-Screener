@@ -84,7 +84,14 @@ def fetch_global_cues() -> GlobalCues:
         return cached
 
     cues = _fetch_live()
-    _save_cache(cues)
+    # Only cache a full success — a partial fetch failure (one flaky ticker among
+    # seven) would otherwise lock that field at None for the rest of the day.
+    # Mirrors delivery_fetcher's short-TTL-on-failure pattern.
+    if all(v is not None for v in (
+        cues.sp500_change, cues.nasdaq_change, cues.dow_change, cues.nikkei_change,
+        cues.hangseng_change, cues.crude_change, cues.usdinr,
+    )):
+        _save_cache(cues)
     return cues
 
 

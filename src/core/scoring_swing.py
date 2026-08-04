@@ -191,15 +191,6 @@ def _calculate_pullback_momentum(
         elif rs_value < -1.0: rs_pts = config.RS_SCORE_NEG1
         score += rs_pts
 
-    # RSI slope bonus (mirrors breakout scorer): strong rising RSI in sideways/bear
-    # = genuine stock-level momentum resuming behind the dip. Distinct trigger from the
-    # 40-52 band turn-up above (fires on slope>3 at any RSI level). UNVALIDATED — needs
-    # nifty100 A/B before trust (v43).
-    if regime in ("sideways", "bear"):
-        _rsi_slope = indicators_data.get("RSI_Slope")
-        if _rsi_slope is not None and not pd.isna(_rsi_slope) and float(_rsi_slope) > 3.0:
-            score += 3
-
     total = max(0, min(score, W))
     return SwingMomentumBreakdown(total, atr_pts, trend5d_pts, high60_pts, cb_pts, rs_pts, "pullback")
 
