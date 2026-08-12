@@ -229,3 +229,24 @@ def _scrape_annual_financials(soup) -> list[dict]:
                     "value": value,
                 })
     return results
+
+
+def _scrape_quarterly_eps(soup) -> list[dict]:
+    """Scrape the quarterly results table's EPS row. Used to reconstruct point-in-time
+    TTM EPS for PE history computation (Task 8)."""
+    found = _extract_table_row(soup, "EPS in Rs", section_id="quarters")
+    if found is None:
+        return []
+    periods, values = found
+    results: list[dict] = []
+    for period_label, value in zip(periods, values):
+        period_end = _parse_period_label(period_label)
+        if period_end is None or value is None:
+            continue
+        results.append({
+            "metric": "eps",
+            "period_type": "quarterly",
+            "period_end": period_end,
+            "value": value,
+        })
+    return results

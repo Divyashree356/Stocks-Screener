@@ -158,3 +158,28 @@ def test_scrape_annual_financials_returns_all_metrics_excluding_ttm():
     # "TTM" column must never produce a period_end
     assert all(r["period_end"] != None for r in rows)
     assert len(by_metric["revenue"]) == 2  # TTM column dropped, not 3
+
+
+_QUARTERLY_TABLE_HTML = """
+<html><body>
+<table>
+  <tr><th></th><th>Jun 2023</th><th>Sep 2023</th><th>Dec 2023</th><th>Mar 2024</th></tr>
+  <tr><td class="text">Sales</td><td>110000</td><td>115000</td><td>120000</td><td>125000</td></tr>
+  <tr><td class="text">EPS in Rs</td><td>6.1</td><td>6.4</td><td>6.7</td><td>6.9</td></tr>
+</table>
+</body></html>
+"""
+
+
+def test_scrape_quarterly_eps_returns_one_row_per_quarter():
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(_QUARTERLY_TABLE_HTML, "html.parser")
+
+    rows = fa._scrape_quarterly_eps(soup)
+
+    assert rows == [
+        {"metric": "eps", "period_type": "quarterly", "period_end": date(2023, 6, 30), "value": 6.1},
+        {"metric": "eps", "period_type": "quarterly", "period_end": date(2023, 9, 30), "value": 6.4},
+        {"metric": "eps", "period_type": "quarterly", "period_end": date(2023, 12, 31), "value": 6.7},
+        {"metric": "eps", "period_type": "quarterly", "period_end": date(2024, 3, 31), "value": 6.9},
+    ]
