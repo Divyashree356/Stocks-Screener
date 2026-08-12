@@ -250,3 +250,36 @@ def _scrape_quarterly_eps(soup) -> list[dict]:
             "value": value,
         })
     return results
+
+
+_SHAREHOLDING_ROW_METRICS = {
+    "Promoters": "promoter_pct",
+    "FIIs": "fii_pct",
+    "DIIs": "dii_pct",
+    "Public": "public_pct",
+}
+
+
+def _scrape_shareholding(soup) -> list[dict]:
+    """Scrape the quarterly shareholding pattern table (Promoter/FII/DII/Public %).
+    Feeds Stage 2's ownership-flow factor. Promoter pledge is intentionally not
+    scraped here — Screener.in exposes it inconsistently (tooltip/footnote, not a
+    clean row) and this project's fail-open convention means a best-effort, unreliable
+    signal is worse than an honestly-absent one."""
+    results: list[dict] = []
+    for row_label, metric in _SHAREHOLDING_ROW_METRICS.items():
+        found = _extract_table_row(soup, row_label, section_id="shareholding")
+        if found is None:
+            continue
+        periods, values = found
+        for period_label, value in zip(periods, values):
+            period_end = _parse_period_label(period_label)
+            if period_end is None or value is None:
+                continue
+            results.append({
+                "metric": metric,
+                "period_type": "quarterly",
+                "period_end": period_end,
+                "value": value,
+            })
+    return results

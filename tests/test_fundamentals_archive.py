@@ -183,3 +183,34 @@ def test_scrape_quarterly_eps_returns_one_row_per_quarter():
         {"metric": "eps", "period_type": "quarterly", "period_end": date(2023, 12, 31), "value": 6.7},
         {"metric": "eps", "period_type": "quarterly", "period_end": date(2024, 3, 31), "value": 6.9},
     ]
+
+
+_SHAREHOLDING_TABLE_HTML = """
+<html><body>
+<table>
+  <tr><th></th><th>Sep 2023</th><th>Dec 2023</th><th>Mar 2024</th></tr>
+  <tr><td class="text">Promoters</td><td>55.20</td><td>55.20</td><td>54.80</td></tr>
+  <tr><td class="text">FIIs</td><td>18.10</td><td>18.50</td><td>19.00</td></tr>
+  <tr><td class="text">DIIs</td><td>12.30</td><td>12.10</td><td>12.40</td></tr>
+  <tr><td class="text">Public</td><td>14.40</td><td>14.20</td><td>13.80</td></tr>
+</table>
+</body></html>
+"""
+
+
+def test_scrape_shareholding_returns_all_four_categories():
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(_SHAREHOLDING_TABLE_HTML, "html.parser")
+
+    rows = fa._scrape_shareholding(soup)
+    by_metric = {}
+    for r in rows:
+        by_metric.setdefault(r["metric"], []).append((r["period_end"], r["value"]))
+
+    assert by_metric["promoter_pct"] == [
+        (date(2023, 9, 30), 55.2), (date(2023, 12, 31), 55.2), (date(2024, 3, 31), 54.8)
+    ]
+    assert by_metric["fii_pct"][-1] == (date(2024, 3, 31), 19.0)
+    assert by_metric["dii_pct"][-1] == (date(2024, 3, 31), 12.4)
+    assert by_metric["public_pct"][-1] == (date(2024, 3, 31), 13.8)
+    assert all(r["period_type"] == "quarterly" for r in rows)
