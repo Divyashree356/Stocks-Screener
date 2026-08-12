@@ -283,3 +283,24 @@ def _scrape_shareholding(soup) -> list[dict]:
                 "value": value,
             })
     return results
+
+
+def _scrape_dividend_payout(soup, scrape_date: date) -> Optional[dict]:
+    """Scrape the current Dividend Payout % from the ratios block. Screener.in doesn't
+    expose payout history directly, so this is stored as a 'snapshot' row dated to the
+    scrape itself — repeated daily/backfill scrapes accumulate their own history over
+    time, the same mechanism the PE-history computation (Task 8) uses."""
+    for li in soup.select("ul.company-ratios li, #top-ratios li"):
+        name_el = li.select_one(".name")
+        val_el = li.select_one(".value, .number")
+        if name_el and val_el and "Dividend Payout" in name_el.get_text(strip=True):
+            value = _num(val_el.get_text(strip=True))
+            if value is None:
+                return None
+            return {
+                "metric": "dividend_payout_pct",
+                "period_type": "snapshot",
+                "period_end": scrape_date,
+                "value": value,
+            }
+    return None

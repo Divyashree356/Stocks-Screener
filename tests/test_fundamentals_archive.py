@@ -214,3 +214,35 @@ def test_scrape_shareholding_returns_all_four_categories():
     assert by_metric["dii_pct"][-1] == (date(2024, 3, 31), 12.4)
     assert by_metric["public_pct"][-1] == (date(2024, 3, 31), 13.8)
     assert all(r["period_type"] == "quarterly" for r in rows)
+
+
+_RATIOS_HTML = """
+<html><body>
+<ul class="company-ratios">
+  <li><span class="name">Stock P/E</span><span class="value">28.5</span></li>
+  <li><span class="name">Dividend Yield</span><span class="value">1.2%</span></li>
+  <li><span class="name">Dividend Payout %</span><span class="value">35.4%</span></li>
+</ul>
+</body></html>
+"""
+
+
+def test_scrape_dividend_payout_reads_ratios_block():
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(_RATIOS_HTML, "html.parser")
+
+    row = fa._scrape_dividend_payout(soup, scrape_date=date(2026, 8, 4))
+
+    assert row == {
+        "metric": "dividend_payout_pct",
+        "period_type": "snapshot",
+        "period_end": date(2026, 8, 4),
+        "value": 35.4,
+    }
+
+
+def test_scrape_dividend_payout_returns_none_when_missing():
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup("<html><body><ul class='company-ratios'></ul></body></html>", "html.parser")
+
+    assert fa._scrape_dividend_payout(soup, scrape_date=date(2026, 8, 4)) is None
