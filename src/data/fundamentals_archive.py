@@ -8,8 +8,10 @@ point-in-time read (`as_of_date`) filters on `disclosed_date`, never `period_end
 backtest can never see a number before it was actually knowable.
 """
 
+import calendar
 import logging
 import os
+import re
 import sqlite3
 from datetime import date, timedelta
 from typing import Optional
@@ -107,3 +109,89 @@ def get_metric_history(
     except Exception as e:
         logger.debug(f"get_metric_history failed {symbol}/{metric}: {e}")
         return []
+
+
+_MONTH_ABBR = {m.lower(): i for i, m in enumerate(calendar.month_abbr) if m}
+
+
+def _parse_period_label(label: str) -> Optional[date]:
+    """Parse Screener.in column headers like 'Mar 2024' into a month-end date.
+    Returns None for non-period columns ('TTM', blank, etc.)."""
+    match = re.match(r"^([A-Za-z]{3})\s+(\d{4})$", label.strip())
+    if not match:
+        return None
+    month_str, year_str = match.groups()
+    month = _MONTH_ABBR.get(month_str.lower())
+    if month is None:
+        return None
+    year = int(year_str)
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, last_day)
+
+
+def _num(text: str) -> Optional[float]:
+    cleaned = text.replace(",", "").replace("%", "").replace("₹", "").replace("Cr.", "").strip()
+    try:
+        return float(cleaned)
+    except (ValueError, TypeError):
+        return None
+
+
+def _extract_table_row(soup, row_label: str) -> Optional[tuple[list[str], list[float]]]:
+    """Find the first table row whose first cell matches row_label, return
+    (period_labels, values) for every column after the label column.
+
+    Mirrors fundamentals_fetcher.py's proven label-matching approach (td.find_parent),
+    extended to return the full row instead of just the latest column.
+    """
+    for td in soup.find_all("td", class_="text"):
+        if row_label in td.get_text(strip=True):
+            row = td.find_parent("tr")
+            table = td.find_parent("table")
+            if row is None or table is None:
+                continue
+            header_row = table.find("tr")
+            if header_row is None:
+                continue
+            periods = [th.get_text(strip=True) for th in header_row.find_all(["th", "td"])][1:]
+            cells = row.find_all("td")[1:]
+            values = [_num(c.get_text(strip=True)) for c in cells]
+            if len(periods) != len(values):
+                continue
+            return periods, values
+    return None
+
+
+# row label (as it appears on Screener.in) -> our metric name
+_ANNUAL_ROW_METRICS = {
+    "Sales": "revenue",
+    "OPM %": "opm_pct",
+    "Net Profit": "net_profit",
+    "EPS in Rs": "eps",
+    "Equity Capital": "equity_capital",
+    "Reserves": "reserves",
+    "Borrowings": "borrowings",
+}
+
+
+def _scrape_annual_financials(soup) -> list[dict]:
+    """Scrape the annual P&L + balance sheet tables. Returns a flat list of
+    {"metric", "period_type": "annual", "period_end", "value"} dicts, one per
+    (metric, year) pair. Non-period columns (TTM, blank) are dropped."""
+    results: list[dict] = []
+    for row_label, metric in _ANNUAL_ROW_METRICS.items():
+        found = _extract_table_row(soup, row_label)
+        if found is None:
+            continue
+        periods, values = found
+        for period_label, value in zip(periods, values):
+            period_end = _parse_period_label(period_label)
+            if period_end is None or value is None:
+                continue
+            results.append({
+                "metric": metric,
+                "period_type": "annual",
+                "period_end": period_end,
+                "value": value,
+            })
+    return results
