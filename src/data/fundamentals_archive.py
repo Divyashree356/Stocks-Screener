@@ -137,14 +137,31 @@ def _num(text: str) -> Optional[float]:
         return None
 
 
-def _extract_table_row(soup, row_label: str) -> Optional[tuple[list[str], list[float]]]:
+def _scoped_soup(soup, section_id: str):
+    """Return the soup scoped to a Screener.in page section, if that section exists.
+    Falls back to the full soup when the section id isn't found — fail-open, and keeps
+    this testable without needing section wrapper divs in every fixture."""
+    section = soup.find(id=section_id)
+    return section if section is not None else soup
+
+
+def _extract_table_row(
+    soup, row_label: str, section_id: Optional[str] = None
+) -> Optional[tuple[list[str], list[float]]]:
     """Find the first table row whose first cell matches row_label, return
     (period_labels, values) for every column after the label column.
 
     Mirrors fundamentals_fetcher.py's proven label-matching approach (td.find_parent),
     extended to return the full row instead of just the latest column.
+
+    Screener.in's real page puts "Quarterly Results" and annual "Profit & Loss" /
+    "Balance Sheet" tables on the same page with identical row labels (e.g. "Sales").
+    When section_id is given, the search is scoped to that DOM section so callers
+    sharing one full-page soup across scrapers don't cross-contaminate periods from
+    the wrong table. Left as None (default), behaviour is unchanged — whole-soup search.
     """
-    for td in soup.find_all("td", class_="text"):
+    search_root = soup if section_id is None else _scoped_soup(soup, section_id)
+    for td in search_root.find_all("td", class_="text"):
         if row_label in td.get_text(strip=True):
             row = td.find_parent("tr")
             table = td.find_parent("table")
@@ -163,35 +180,52 @@ def _extract_table_row(soup, row_label: str) -> Optional[tuple[list[str], list[f
 
 
 # row label (as it appears on Screener.in) -> our metric name
-_ANNUAL_ROW_METRICS = {
+# Split by DOM section: Screener.in's real page has "Profit & Loss" and "Balance Sheet"
+# as two separate sections, each with its own row labels. Scoping the search per-section
+# prevents cross-contamination with the "Quarterly Results" table, which reuses the exact
+# same row labels (e.g. "Sales", "Net Profit").
+_PROFIT_LOSS_ROW_METRICS = {
     "Sales": "revenue",
     "OPM %": "opm_pct",
     "Net Profit": "net_profit",
     "EPS in Rs": "eps",
+}
+_PROFIT_LOSS_SECTION_ID = "profit-loss"
+
+_BALANCE_SHEET_ROW_METRICS = {
     "Equity Capital": "equity_capital",
     "Reserves": "reserves",
     "Borrowings": "borrowings",
 }
+_BALANCE_SHEET_SECTION_ID = "balance-sheet"
 
 
 def _scrape_annual_financials(soup) -> list[dict]:
     """Scrape the annual P&L + balance sheet tables. Returns a flat list of
     {"metric", "period_type": "annual", "period_end", "value"} dicts, one per
-    (metric, year) pair. Non-period columns (TTM, blank) are dropped."""
+    (metric, year) pair. Non-period columns (TTM, blank) are dropped.
+
+    Each row is looked up scoped to its own DOM section (profit-loss / balance-sheet)
+    so an identically-labeled row in the quarterly-results table can't be picked up
+    instead (see _extract_table_row's section_id param)."""
     results: list[dict] = []
-    for row_label, metric in _ANNUAL_ROW_METRICS.items():
-        found = _extract_table_row(soup, row_label)
-        if found is None:
-            continue
-        periods, values = found
-        for period_label, value in zip(periods, values):
-            period_end = _parse_period_label(period_label)
-            if period_end is None or value is None:
+    for row_metrics, section_id in (
+        (_PROFIT_LOSS_ROW_METRICS, _PROFIT_LOSS_SECTION_ID),
+        (_BALANCE_SHEET_ROW_METRICS, _BALANCE_SHEET_SECTION_ID),
+    ):
+        for row_label, metric in row_metrics.items():
+            found = _extract_table_row(soup, row_label, section_id=section_id)
+            if found is None:
                 continue
-            results.append({
-                "metric": metric,
-                "period_type": "annual",
-                "period_end": period_end,
-                "value": value,
-            })
+            periods, values = found
+            for period_label, value in zip(periods, values):
+                period_end = _parse_period_label(period_label)
+                if period_end is None or value is None:
+                    continue
+                results.append({
+                    "metric": metric,
+                    "period_type": "annual",
+                    "period_end": period_end,
+                    "value": value,
+                })
     return results

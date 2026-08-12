@@ -91,6 +91,53 @@ def test_extract_table_row_finds_full_series():
     assert values == [450000.0, 500000.0, 510000.0]
 
 
+# Real Screener.in pages put "Quarterly Results" and "Profit & Loss" (annual) tables on the
+# SAME page, sharing identical row labels ("Sales", "Net Profit", etc.). Task 6 fetches one
+# full-page soup and reuses it across scrapers, so an unscoped _extract_table_row can silently
+# harvest quarterly numbers into the annual archive. This fixture reproduces that DOM shape:
+# quarterly section appears BEFORE the annual section, so an unscoped search would grab the
+# quarterly row first.
+_MIXED_QUARTERLY_AND_ANNUAL_HTML = """
+<html><body>
+<div id="quarters">
+<table>
+  <tr><th></th><th>Jun 2024</th><th>Sep 2024</th></tr>
+  <tr><td class="text">Sales</td><td>120000</td><td>130000</td></tr>
+</table>
+</div>
+<div id="profit-loss">
+<table>
+  <tr><th></th><th>Mar 2023</th><th>Mar 2024</th></tr>
+  <tr><td class="text">Sales</td><td>450000</td><td>500000</td></tr>
+</table>
+</div>
+</body></html>
+"""
+
+
+def test_extract_table_row_scoped_to_section_ignores_other_sections():
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(_MIXED_QUARTERLY_AND_ANNUAL_HTML, "html.parser")
+
+    periods, values = fa._extract_table_row(soup, "Sales", section_id="profit-loss")
+
+    # Must return ONLY the annual periods/values from the profit-loss section — not the
+    # quarterly ones from the (earlier, in DOM order) quarters section.
+    assert periods == ["Mar 2023", "Mar 2024"]
+    assert values == [450000.0, 500000.0]
+
+
+def test_extract_table_row_without_section_id_keeps_unscoped_fallback_behaviour():
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(_MIXED_QUARTERLY_AND_ANNUAL_HTML, "html.parser")
+
+    # No section_id -> existing unscoped behaviour, first match in DOM order (quarterly here).
+    periods, values = fa._extract_table_row(soup, "Sales")
+
+    assert periods == ["Jun 2024", "Sep 2024"]
+    assert values == [120000.0, 130000.0]
+
+
 def test_scrape_annual_financials_returns_all_metrics_excluding_ttm():
     from bs4 import BeautifulSoup
     soup = BeautifulSoup(_ANNUAL_TABLE_HTML, "html.parser")
