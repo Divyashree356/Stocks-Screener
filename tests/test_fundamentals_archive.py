@@ -273,3 +273,48 @@ def test_backfill_symbol_returns_zero_when_page_fetch_fails(monkeypatch):
     monkeypatch.setattr(fa, "_fetch_screener_page", lambda symbol: None)
 
     assert fa.backfill_symbol("UNKNOWNSYM") == 0
+
+
+class _FakeIndexFetcher:
+    def __init__(self, caps: dict):
+        self._caps = caps
+
+    def classify_market_cap(self, symbol: str) -> str:
+        return self._caps.get(symbol.upper(), "small_cap")
+
+
+def test_backfill_universe_skips_small_caps_and_aggregates(monkeypatch):
+    monkeypatch.setattr(fa, "backfill_symbol", lambda s: {"TCS": 20, "INFY": 15}.get(s, 0))
+    monkeypatch.setattr(fa, "_sleep", lambda seconds: None)  # no real delay in tests
+
+    fake_fetcher = _FakeIndexFetcher({"TCS": "large_cap", "INFY": "mid_cap", "PENNY": "small_cap"})
+
+    result = fa.backfill_universe(["TCS", "INFY", "PENNY"], index_fetcher=fake_fetcher, delay_seconds=0)
+
+    assert result["symbols_processed"] == 2
+    assert result["symbols_skipped_small_cap"] == 1
+    assert result["total_rows"] == 35
+    assert result["symbols_failed"] == []
+
+
+def test_backfill_universe_skips_symbols_already_backfilled_today(monkeypatch):
+    calls = []
+
+    def fake_backfill(symbol):
+        calls.append(symbol)
+        return 5
+
+    monkeypatch.setattr(fa, "backfill_symbol", fake_backfill)
+    monkeypatch.setattr(fa, "_sleep", lambda seconds: None)
+
+    with fa._get_conn() as conn:
+        conn.execute(
+            "INSERT INTO fundamentals_archive_meta (symbol, last_backfill_date) VALUES (?, ?)",
+            ("TCS", date.today().isoformat()),
+        )
+
+    fake_fetcher = _FakeIndexFetcher({"TCS": "large_cap", "INFY": "large_cap"})
+    result = fa.backfill_universe(["TCS", "INFY"], index_fetcher=fake_fetcher, delay_seconds=0)
+
+    assert calls == ["INFY"]  # TCS skipped, already done today
+    assert result["symbols_skipped_already_done_today"] == 1

@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from datetime import date, timedelta
 from typing import Optional
 
@@ -356,3 +357,66 @@ def backfill_symbol(symbol: str) -> int:
 
     logger.info(f"backfill_symbol {clean}: stored {len(all_rows)} rows")
     return len(all_rows)
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _already_backfilled_today(symbol: str) -> bool:
+    try:
+        with _get_conn() as conn:
+            row = conn.execute(
+                "SELECT last_backfill_date FROM fundamentals_archive_meta WHERE symbol=?",
+                (symbol.upper(),),
+            ).fetchone()
+        return row is not None and row[0] == date.today().isoformat()
+    except Exception as e:
+        logger.debug(f"_already_backfilled_today failed {symbol}: {e}")
+        return False
+
+
+def backfill_universe(symbols: list[str], index_fetcher=None, delay_seconds: float = 1.0) -> dict:
+    """Backfill fundamentals for every large/mid-cap symbol in `symbols`. Small-caps are
+    excluded (per design: noisier fundamentals data on Screener.in). Symbols already
+    backfilled today are skipped, making repeated (e.g. daily cron) calls idempotent
+    and cheap."""
+    if index_fetcher is None:
+        from src.data.index_fetcher import IndexFetcher
+        index_fetcher = IndexFetcher()
+
+    result = {
+        "symbols_processed": 0,
+        "symbols_skipped_small_cap": 0,
+        "symbols_skipped_already_done_today": 0,
+        "total_rows": 0,
+        "symbols_failed": [],
+    }
+
+    for symbol in symbols:
+        clean = symbol.replace(".NS", "").replace(".BO", "").upper()
+        cap = index_fetcher.classify_market_cap(clean)
+        if cap == "small_cap":
+            result["symbols_skipped_small_cap"] += 1
+            continue
+        if _already_backfilled_today(clean):
+            result["symbols_skipped_already_done_today"] += 1
+            continue
+
+        try:
+            rows_stored = backfill_symbol(clean)
+            result["total_rows"] += rows_stored
+            result["symbols_processed"] += 1
+        except Exception as e:
+            logger.debug(f"backfill_universe failed {clean}: {e}")
+            result["symbols_failed"].append(clean)
+
+        _sleep(delay_seconds)
+
+    logger.info(
+        f"backfill_universe: {result['symbols_processed']} processed, "
+        f"{result['symbols_skipped_small_cap']} small-cap skipped, "
+        f"{result['symbols_skipped_already_done_today']} already done today, "
+        f"{result['total_rows']} rows, {len(result['symbols_failed'])} failed"
+    )
+    return result
