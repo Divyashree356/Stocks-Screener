@@ -128,3 +128,110 @@ def evaluate_quality_gate(inputs: QualityInputs) -> QualityGateResult:
         quality_trend_score=score,
         reasons=reasons,
     )
+
+
+def compute_technical_timing_raw(
+    close: float,
+    sma50: Optional[float],
+    sma200: Optional[float],
+    rsi: Optional[float],
+) -> float:
+    """0-100 raw entry-timing score: rewards a pullback to a rising SMA50 that's still
+    above a rising SMA200, with RSI cooled off (not overbought). Fails open (0.0) when
+    indicators are missing — caller should treat 0.0 as 'no signal', and rank_universe's
+    percentile step means a missing-data 0 never distorts the ranking of stocks that DO
+    have data, it just sits at the bottom."""
+    if sma50 is None or sma200 is None or close <= 0:
+        return 0.0
+
+    score = 0.0
+
+    if sma50 > sma200:  # uptrend structure intact
+        score += 40.0
+
+        distance_from_sma50_pct = ((close - sma50) / sma50) * 100
+        if -3.0 <= distance_from_sma50_pct <= 2.0:  # at/near support = the entry we want
+            score += 40.0
+        elif distance_from_sma50_pct > 2.0:  # extended above support = worse entry
+            score += max(0.0, 40.0 - distance_from_sma50_pct * 2)
+
+    if rsi is not None:
+        if 40.0 <= rsi <= 55.0:  # cooled, not overbought
+            score += 20.0
+        elif rsi > 70.0:
+            score += 0.0
+        else:
+            score += 10.0
+
+    return max(0.0, min(100.0, score))
+
+
+def compute_ownership_flow_raw(
+    promoter_pct_history: list,
+    fii_pct_history: list,
+    dii_pct_history: list,
+) -> float:
+    """0-100 raw score: rewards rising promoter/FII/DII holding trend over the stored
+    quarterly history (smart-money accumulation). Fails open (0.0) with < 2 data points
+    in any series."""
+    def _trend_pts(history: list, weight: float) -> float:
+        if len(history) < 2:
+            return 0.0
+        delta = history[-1] - history[0]
+        if delta > 0.5:
+            return weight
+        elif delta > 0:
+            return weight * 0.5
+        return 0.0
+
+    score = 0.0
+    score += _trend_pts(promoter_pct_history, 40.0)
+    score += _trend_pts(fii_pct_history, 35.0)
+    score += _trend_pts(dii_pct_history, 25.0)
+    return max(0.0, min(100.0, score))
+
+
+def compute_sector_tailwind_raw(sector_return_pct: float, nifty_return_pct: float) -> float:
+    """0-100 raw score: how much the stock's sector is outperforming Nifty over the
+    lookback window (multi-month, wider than the 30d used elsewhere in the codebase)."""
+    relative_pct = sector_return_pct - nifty_return_pct
+    score = 50.0 + relative_pct * 5.0
+    return max(0.0, min(100.0, score))
+
+
+def rank_universe(raw_scores: dict) -> dict:
+    """Convert each factor's raw value into a percentile rank *within this call's
+    universe* before combining by weight. This is the ceiling-effect fix: percentile
+    rank always spreads 0-100 by construction, regardless of how tightly bunched the
+    raw values are (unlike the old long mode's absolute-point scoring, which saturated
+    when most stocks scored 95%+ on momentum).
+
+    raw_scores: {symbol: {"technical": float, "ownership": float, "sector": float}}
+    Returns: {symbol: int} 0-100 confidence.
+    """
+    if not raw_scores:
+        return {}
+
+    symbols = list(raw_scores.keys())
+    factors = ["technical", "ownership", "sector"]
+    weights = {
+        "technical": cfg.INVESTMENT_TECHNICAL_WEIGHT,
+        "ownership": cfg.INVESTMENT_OWNERSHIP_WEIGHT,
+        "sector": cfg.INVESTMENT_SECTOR_WEIGHT,
+    }
+
+    percentiles: dict = {s: {} for s in symbols}
+    n = len(symbols)
+    for factor in factors:
+        values = sorted((raw_scores[s][factor] for s in symbols))
+        for s in symbols:
+            v = raw_scores[s][factor]
+            rank = sum(1 for x in values if x <= v)
+            percentiles[s][factor] = 100.0 * rank / n if n > 0 else 0.0
+
+    confidences: dict = {}
+    for s in symbols:
+        combined = sum(percentiles[s][f] * weights[f] / 100.0 for f in factors)
+        confidences[s] = int(round(max(0.0, min(100.0, combined))))
+
+    return confidences

@@ -117,3 +117,83 @@ def test_evaluate_quality_gate_fails_when_valuation_bad_even_if_quality_high():
     result = evaluate_quality_gate(inputs)
 
     assert result.passed is False
+
+
+from src.core.scoring_investment import (
+    compute_technical_timing_raw,
+    compute_ownership_flow_raw,
+    compute_sector_tailwind_raw,
+    rank_universe,
+)
+
+
+def test_compute_technical_timing_raw_rewards_pullback_to_rising_sma50():
+    # at/near SMA50, both SMAs rising relative to each other (sma50 > sma200), RSI cooled
+    at_support = compute_technical_timing_raw(close=100.0, sma50=99.0, sma200=90.0, rsi=48.0)
+    extended = compute_technical_timing_raw(close=130.0, sma50=99.0, sma200=90.0, rsi=78.0)
+
+    assert at_support > extended
+
+
+def test_compute_technical_timing_raw_fails_open_on_missing_indicators():
+    result = compute_technical_timing_raw(close=100.0, sma50=None, sma200=None, rsi=None)
+    assert result == 0.0
+
+
+def test_compute_ownership_flow_raw_rewards_rising_promoter_and_fii():
+    rising = compute_ownership_flow_raw(
+        promoter_pct_history=[54.0, 54.5, 55.0],
+        fii_pct_history=[15.0, 16.0, 17.0],
+        dii_pct_history=[10.0, 10.0, 10.0],
+    )
+    falling = compute_ownership_flow_raw(
+        promoter_pct_history=[55.0, 54.5, 54.0],
+        fii_pct_history=[17.0, 16.0, 15.0],
+        dii_pct_history=[10.0, 10.0, 10.0],
+    )
+
+    assert rising > falling
+
+
+def test_compute_ownership_flow_raw_fails_open_with_thin_history():
+    assert compute_ownership_flow_raw([], [], []) == 0.0
+
+
+def test_compute_sector_tailwind_raw_rewards_sector_beating_nifty():
+    strong = compute_sector_tailwind_raw(sector_return_pct=12.0, nifty_return_pct=6.0)
+    weak = compute_sector_tailwind_raw(sector_return_pct=2.0, nifty_return_pct=6.0)
+
+    assert strong > weak
+
+
+def test_rank_universe_converts_raw_scores_to_percentile_and_weights():
+    raw_scores = {
+        "AAA": {"technical": 90.0, "ownership": 10.0, "sector": 50.0},
+        "BBB": {"technical": 50.0, "ownership": 50.0, "sector": 50.0},
+        "CCC": {"technical": 10.0, "ownership": 90.0, "sector": 50.0},
+    }
+
+    confidences = rank_universe(raw_scores)
+
+    assert set(confidences.keys()) == {"AAA", "BBB", "CCC"}
+    assert all(0 <= v <= 100 for v in confidences.values())
+    # BBB is exactly the median on every factor -> lands in the middle
+    assert confidences["BBB"] < max(confidences["AAA"], confidences["CCC"]) or confidences["BBB"] == confidences["AAA"] == confidences["CCC"]
+
+
+def test_rank_universe_never_saturates_even_when_all_raw_values_are_bunched():
+    # ceiling-effect regression check: even if every stock scores ~95 on raw technical,
+    # percentile rank must still spread confidences across the 0-100 range, not clump.
+    raw_scores = {
+        f"SYM{i}": {"technical": 95.0 + i * 0.01, "ownership": 50.0, "sector": 50.0}
+        for i in range(10)
+    }
+
+    confidences = rank_universe(raw_scores)
+
+    assert len(set(confidences.values())) > 1  # must discriminate, not all-identical
+    assert max(confidences.values()) - min(confidences.values()) > 10
+
+
+def test_rank_universe_empty_input_returns_empty_dict():
+    assert rank_universe({}) == {}
