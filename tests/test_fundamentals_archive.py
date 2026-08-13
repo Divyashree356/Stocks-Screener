@@ -383,3 +383,28 @@ def test_get_pe_as_of_returns_latest_stored_value():
     assert fa.get_pe_as_of("TCS", as_of_date=date(2024, 6, 4)) == pytest.approx(27.8)
     assert fa.get_pe_as_of("TCS", as_of_date=date(2024, 6, 3)) == pytest.approx(27.5)
     assert fa.get_pe_as_of("TCS", as_of_date=date(2024, 6, 2)) is None
+
+
+def test_compute_pe_history_skips_nan_close_values():
+    """Regression: guard against NaN Close from yfinance data glitches (same bug class as
+    accuracy_tracker.py Gotcha #9). A NaN Close should be skipped, not stored as NaN PE."""
+    for period_end, eps in [
+        (date(2023, 6, 30), 6.0), (date(2023, 9, 30), 6.1),
+        (date(2023, 12, 31), 6.2), (date(2024, 3, 31), 6.3),
+    ]:
+        fa.store_metric("INFY", "eps", "quarterly", period_end, eps)
+
+    # DataFrame with valid, NaN, and valid Close prices
+    idx = pd.date_range("2024-06-01", periods=3, freq="B")
+    ohlcv_df = pd.DataFrame({"Close": [3000.0, float('nan'), 3020.0]}, index=idx)
+
+    stored = fa.compute_pe_history("INFY", ohlcv_df)
+
+    # Only 2 rows with valid Close should be stored, NaN row should be skipped
+    assert stored == 2
+    pe_rows = fa.get_metric_history("INFY", "pe", "daily")
+    assert len(pe_rows) == 2
+    # Verify the stored PE values correspond to the valid Close prices
+    expected_ttm = 6.0 + 6.1 + 6.2 + 6.3
+    assert pe_rows[0][1] == pytest.approx(3000.0 / expected_ttm)  # First row
+    assert pe_rows[1][1] == pytest.approx(3020.0 / expected_ttm)  # Third row

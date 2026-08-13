@@ -17,6 +17,8 @@ import time
 from datetime import date, timedelta
 from typing import Optional
 
+import pandas as pd
+
 logger = logging.getLogger(__name__)
 
 _DB_PATH = "data/btst.db"
@@ -446,7 +448,7 @@ def compute_pe_history(symbol: str, ohlcv_df) -> int:
         if ttm_eps is None or ttm_eps <= 0:
             continue
         close = row["Close"]
-        if close is None or close <= 0:
+        if pd.isna(close) or close is None or close <= 0:
             continue
         pe = close / ttm_eps
         store_metric(symbol, "pe", "daily", as_of, pe, disclosed_date=as_of)
