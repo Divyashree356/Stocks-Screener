@@ -420,3 +420,43 @@ def backfill_universe(symbols: list[str], index_fetcher=None, delay_seconds: flo
         f"{result['total_rows']} rows, {len(result['symbols_failed'])} failed"
     )
     return result
+
+
+def get_ttm_eps_as_of(symbol: str, as_of_date: date) -> Optional[float]:
+    """Sum the four most recent quarterly EPS values disclosed on or before as_of_date.
+    Returns None if fewer than 4 quarters are known as of that date (fail-open — caller
+    should skip PE-dependent checks, not treat this as zero)."""
+    quarters = get_metric_history(symbol, "eps", "quarterly", as_of_date=as_of_date)
+    if len(quarters) < 4:
+        return None
+    last_four = quarters[-4:]
+    return sum(v for _, v in last_four)
+
+
+def compute_pe_history(symbol: str, ohlcv_df) -> int:
+    """For each trading day in ohlcv_df (indexed by date, must have a 'Close' column),
+    compute PE = Close / TTM_EPS(as-of that day) and store it as a 'pe'/'daily' metric.
+    Days where TTM EPS isn't yet knowable are skipped (fail-open). PE's own disclosed_date
+    equals its period_end — the price is public same-day, and the TTM EPS denominator is
+    already gated by get_ttm_eps_as_of's disclosure-lag filtering. Returns rows stored."""
+    stored = 0
+    for ts, row in ohlcv_df.iterrows():
+        as_of = ts.date() if hasattr(ts, "date") else ts
+        ttm_eps = get_ttm_eps_as_of(symbol, as_of_date=as_of)
+        if ttm_eps is None or ttm_eps <= 0:
+            continue
+        close = row["Close"]
+        if close is None or close <= 0:
+            continue
+        pe = close / ttm_eps
+        store_metric(symbol, "pe", "daily", as_of, pe, disclosed_date=as_of)
+        stored += 1
+    return stored
+
+
+def get_pe_as_of(symbol: str, as_of_date: date) -> Optional[float]:
+    """Latest stored PE value on or before as_of_date."""
+    rows = get_metric_history(symbol, "pe", "daily", as_of_date=as_of_date)
+    if not rows:
+        return None
+    return rows[-1][1]

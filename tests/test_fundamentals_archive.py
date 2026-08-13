@@ -318,3 +318,68 @@ def test_backfill_universe_skips_symbols_already_backfilled_today(monkeypatch):
 
     assert calls == ["INFY"]  # TCS skipped, already done today
     assert result["symbols_skipped_already_done_today"] == 1
+
+
+import pandas as pd
+
+
+def test_get_ttm_eps_as_of_sums_last_four_disclosed_quarters():
+    # 5 quarters stored; disclosed dates = period_end + 45d
+    for period_end, eps in [
+        (date(2023, 6, 30), 6.0),
+        (date(2023, 9, 30), 6.1),
+        (date(2023, 12, 31), 6.2),
+        (date(2024, 3, 31), 6.3),
+        (date(2024, 6, 30), 6.4),
+    ]:
+        fa.store_metric("TCS", "eps", "quarterly", period_end, eps)
+
+    # as_of just after Mar-2024 quarter discloses (2024-03-31 + 45d = 2024-05-15),
+    # but BEFORE Jun-2024 quarter discloses (2024-06-30 + 45d = 2024-08-14) —
+    # TTM should be the four quarters ending Mar 2024, not include Jun 2024.
+    ttm = fa.get_ttm_eps_as_of("TCS", as_of_date=date(2024, 6, 1))
+
+    assert ttm == pytest.approx(6.0 + 6.1 + 6.2 + 6.3)
+
+
+def test_get_ttm_eps_as_of_returns_none_with_fewer_than_four_quarters():
+    fa.store_metric("INFY", "eps", "quarterly", date(2024, 3, 31), 5.0)
+
+    assert fa.get_ttm_eps_as_of("INFY", as_of_date=date(2024, 6, 1)) is None
+
+
+def test_compute_pe_history_stores_pe_per_trading_day():
+    for period_end, eps in [
+        (date(2023, 6, 30), 6.0), (date(2023, 9, 30), 6.1),
+        (date(2023, 12, 31), 6.2), (date(2024, 3, 31), 6.3),
+    ]:
+        fa.store_metric("TCS", "eps", "quarterly", period_end, eps)
+
+    idx = pd.date_range("2024-06-01", periods=3, freq="B")
+    ohlcv_df = pd.DataFrame({"Close": [3000.0, 3010.0, 3020.0]}, index=idx)
+
+    stored = fa.compute_pe_history("TCS", ohlcv_df)
+
+    assert stored == 3
+    pe_rows = fa.get_metric_history("TCS", "pe", "daily")
+    assert len(pe_rows) == 3
+    expected_ttm = 6.0 + 6.1 + 6.2 + 6.3
+    assert pe_rows[0][1] == pytest.approx(3000.0 / expected_ttm)
+
+
+def test_compute_pe_history_skips_days_with_no_ttm_eps():
+    idx = pd.date_range("2024-06-01", periods=2, freq="B")
+    ohlcv_df = pd.DataFrame({"Close": [100.0, 101.0]}, index=idx)
+
+    stored = fa.compute_pe_history("NOEPSDATA", ohlcv_df)
+
+    assert stored == 0
+
+
+def test_get_pe_as_of_returns_latest_stored_value():
+    fa.store_metric("TCS", "pe", "daily", date(2024, 6, 3), 27.5, disclosed_date=date(2024, 6, 3))
+    fa.store_metric("TCS", "pe", "daily", date(2024, 6, 4), 27.8, disclosed_date=date(2024, 6, 4))
+
+    assert fa.get_pe_as_of("TCS", as_of_date=date(2024, 6, 4)) == pytest.approx(27.8)
+    assert fa.get_pe_as_of("TCS", as_of_date=date(2024, 6, 3)) == pytest.approx(27.5)
+    assert fa.get_pe_as_of("TCS", as_of_date=date(2024, 6, 2)) is None
