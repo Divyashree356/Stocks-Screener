@@ -304,3 +304,55 @@ def _scrape_dividend_payout(soup, scrape_date: date) -> Optional[dict]:
                 "value": value,
             }
     return None
+
+
+_SCREENER_BASE = "https://www.screener.in/company/{symbol}/"
+
+
+def _fetch_screener_page(symbol: str):
+    """Fetch and parse the Screener.in company page. Returns None on any failure."""
+    try:
+        import requests
+        from bs4 import BeautifulSoup
+
+        url = _SCREENER_BASE.format(symbol=symbol.upper())
+        resp = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+        if resp.status_code != 200:
+            logger.debug(f"screener.in returned {resp.status_code} for {symbol}")
+            return None
+        return BeautifulSoup(resp.text, "html.parser")
+    except Exception as e:
+        logger.debug(f"_fetch_screener_page failed {symbol}: {e}")
+        return None
+
+
+def backfill_symbol(symbol: str) -> int:
+    """Fetch the Screener.in page once and run every scraper against it, storing all
+    dated rows. Returns total rows stored (0 on any fetch failure — fail-open)."""
+    clean = symbol.replace(".NS", "").replace(".BO", "").upper()
+    soup = _fetch_screener_page(clean)
+    if soup is None:
+        return 0
+
+    all_rows: list[dict] = []
+    all_rows.extend(_scrape_annual_financials(soup))
+    all_rows.extend(_scrape_quarterly_eps(soup))
+    all_rows.extend(_scrape_shareholding(soup))
+    dividend_row = _scrape_dividend_payout(soup, scrape_date=date.today())
+    if dividend_row is not None:
+        all_rows.append(dividend_row)
+
+    for row in all_rows:
+        store_metric(clean, row["metric"], row["period_type"], row["period_end"], row["value"])
+
+    try:
+        with _get_conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO fundamentals_archive_meta (symbol, last_backfill_date) VALUES (?, ?)",
+                (clean, date.today().isoformat()),
+            )
+    except Exception as e:
+        logger.debug(f"backfill_symbol meta update failed {clean}: {e}")
+
+    logger.info(f"backfill_symbol {clean}: stored {len(all_rows)} rows")
+    return len(all_rows)

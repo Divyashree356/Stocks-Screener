@@ -246,3 +246,30 @@ def test_scrape_dividend_payout_returns_none_when_missing():
     soup = BeautifulSoup("<html><body><ul class='company-ratios'></ul></body></html>", "html.parser")
 
     assert fa._scrape_dividend_payout(soup, scrape_date=date(2026, 8, 4)) is None
+
+
+def test_backfill_symbol_stores_rows_from_all_scrapers(monkeypatch):
+    from bs4 import BeautifulSoup
+    combined_html = _ANNUAL_TABLE_HTML + _QUARTERLY_TABLE_HTML + _SHAREHOLDING_TABLE_HTML + _RATIOS_HTML
+    fake_soup = BeautifulSoup(combined_html, "html.parser")
+    monkeypatch.setattr(fa, "_fetch_screener_page", lambda symbol: fake_soup)
+
+    stored = fa.backfill_symbol("TCS")
+
+    assert stored > 0
+    revenue_rows = fa.get_metric_history("TCS", "revenue", "annual")
+    assert len(revenue_rows) == 2
+    promoter_rows = fa.get_metric_history("TCS", "promoter_pct", "quarterly")
+    assert len(promoter_rows) == 3
+
+    with fa._get_conn() as conn:
+        meta = conn.execute(
+            "SELECT last_backfill_date FROM fundamentals_archive_meta WHERE symbol='TCS'"
+        ).fetchone()
+    assert meta is not None
+
+
+def test_backfill_symbol_returns_zero_when_page_fetch_fails(monkeypatch):
+    monkeypatch.setattr(fa, "_fetch_screener_page", lambda symbol: None)
+
+    assert fa.backfill_symbol("UNKNOWNSYM") == 0
