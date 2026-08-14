@@ -40,9 +40,41 @@ def test_store_metric_computes_disclosure_lag_by_default():
 def test_store_metric_is_idempotent():
     fa.store_metric("TCS", "revenue", "annual", date(2024, 3, 31), 550000.0)
     fa.store_metric("TCS", "revenue", "annual", date(2024, 3, 31), 999999.0)  # duplicate key, ignored
+    # explicit overwrite=False must behave identically to omitting it (Finding 2 default)
+    fa.store_metric("TCS", "revenue", "annual", date(2024, 3, 31), 111111.0, overwrite=False)
 
     rows = fa.get_metric_history("TCS", "revenue", "annual")
     assert rows == [(date(2024, 3, 31), 550000.0)]
+
+
+def test_store_metric_overwrite_true_replaces_existing_row():
+    """Finding 2: INSERT OR IGNORE made the archive write-once — a row written wrong by a
+    scraper bug could never be corrected. overwrite=True is the repair path."""
+    fa.store_metric("TCS", "revenue", "annual", date(2024, 3, 31), 550000.0)
+    fa.store_metric("TCS", "revenue", "annual", date(2024, 3, 31), 999999.0, overwrite=True)
+
+    assert fa.get_metric_history("TCS", "revenue", "annual") == [(date(2024, 3, 31), 999999.0)]
+
+
+def test_store_metric_overwrite_true_also_replaces_disclosed_date():
+    fa.store_metric("TCS", "revenue", "annual", date(2024, 3, 31), 550000.0)
+    fa.store_metric(
+        "TCS", "revenue", "annual", date(2024, 3, 31), 550000.0,
+        disclosed_date=date(2024, 4, 10), overwrite=True,
+    )
+
+    with fa._get_conn() as conn:
+        disclosed = conn.execute(
+            "SELECT disclosed_date FROM fundamentals_history WHERE symbol='TCS' AND metric='revenue'"
+        ).fetchone()[0]
+    assert disclosed == "2024-04-10"
+
+    # and exactly one row survives — REPLACE must not duplicate the unique key
+    with fa._get_conn() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM fundamentals_history WHERE symbol='TCS' AND metric='revenue'"
+        ).fetchone()[0]
+    assert count == 1
 
 
 def test_get_metric_history_respects_as_of_date_disclosure_lag():

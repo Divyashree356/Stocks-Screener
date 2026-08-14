@@ -62,16 +62,23 @@ def store_metric(
     period_end: date,
     value: float,
     disclosed_date: Optional[date] = None,
+    overwrite: bool = False,
 ) -> None:
-    """Store one dated fundamentals data point. No-op if (symbol, metric, period_type,
-    period_end) already exists — first write wins, matches delivery_history.py's
-    INSERT OR IGNORE convention."""
+    """Store one dated fundamentals data point. By default a no-op if (symbol, metric,
+    period_type, period_end) already exists — first write wins, matches
+    delivery_history.py's INSERT OR IGNORE convention.
+
+    overwrite=True switches to INSERT OR REPLACE, the repair path: a corrected re-scrape
+    can then actually fix a row a scraper bug wrote wrong, instead of the archive being
+    permanently write-once and only editable by hand in SQLite.
+    """
     if disclosed_date is None:
         disclosed_date = period_end + timedelta(days=DISCLOSURE_LAG_DAYS)
+    conflict_clause = "REPLACE" if overwrite else "IGNORE"
     try:
         with _get_conn() as conn:
             conn.execute(
-                """INSERT OR IGNORE INTO fundamentals_history
+                f"""INSERT OR {conflict_clause} INTO fundamentals_history
                    (symbol, metric, period_type, period_end, disclosed_date, value)
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (symbol.upper(), metric, period_type, period_end.isoformat(),
