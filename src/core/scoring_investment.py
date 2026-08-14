@@ -221,13 +221,28 @@ def rank_universe(raw_scores: dict) -> dict:
     }
 
     percentiles: dict = {s: {} for s in symbols}
-    n = len(symbols)
     for factor in factors:
-        values = sorted((raw_scores[s][factor] for s in symbols))
-        for s in symbols:
-            v = raw_scores[s][factor]
-            rank = sum(1 for x in values if x <= v)
-            percentiles[s][factor] = 100.0 * rank / n if n > 0 else 0.0
+        # Raw scores are clamped to [0, 100] by construction (see compute_*_raw
+        # above), so 0.0 is always the worst possible value on that factor --
+        # whether it arrived via an explicit fail-open branch (missing SMA/RSI,
+        # thin ownership history) or genuinely bad data. Rank those separately
+        # from the real (>0) scorers so a cluster of tied zeros can't inflate
+        # its own percentile via the inclusive count(x<=v) formula (a tied
+        # group used to land at its own cumulative size, e.g. 8/10 zeros ->
+        # the 80th percentile instead of the bottom).
+        zero_symbols = [s for s in symbols if raw_scores[s][factor] <= 0.0]
+        nonzero_symbols = [s for s in symbols if raw_scores[s][factor] > 0.0]
+
+        for s in zero_symbols:
+            percentiles[s][factor] = 0.0
+
+        if nonzero_symbols:
+            values = sorted(raw_scores[s][factor] for s in nonzero_symbols)
+            m = len(nonzero_symbols)
+            for s in nonzero_symbols:
+                v = raw_scores[s][factor]
+                rank = sum(1 for x in values if x <= v)
+                percentiles[s][factor] = 100.0 * rank / m
 
     confidences: dict = {}
     for s in symbols:

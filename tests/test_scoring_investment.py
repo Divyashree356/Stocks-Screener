@@ -197,3 +197,43 @@ def test_rank_universe_never_saturates_even_when_all_raw_values_are_bunched():
 
 def test_rank_universe_empty_input_returns_empty_dict():
     assert rank_universe({}) == {}
+
+
+def test_rank_universe_tied_fail_open_zeros_sink_to_bottom_not_inflated():
+    # Reviewer finding worked example: 10 symbols, 8 tie at technical=0.0 (the exact
+    # value every raw-score function returns on fail-open — missing SMA/RSI, thin
+    # ownership history, etc). ownership/sector are held identical across ALL 10
+    # symbols so they can't explain any confidence gap -- only the technical-factor
+    # percentile can. Old inclusive count(x<=v) formula gave the tied zero-group
+    # percentile=100*8/10=80 (the 80th percentile!) purely from clustering, i.e. a
+    # technical contribution of 80 * 0.40 = 32 combined-confidence points despite
+    # having literally the worst possible technical score. The fix must route ties
+    # at exactly 0.0 to percentile 0.0 (zero technical contribution) instead.
+    raw_scores = {}
+    for i in range(8):
+        raw_scores[f"ZERO{i}"] = {"technical": 0.0, "ownership": 50.0, "sector": 50.0}
+    raw_scores["MID"] = {"technical": 50.0, "ownership": 50.0, "sector": 50.0}
+    raw_scores["TOP"] = {"technical": 100.0, "ownership": 50.0, "sector": 50.0}
+
+    confidences = rank_universe(raw_scores)
+
+    zero_confidences = {confidences[f"ZERO{i}"] for i in range(8)}
+    assert len(zero_confidences) == 1, "all tied-zero symbols must land on the same confidence"
+    zero_confidence = zero_confidences.pop()
+
+    # ownership/sector are identical (50.0) across all 10 symbols, so their percentile
+    # is 100 for everyone on both factors regardless of the tie-handling fix -- that's
+    # the fixed baseline every symbol gets. The zero-technical group's confidence must
+    # equal that baseline exactly, i.e. the technical factor contributes NOTHING.
+    baseline = round(
+        100.0 * cfg.INVESTMENT_OWNERSHIP_WEIGHT / 100.0
+        + 100.0 * cfg.INVESTMENT_SECTOR_WEIGHT / 100.0
+    )
+    assert zero_confidence == baseline, (
+        f"tied-zero symbols should get exactly the ownership+sector baseline "
+        f"({baseline}) with zero technical contribution, got {zero_confidence} "
+        f"(old buggy formula would inflate this toward ~{baseline + round(0.8 * cfg.INVESTMENT_TECHNICAL_WEIGHT)})"
+    )
+
+    # the zero group must genuinely be the bottom -- strictly below both real scorers.
+    assert zero_confidence < confidences["MID"] < confidences["TOP"]
