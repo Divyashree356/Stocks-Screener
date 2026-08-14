@@ -1,6 +1,6 @@
 import os
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -267,6 +267,60 @@ def test_backfill_symbol_stores_rows_from_all_scrapers(monkeypatch):
             "SELECT last_backfill_date FROM fundamentals_archive_meta WHERE symbol='TCS'"
         ).fetchone()
     assert meta is not None
+
+
+def test_backfill_symbol_snapshot_rows_are_immediately_queryable(monkeypatch):
+    """Finding 1: a 'snapshot' row's period_end IS the scrape date — the value was
+    publicly visible that same day (scraped live off the ratios block, no SEBI filing
+    lag applies), so it must be readable as-of the scrape date itself rather than being
+    artificially delayed DISCLOSURE_LAG_DAYS like a period-labelled filing."""
+    from bs4 import BeautifulSoup
+    combined_html = _ANNUAL_TABLE_HTML + _RATIOS_HTML
+    fake_soup = BeautifulSoup(combined_html, "html.parser")
+    monkeypatch.setattr(fa, "_fetch_screener_page", lambda symbol: fake_soup)
+
+    fa.backfill_symbol("TCS")
+
+    scrape_date = date.today()
+    snapshot_rows = fa.get_metric_history(
+        "TCS", "dividend_payout_pct", "snapshot", as_of_date=scrape_date
+    )
+    assert snapshot_rows == [(scrape_date, 35.4)]
+
+    with fa._get_conn() as conn:
+        disclosed = conn.execute(
+            "SELECT disclosed_date FROM fundamentals_history "
+            "WHERE symbol='TCS' AND metric='dividend_payout_pct'"
+        ).fetchone()[0]
+    assert disclosed == scrape_date.isoformat()  # no 45d lag applied
+
+
+def test_backfill_symbol_non_snapshot_rows_still_carry_disclosure_lag(monkeypatch):
+    """Finding 1 guard: only 'snapshot' rows skip the lag — annual/quarterly rows must
+    keep the conservative period_end + 45d disclosed_date."""
+    from bs4 import BeautifulSoup
+    combined_html = _ANNUAL_TABLE_HTML + _QUARTERLY_TABLE_HTML + _RATIOS_HTML
+    fake_soup = BeautifulSoup(combined_html, "html.parser")
+    monkeypatch.setattr(fa, "_fetch_screener_page", lambda symbol: fake_soup)
+
+    fa.backfill_symbol("TCS")
+
+    # Mar-2024 annual revenue -> disclosed 2024-05-15, still invisible on 2024-04-01
+    # (the Mar-2023 row, disclosed 2023-05-15, is legitimately visible by then)
+    assert fa.get_metric_history("TCS", "revenue", "annual", as_of_date=date(2024, 4, 1)) == [
+        (date(2023, 3, 31), 450000.0),
+    ]
+    assert fa.get_metric_history("TCS", "revenue", "annual", as_of_date=date(2024, 5, 15)) == [
+        (date(2023, 3, 31), 450000.0),
+        (date(2024, 3, 31), 500000.0),
+    ]
+
+    with fa._get_conn() as conn:
+        disclosed = conn.execute(
+            "SELECT disclosed_date FROM fundamentals_history "
+            "WHERE symbol='TCS' AND metric='revenue' AND period_end='2024-03-31'"
+        ).fetchone()[0]
+    assert disclosed == (date(2024, 3, 31) + timedelta(days=fa.DISCLOSURE_LAG_DAYS)).isoformat()
 
 
 def test_backfill_symbol_returns_zero_when_page_fetch_fails(monkeypatch):

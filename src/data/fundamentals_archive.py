@@ -346,7 +346,19 @@ def backfill_symbol(symbol: str) -> int:
         all_rows.append(dividend_row)
 
     for row in all_rows:
-        store_metric(clean, row["metric"], row["period_type"], row["period_end"], row["value"])
+        # 'snapshot' rows (e.g. dividend payout %) are scraped live off the page — their
+        # period_end IS the scrape date and the value was publicly visible that same day,
+        # so no SEBI filing lag applies. Every other period_type keeps store_metric's
+        # default conservative period_end + DISCLOSURE_LAG_DAYS.
+        disclosed = row["period_end"] if row["period_type"] == "snapshot" else None
+        store_metric(
+            clean,
+            row["metric"],
+            row["period_type"],
+            row["period_end"],
+            row["value"],
+            disclosed_date=disclosed,
+        )
 
     try:
         with _get_conn() as conn:
