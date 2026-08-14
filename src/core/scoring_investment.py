@@ -42,27 +42,48 @@ class QualityGateResult:
 
 
 def compute_quality_trend_score(annual_history: list) -> tuple:
-    """5-point year-over-year quality trend score (latest year vs prior year):
-    revenue growth, profit growth, margin improvement, leverage improvement (falling
-    borrowings/equity ratio), no share dilution. Deliberately scoped to only the metrics
-    Task 2 actually archives — not a claim of full academic-Piotroski fidelity (that
-    needs cash-flow-statement + current-ratio inputs this archive doesn't collect)."""
+    """Year-over-year quality trend score (latest year vs prior year): revenue growth,
+    profit growth, margin improvement, leverage improvement (falling borrowings/equity
+    ratio), no share dilution. Deliberately scoped to only the metrics Task 2 actually
+    archives — not a claim of full academic-Piotroski fidelity (that needs cash-flow-
+    statement + current-ratio inputs this archive doesn't collect).
+
+    Returns (score, available, reasons). `available` counts the sub-checks that were
+    actually MEASURABLE (both required inputs present), separately from how many passed.
+    This is the missing-data fix: with a fixed denominator, a stock missing N metrics
+    scored identically to one that genuinely deteriorated on those same N dimensions, so
+    a partial scrape could silently disqualify an excellent business. The caller
+    (evaluate_quality_gate) gates on min(MIN_SCORE, available) instead — see there.
+
+    The total sub-check count is derived from the checks actually registered below, so
+    adding a sub-check needs no threshold recalibration anywhere.
+    """
     if len(annual_history) < 2:
-        return 0, ["insufficient_history"]
+        return 0, 0, ["insufficient_history"]
 
     prior, latest = annual_history[-2], annual_history[-1]
-    reasons = []
-    score = 0
 
-    if latest.revenue is not None and prior.revenue is not None and latest.revenue > prior.revenue:
-        score += 1
-        reasons.append("revenue_growth")
-    if latest.net_profit is not None and prior.net_profit is not None and latest.net_profit > prior.net_profit:
-        score += 1
-        reasons.append("profit_growth")
-    if latest.opm_pct is not None and prior.opm_pct is not None and latest.opm_pct > prior.opm_pct:
-        score += 1
-        reasons.append("margin_improving")
+    # (name, measurable, passed) — `passed` is only meaningful when measurable
+    checks: list[tuple[str, bool, bool]] = []
+
+    def _record(name: str, measurable: bool, passed: bool) -> None:
+        checks.append((name, bool(measurable), bool(measurable) and bool(passed)))
+
+    _record(
+        "revenue_growth",
+        latest.revenue is not None and prior.revenue is not None,
+        latest.revenue is not None and prior.revenue is not None and latest.revenue > prior.revenue,
+    )
+    _record(
+        "profit_growth",
+        latest.net_profit is not None and prior.net_profit is not None,
+        latest.net_profit is not None and prior.net_profit is not None and latest.net_profit > prior.net_profit,
+    )
+    _record(
+        "margin_improving",
+        latest.opm_pct is not None and prior.opm_pct is not None,
+        latest.opm_pct is not None and prior.opm_pct is not None and latest.opm_pct > prior.opm_pct,
+    )
 
     def _leverage(f: AnnualFinancials) -> Optional[float]:
         if f.borrowings is None or f.equity_capital is None or f.reserves is None:
@@ -71,15 +92,27 @@ def compute_quality_trend_score(annual_history: list) -> tuple:
         return (f.borrowings / net_worth) if net_worth > 0 else None
 
     prior_lev, latest_lev = _leverage(prior), _leverage(latest)
-    if prior_lev is not None and latest_lev is not None and latest_lev < prior_lev:
-        score += 1
-        reasons.append("leverage_improving")
+    _record(
+        "leverage_improving",
+        prior_lev is not None and latest_lev is not None,
+        prior_lev is not None and latest_lev is not None and latest_lev < prior_lev,
+    )
 
-    if latest.equity_capital is not None and prior.equity_capital is not None and latest.equity_capital <= prior.equity_capital * 1.01:
-        score += 1
-        reasons.append("no_dilution")
+    _record(
+        "no_dilution",
+        latest.equity_capital is not None and prior.equity_capital is not None,
+        latest.equity_capital is not None and prior.equity_capital is not None
+        and latest.equity_capital <= prior.equity_capital * 1.01,
+    )
 
-    return score, reasons
+    total = len(checks)
+    available = sum(1 for _, measurable, _ in checks if measurable)
+    score = sum(1 for _, _, passed in checks if passed)
+    reasons = [name for name, _, passed in checks if passed]
+    if available < total:
+        reasons.append(f"checks_available:{available}/{total}")
+
+    return score, available, reasons
 
 
 def passes_valuation_check(
@@ -114,13 +147,20 @@ def passes_valuation_check(
 
 def evaluate_quality_gate(inputs: QualityInputs) -> QualityGateResult:
     """Stage 1 entry point: a stock must pass BOTH the quality-trend score threshold
-    AND the valuation check to be eligible for Stage 2 scoring."""
-    score, quality_reasons = compute_quality_trend_score(inputs.annual_history)
+    AND the valuation check to be eligible for Stage 2 scoring.
+
+    The quality threshold is min(INVESTMENT_QUALITY_MIN_SCORE, available) rather than a
+    flat absolute: a fully-measurable stock still needs the full MIN_SCORE (unchanged),
+    but a stock whose scrape only yielded, say, 2 measurable checks must pass BOTH of
+    them instead of being disqualified by a denominator padded with missing data. At
+    least one check must be measurable — zero evidence is not a pass.
+    """
+    score, available, quality_reasons = compute_quality_trend_score(inputs.annual_history)
     valuation_ok, valuation_reason = passes_valuation_check(
         inputs.current_pe, inputs.sector_pe_avg, inputs.own_pe_history
     )
 
-    quality_ok = score >= cfg.INVESTMENT_QUALITY_MIN_SCORE
+    quality_ok = available > 0 and score >= min(cfg.INVESTMENT_QUALITY_MIN_SCORE, available)
     reasons = list(quality_reasons) + [valuation_reason]
 
     return QualityGateResult(

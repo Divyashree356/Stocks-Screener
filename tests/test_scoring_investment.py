@@ -11,6 +11,13 @@ from src.core.scoring_investment import (
 )
 
 
+# Total sub-checks compute_quality_trend_score can register. Kept explicit here (rather
+# than derived from the function under test) so the assertions stay real; bump it when a
+# sub-check is added. The production code derives its own total, so nothing needs
+# threshold recalibration when this changes.
+_TOTAL_SUBCHECKS = 5
+
+
 def _improving_history():
     return [
         AnnualFinancials(date(2022, 3, 31), revenue=400000, net_profit=80000, opm_pct=22.0,
@@ -31,25 +38,102 @@ def _deteriorating_history():
     ]
 
 
-def test_compute_quality_trend_score_all_five_checks_pass():
-    score, reasons = compute_quality_trend_score(_improving_history())
+def test_compute_quality_trend_score_all_checks_pass():
+    score, available, reasons = compute_quality_trend_score(_improving_history())
 
-    assert score == 5
-    assert len(reasons) == 5
+    # fully-populated fixture -> every sub-check measurable and passing
+    assert available == _TOTAL_SUBCHECKS
+    assert score == _TOTAL_SUBCHECKS
+    assert len(reasons) == _TOTAL_SUBCHECKS
+    assert not any(r.startswith("checks_available:") for r in reasons)
 
 
 def test_compute_quality_trend_score_penalises_deterioration():
-    score, reasons = compute_quality_trend_score(_deteriorating_history())
+    score, available, reasons = compute_quality_trend_score(_deteriorating_history())
 
-    # revenue down, profit down, margin down, leverage worse, equity diluted -> 0/5
+    # revenue down, profit down, margin down, leverage worse, equity diluted -> 0
     assert score == 0
+    assert available == _TOTAL_SUBCHECKS  # measurable, just failing — not missing data
 
 
 def test_compute_quality_trend_score_requires_at_least_two_years():
-    score, reasons = compute_quality_trend_score(_improving_history()[:1])
+    score, available, reasons = compute_quality_trend_score(_improving_history()[:1])
 
     assert score == 0
+    assert available == 0
     assert "insufficient_history" in reasons
+
+
+def _partial_history(improving: bool):
+    """A realistic partial Screener.in scrape: net_profit, opm_pct and borrowings all
+    failed to parse, leaving fewer measurable sub-checks than INVESTMENT_QUALITY_MIN_SCORE
+    (3). What IS present either improves (improving=True) or deteriorates
+    (improving=False)."""
+    if improving:
+        return [
+            AnnualFinancials(date(2023, 3, 31), revenue=450000, net_profit=None, opm_pct=None,
+                             borrowings=None, equity_capital=365, reserves=80000),
+            AnnualFinancials(date(2024, 3, 31), revenue=500000, net_profit=None, opm_pct=None,
+                             borrowings=None, equity_capital=365, reserves=90000),
+        ]
+    return [
+        AnnualFinancials(date(2023, 3, 31), revenue=500000, net_profit=None, opm_pct=None,
+                         borrowings=None, equity_capital=365, reserves=90000),
+        AnnualFinancials(date(2024, 3, 31), revenue=480000, net_profit=None, opm_pct=None,
+                         borrowings=None, equity_capital=400, reserves=88000),
+    ]
+
+
+def test_compute_quality_trend_score_reports_available_count_when_data_is_partial():
+    score, available, reasons = compute_quality_trend_score(_partial_history(improving=True))
+
+    assert available < cfg.INVESTMENT_QUALITY_MIN_SCORE  # fewer measurable than the bar
+    assert score == available  # every measurable check passed
+    assert f"checks_available:{available}/{_TOTAL_SUBCHECKS}" in reasons
+
+
+def test_quality_gate_passes_improving_stock_despite_missing_metrics():
+    """Finding 4: with a fixed denominator, a stock missing 2-3 metrics looked identical
+    to one that genuinely deteriorated on those same dimensions — a partial scrape could
+    silently disqualify an excellent business. The gate now asks for
+    min(MIN_SCORE, available)."""
+    inputs = QualityInputs(
+        annual_history=_partial_history(improving=True),
+        current_pe=22.0,
+        sector_pe_avg=25.0,
+        own_pe_history=None,
+    )
+    result = evaluate_quality_gate(inputs)
+
+    assert result.passed is True
+
+
+def test_quality_gate_still_fails_deteriorating_stock_with_the_same_missing_metrics():
+    """Guard on the fix above — loosening the denominator must not let genuine
+    deterioration through. Same metrics missing, but the measurable ones all fail."""
+    inputs = QualityInputs(
+        annual_history=_partial_history(improving=False),
+        current_pe=22.0,
+        sector_pe_avg=25.0,
+        own_pe_history=None,
+    )
+    result = evaluate_quality_gate(inputs)
+
+    assert result.passed is False
+
+
+def test_quality_gate_fails_when_nothing_is_measurable():
+    """min(MIN_SCORE, available) would be vacuously satisfiable at available=0 —
+    zero evidence must not count as a pass."""
+    inputs = QualityInputs(
+        annual_history=_improving_history()[:1],  # < 2 years -> nothing measurable
+        current_pe=22.0,
+        sector_pe_avg=25.0,
+        own_pe_history=None,
+    )
+    result = evaluate_quality_gate(inputs)
+
+    assert result.passed is False
 
 
 def test_passes_valuation_check_sector_relative_within_tolerance():
@@ -92,7 +176,7 @@ def test_evaluate_quality_gate_passes_when_score_and_valuation_both_ok():
     result = evaluate_quality_gate(inputs)
 
     assert result.passed is True
-    assert result.quality_trend_score == 5
+    assert result.quality_trend_score == _TOTAL_SUBCHECKS
 
 
 def test_evaluate_quality_gate_fails_when_score_below_threshold_even_if_valuation_ok():
