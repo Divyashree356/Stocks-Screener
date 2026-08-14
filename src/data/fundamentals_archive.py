@@ -494,3 +494,72 @@ def get_pe_as_of(symbol: str, as_of_date: date) -> Optional[float]:
     if not rows:
         return None
     return rows[-1][1]
+
+
+def get_pe_history_as_of(
+    symbol: str, as_of_date: date, lookback_days: Optional[int] = None
+) -> list:
+    """PE values (not dates) known as of as_of_date, oldest-to-newest.
+
+    scoring_investment.passes_valuation_check's own-PE-band check wants the full
+    list[float] history; get_pe_as_of only exposes the latest scalar. lookback_days, when
+    given, truncates to the most recent N entries (None = everything available).
+    """
+    rows = get_metric_history(symbol, "pe", "daily", as_of_date=as_of_date)
+    values = [v for _, v in rows]
+    if lookback_days is not None and lookback_days >= 0:
+        values = values[-lookback_days:] if lookback_days > 0 else []
+    return values
+
+
+# Metric names archived per annual period, in AnnualFinancials field order. The archive's
+# metric names and the dataclass's field names are deliberately identical.
+_ANNUAL_QUALITY_METRICS = (
+    "revenue", "net_profit", "opm_pct", "eps", "borrowings", "equity_capital", "reserves",
+)
+
+
+def build_quality_inputs(
+    symbol: str, as_of_date: date, sector_pe_avg: Optional[float] = None
+) -> "QualityInputs":  # noqa: F821 - imported lazily below
+    """Pivot the archive's stored rows into the QualityInputs shape Stage 1 expects.
+
+    This is the one shared adapter between the archive (I/O) and the scorer (pure), so
+    Phase 2's orchestrator and any future backtester don't each reimplement the same
+    pivot. Every read is as-of-dated, so the result is point-in-time safe by construction.
+
+    sector_pe_avg is a parameter, not something this function derives: a sector average is
+    a cross-symbol aggregation that belongs to an orchestrator, not to a per-symbol
+    archive reader.
+
+    The dataclass import is local and one-directional by design — the data layer may
+    depend on the scoring layer's pure dataclass shapes, but scoring_investment.py must
+    never import this module (that would break its statelessness guarantee).
+    """
+    from src.core.scoring_investment import AnnualFinancials, QualityInputs
+
+    annual_rows: dict = {}
+    for metric in _ANNUAL_QUALITY_METRICS:
+        for period_end, value in get_metric_history(symbol, metric, "annual", as_of_date=as_of_date):
+            annual_rows.setdefault(period_end, {})[metric] = value
+
+    annual_history = [
+        AnnualFinancials(
+            period_end=period_end,
+            revenue=vals.get("revenue"),
+            net_profit=vals.get("net_profit"),
+            opm_pct=vals.get("opm_pct"),
+            eps=vals.get("eps"),
+            borrowings=vals.get("borrowings"),
+            equity_capital=vals.get("equity_capital"),
+            reserves=vals.get("reserves"),
+        )
+        for period_end, vals in sorted(annual_rows.items())
+    ]
+
+    return QualityInputs(
+        annual_history=annual_history,
+        current_pe=get_pe_as_of(symbol, as_of_date),
+        sector_pe_avg=sector_pe_avg,
+        own_pe_history=get_pe_history_as_of(symbol, as_of_date),
+    )

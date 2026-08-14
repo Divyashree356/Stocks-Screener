@@ -470,34 +470,25 @@ def test_archive_to_stage1_to_stage2_end_to_end(tmp_path, monkeypatch):
         fa.store_metric("GOODCO", "fii_pct", "quarterly", period_end, fii)
         fa.store_metric("GOODCO", "dii_pct", "quarterly", period_end, dii)
 
+    # A few days of PE history so the adapter has a real current_pe to surface.
+    for day, pe in [(date(2024, 5, 29), 21.4), (date(2024, 5, 30), 21.7), (date(2024, 5, 31), 22.0)]:
+        fa.store_metric("GOODCO", "pe", "daily", day, pe, disclosed_date=day)
+
     as_of = date(2024, 6, 1)  # after all disclosure lags have passed
 
     # --- Stage 1: build QualityInputs from the archive, evaluate the gate ---
-    annual_rows = {}
-    for metric in ["revenue", "net_profit", "opm_pct", "eps", "borrowings", "equity_capital", "reserves"]:
-        for period_end, value in fa.get_metric_history("GOODCO", metric, "annual", as_of_date=as_of):
-            annual_rows.setdefault(period_end, {})[metric] = value
+    # The archive->scorer pivot lives in fundamentals_archive.build_quality_inputs so
+    # Phase 2's orchestrator and any backtester share one implementation (Finding 7).
+    quality_inputs = fa.build_quality_inputs("GOODCO", as_of_date=as_of, sector_pe_avg=25.0)
 
-    annual_history = [
-        AnnualFinancials(
-            period_end=pe,
-            revenue=vals.get("revenue"),
-            net_profit=vals.get("net_profit"),
-            opm_pct=vals.get("opm_pct"),
-            eps=vals.get("eps"),
-            borrowings=vals.get("borrowings"),
-            equity_capital=vals.get("equity_capital"),
-            reserves=vals.get("reserves"),
-        )
-        for pe, vals in sorted(annual_rows.items())
+    assert [f.period_end for f in quality_inputs.annual_history] == [
+        date(2023, 3, 31), date(2024, 3, 31)
     ]
+    assert quality_inputs.annual_history[-1].eps == 27.2
+    assert quality_inputs.current_pe == 22.0
+    assert quality_inputs.own_pe_history == [21.4, 21.7, 22.0]
 
-    gate_result = evaluate_quality_gate(QualityInputs(
-        annual_history=annual_history,
-        current_pe=22.0,
-        sector_pe_avg=25.0,
-        own_pe_history=None,
-    ))
+    gate_result = evaluate_quality_gate(quality_inputs)
 
     assert gate_result.passed is True
 

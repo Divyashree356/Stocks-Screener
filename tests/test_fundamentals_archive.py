@@ -519,6 +519,76 @@ def test_get_pe_as_of_returns_latest_stored_value():
     assert fa.get_pe_as_of("TCS", as_of_date=date(2024, 6, 2)) is None
 
 
+def test_get_pe_history_as_of_returns_values_respecting_disclosure_and_lookback():
+    """Finding 7: passes_valuation_check needs the full PE history list, but the archive
+    only exposed the latest scalar via get_pe_as_of."""
+    for day, pe in [
+        (date(2024, 6, 3), 27.5),
+        (date(2024, 6, 4), 27.8),
+        (date(2024, 6, 5), 28.1),
+        (date(2024, 6, 6), 28.4),
+    ]:
+        fa.store_metric("TCS", "pe", "daily", day, pe, disclosed_date=day)
+
+    # oldest -> newest, values only
+    assert fa.get_pe_history_as_of("TCS", as_of_date=date(2024, 6, 6)) == [27.5, 27.8, 28.1, 28.4]
+    # as_of filtering: nothing disclosed after the cutoff leaks in
+    assert fa.get_pe_history_as_of("TCS", as_of_date=date(2024, 6, 4)) == [27.5, 27.8]
+    # lookback_days truncates to the most recent N
+    assert fa.get_pe_history_as_of("TCS", as_of_date=date(2024, 6, 6), lookback_days=2) == [28.1, 28.4]
+    # lookback longer than the available history is harmless
+    assert fa.get_pe_history_as_of("TCS", as_of_date=date(2024, 6, 6), lookback_days=99) == [
+        27.5, 27.8, 28.1, 28.4
+    ]
+    # unknown symbol -> empty, fail-open
+    assert fa.get_pe_history_as_of("NOSUCHSYM", as_of_date=date(2024, 6, 6)) == []
+
+
+def test_build_quality_inputs_pivots_archive_rows_into_scorer_shape():
+    """Finding 7: the shared archive -> scorer adapter, so Phase 2's orchestrator and any
+    backtester don't each reimplement the pivot."""
+    for period_end, rev, np_, opm, eps, borrow, eq, res in [
+        (date(2023, 3, 31), 450000, 90000, 24.0, 24.5, 15000, 365, 80000),
+        (date(2024, 3, 31), 500000, 100000, 25.0, 27.2, 12000, 365, 90000),
+    ]:
+        fa.store_metric("TCS", "revenue", "annual", period_end, rev)
+        fa.store_metric("TCS", "net_profit", "annual", period_end, np_)
+        fa.store_metric("TCS", "opm_pct", "annual", period_end, opm)
+        fa.store_metric("TCS", "eps", "annual", period_end, eps)
+        fa.store_metric("TCS", "borrowings", "annual", period_end, borrow)
+        fa.store_metric("TCS", "equity_capital", "annual", period_end, eq)
+        fa.store_metric("TCS", "reserves", "annual", period_end, res)
+    fa.store_metric("TCS", "pe", "daily", date(2024, 5, 31), 22.0, disclosed_date=date(2024, 5, 31))
+
+    inputs = fa.build_quality_inputs("TCS", as_of_date=date(2024, 6, 1), sector_pe_avg=25.0)
+
+    assert [f.period_end for f in inputs.annual_history] == [date(2023, 3, 31), date(2024, 3, 31)]
+    latest = inputs.annual_history[-1]
+    assert (latest.revenue, latest.net_profit, latest.opm_pct) == (500000.0, 100000.0, 25.0)
+    assert (latest.eps, latest.borrowings) == (27.2, 12000.0)
+    assert (latest.equity_capital, latest.reserves) == (365.0, 90000.0)
+    assert inputs.current_pe == 22.0
+    assert inputs.own_pe_history == [22.0]
+    assert inputs.sector_pe_avg == 25.0  # caller-supplied; the archive never derives it
+
+
+def test_build_quality_inputs_is_point_in_time_and_fails_open_when_empty():
+    fa.store_metric("TCS", "revenue", "annual", date(2024, 3, 31), 500000.0)
+
+    # Mar-2024 discloses 2024-05-15 — invisible on 2024-04-01
+    early = fa.build_quality_inputs("TCS", as_of_date=date(2024, 4, 1))
+    assert early.annual_history == []
+    assert early.current_pe is None
+    assert early.own_pe_history == []
+    assert early.sector_pe_avg is None
+
+    later = fa.build_quality_inputs("TCS", as_of_date=date(2024, 5, 15))
+    assert [f.period_end for f in later.annual_history] == [date(2024, 3, 31)]
+    # metrics that were never archived come through as None, not as fabricated zeros
+    assert later.annual_history[0].eps is None
+    assert later.annual_history[0].borrowings is None
+
+
 def test_compute_pe_history_skips_nan_close_values():
     """Regression: guard against NaN Close from yfinance data glitches (same bug class as
     accuracy_tracker.py Gotcha #9). A NaN Close should be skipped, not stored as NaN PE."""
