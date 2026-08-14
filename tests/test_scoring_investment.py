@@ -15,26 +15,28 @@ from src.core.scoring_investment import (
 # than derived from the function under test) so the assertions stay real; bump it when a
 # sub-check is added. The production code derives its own total, so nothing needs
 # threshold recalibration when this changes.
-_TOTAL_SUBCHECKS = 5
+_TOTAL_SUBCHECKS = 7
 
 
 def _improving_history():
+    # eps tracks net_profit on a flat 365 equity_capital: 80000/90000/100000 -> ~21.8/24.5/27.2
     return [
         AnnualFinancials(date(2022, 3, 31), revenue=400000, net_profit=80000, opm_pct=22.0,
-                          borrowings=18000, equity_capital=365, reserves=70000),
+                          eps=21.8, borrowings=18000, equity_capital=365, reserves=70000),
         AnnualFinancials(date(2023, 3, 31), revenue=450000, net_profit=90000, opm_pct=24.0,
-                          borrowings=15000, equity_capital=365, reserves=80000),
+                          eps=24.5, borrowings=15000, equity_capital=365, reserves=80000),
         AnnualFinancials(date(2024, 3, 31), revenue=500000, net_profit=100000, opm_pct=25.0,
-                          borrowings=12000, equity_capital=365, reserves=90000),
+                          eps=27.2, borrowings=12000, equity_capital=365, reserves=90000),
     ]
 
 
 def _deteriorating_history():
+    # eps falls with net_profit (100000 -> 85000) and on a diluted share count -> 27.2 -> 21.3
     return [
         AnnualFinancials(date(2023, 3, 31), revenue=500000, net_profit=100000, opm_pct=25.0,
-                          borrowings=12000, equity_capital=365, reserves=90000),
+                          eps=27.2, borrowings=12000, equity_capital=365, reserves=90000),
         AnnualFinancials(date(2024, 3, 31), revenue=480000, net_profit=85000, opm_pct=22.0,
-                          borrowings=20000, equity_capital=400, reserves=88000),
+                          eps=21.3, borrowings=20000, equity_capital=400, reserves=88000),
     ]
 
 
@@ -65,22 +67,22 @@ def test_compute_quality_trend_score_requires_at_least_two_years():
 
 
 def _partial_history(improving: bool):
-    """A realistic partial Screener.in scrape: net_profit, opm_pct and borrowings all
-    failed to parse, leaving fewer measurable sub-checks than INVESTMENT_QUALITY_MIN_SCORE
+    """A realistic partial Screener.in scrape: net_profit, opm_pct, eps and borrowings
+    all failed to parse, leaving fewer measurable sub-checks than INVESTMENT_QUALITY_MIN_SCORE
     (3). What IS present either improves (improving=True) or deteriorates
     (improving=False)."""
     if improving:
         return [
             AnnualFinancials(date(2023, 3, 31), revenue=450000, net_profit=None, opm_pct=None,
-                             borrowings=None, equity_capital=365, reserves=80000),
+                             eps=None, borrowings=None, equity_capital=365, reserves=80000),
             AnnualFinancials(date(2024, 3, 31), revenue=500000, net_profit=None, opm_pct=None,
-                             borrowings=None, equity_capital=365, reserves=90000),
+                             eps=None, borrowings=None, equity_capital=365, reserves=90000),
         ]
     return [
         AnnualFinancials(date(2023, 3, 31), revenue=500000, net_profit=None, opm_pct=None,
-                         borrowings=None, equity_capital=365, reserves=90000),
+                         eps=None, borrowings=None, equity_capital=365, reserves=90000),
         AnnualFinancials(date(2024, 3, 31), revenue=480000, net_profit=None, opm_pct=None,
-                         borrowings=None, equity_capital=400, reserves=88000),
+                         eps=None, borrowings=None, equity_capital=400, reserves=88000),
     ]
 
 
@@ -120,6 +122,112 @@ def test_quality_gate_still_fails_deteriorating_stock_with_the_same_missing_metr
     result = evaluate_quality_gate(inputs)
 
     assert result.passed is False
+
+
+# --- Finding 6: the two design-spec Stage 1 checks that were never implemented ---
+# (3) debt trend: borrowings flat/down over the archive's multi-year window — distinct
+# from the existing `leverage_improving` ratio check, which only looks at latest-vs-prior.
+# (4) earnings consistency: multi-year EPS trend positive, not wildly volatile.
+
+
+def _year(period_end, *, eps=25.0, borrowings=10000):
+    """Neutral-but-measurable annual row; only eps/borrowings vary per test."""
+    return AnnualFinancials(period_end, revenue=100000, net_profit=10000, opm_pct=20.0,
+                            eps=eps, borrowings=borrowings, equity_capital=365, reserves=50000)
+
+
+def test_debt_trend_passes_when_borrowings_never_increase_across_full_history():
+    history = [
+        _year(date(2022, 3, 31), borrowings=30000),
+        _year(date(2023, 3, 31), borrowings=30000),  # flat is acceptable
+        _year(date(2024, 3, 31), borrowings=25000),
+    ]
+    _, _, reasons = compute_quality_trend_score(history)
+
+    assert "debt_trend_flat_or_down" in reasons
+
+
+def test_debt_trend_fails_on_a_mid_history_spike_the_latest_vs_prior_check_would_miss():
+    # borrowings 20000 -> 40000 -> 30000: the latest year IS lower than the prior one, so
+    # a two-year-only view looks fine. The multi-year window catches the spike.
+    history = [
+        _year(date(2022, 3, 31), borrowings=20000),
+        _year(date(2023, 3, 31), borrowings=40000),
+        _year(date(2024, 3, 31), borrowings=30000),
+    ]
+    _, _, reasons = compute_quality_trend_score(history)
+
+    assert "debt_trend_flat_or_down" not in reasons
+
+
+def test_debt_trend_is_unmeasurable_when_borrowings_are_missing():
+    history = [
+        _year(date(2023, 3, 31), borrowings=None),
+        _year(date(2024, 3, 31), borrowings=None),
+    ]
+    score, available, reasons = compute_quality_trend_score(history)
+
+    assert "debt_trend_flat_or_down" not in reasons
+    assert available == _TOTAL_SUBCHECKS - 2  # debt trend + leverage both unmeasurable
+
+
+def test_earnings_consistency_passes_on_steady_multi_year_eps_growth():
+    history = [
+        _year(date(2022, 3, 31), eps=20.0),
+        _year(date(2023, 3, 31), eps=24.0),
+        _year(date(2024, 3, 31), eps=27.0),
+    ]
+    _, _, reasons = compute_quality_trend_score(history)
+
+    assert "earnings_consistency" in reasons
+
+
+def test_earnings_consistency_fails_when_eps_trend_is_negative():
+    history = [
+        _year(date(2022, 3, 31), eps=30.0),
+        _year(date(2023, 3, 31), eps=28.0),
+        _year(date(2024, 3, 31), eps=25.0),
+    ]
+    _, _, reasons = compute_quality_trend_score(history)
+
+    assert "earnings_consistency" not in reasons
+
+
+def test_earnings_consistency_fails_on_a_violently_volatile_year_despite_positive_trend():
+    # 20 -> 8 (a 60% collapse) -> 30: latest > earliest, so the trend alone says "pass",
+    # but the more-than-halving year means these earnings are not dependable.
+    history = [
+        _year(date(2022, 3, 31), eps=20.0),
+        _year(date(2023, 3, 31), eps=8.0),
+        _year(date(2024, 3, 31), eps=30.0),
+    ]
+    _, _, reasons = compute_quality_trend_score(history)
+
+    assert "earnings_consistency" not in reasons
+
+
+def test_earnings_consistency_tolerates_a_moderate_dip_within_the_volatility_guard():
+    # 20 -> 12 is a 40% dip, under the 50% guard -> still consistent enough
+    history = [
+        _year(date(2022, 3, 31), eps=20.0),
+        _year(date(2023, 3, 31), eps=12.0),
+        _year(date(2024, 3, 31), eps=30.0),
+    ]
+    _, _, reasons = compute_quality_trend_score(history)
+
+    assert "earnings_consistency" in reasons
+
+
+def test_earnings_consistency_is_unmeasurable_with_fewer_than_two_eps_points():
+    history = [
+        _year(date(2023, 3, 31), eps=None),
+        _year(date(2024, 3, 31), eps=27.0),
+    ]
+    score, available, reasons = compute_quality_trend_score(history)
+
+    assert "earnings_consistency" not in reasons
+    assert available == _TOTAL_SUBCHECKS - 1
+    assert f"checks_available:{_TOTAL_SUBCHECKS - 1}/{_TOTAL_SUBCHECKS}" in reasons
 
 
 def test_quality_gate_fails_when_nothing_is_measurable():
@@ -341,13 +449,14 @@ def test_archive_to_stage1_to_stage2_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setattr(fa, "_DB_PATH", str(tmp_path / "e2e.db"))
 
     # Seed two years of improving annual financials + shareholding for one "good" stock.
-    for period_end, rev, np_, opm, borrow, eq, res in [
-        (date(2023, 3, 31), 450000, 90000, 24.0, 15000, 365, 80000),
-        (date(2024, 3, 31), 500000, 100000, 25.0, 12000, 365, 90000),
+    for period_end, rev, np_, opm, eps, borrow, eq, res in [
+        (date(2023, 3, 31), 450000, 90000, 24.0, 24.5, 15000, 365, 80000),
+        (date(2024, 3, 31), 500000, 100000, 25.0, 27.2, 12000, 365, 90000),
     ]:
         fa.store_metric("GOODCO", "revenue", "annual", period_end, rev)
         fa.store_metric("GOODCO", "net_profit", "annual", period_end, np_)
         fa.store_metric("GOODCO", "opm_pct", "annual", period_end, opm)
+        fa.store_metric("GOODCO", "eps", "annual", period_end, eps)
         fa.store_metric("GOODCO", "borrowings", "annual", period_end, borrow)
         fa.store_metric("GOODCO", "equity_capital", "annual", period_end, eq)
         fa.store_metric("GOODCO", "reserves", "annual", period_end, res)
@@ -365,7 +474,7 @@ def test_archive_to_stage1_to_stage2_end_to_end(tmp_path, monkeypatch):
 
     # --- Stage 1: build QualityInputs from the archive, evaluate the gate ---
     annual_rows = {}
-    for metric in ["revenue", "net_profit", "opm_pct", "borrowings", "equity_capital", "reserves"]:
+    for metric in ["revenue", "net_profit", "opm_pct", "eps", "borrowings", "equity_capital", "reserves"]:
         for period_end, value in fa.get_metric_history("GOODCO", metric, "annual", as_of_date=as_of):
             annual_rows.setdefault(period_end, {})[metric] = value
 
@@ -375,6 +484,7 @@ def test_archive_to_stage1_to_stage2_end_to_end(tmp_path, monkeypatch):
             revenue=vals.get("revenue"),
             net_profit=vals.get("net_profit"),
             opm_pct=vals.get("opm_pct"),
+            eps=vals.get("eps"),
             borrowings=vals.get("borrowings"),
             equity_capital=vals.get("equity_capital"),
             reserves=vals.get("reserves"),

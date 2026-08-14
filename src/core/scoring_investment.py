@@ -21,6 +21,7 @@ class AnnualFinancials:
     revenue: Optional[float]
     net_profit: Optional[float]
     opm_pct: Optional[float]
+    eps: Optional[float]
     borrowings: Optional[float]
     equity_capital: Optional[float]
     reserves: Optional[float]
@@ -42,11 +43,15 @@ class QualityGateResult:
 
 
 def compute_quality_trend_score(annual_history: list) -> tuple:
-    """Year-over-year quality trend score (latest year vs prior year): revenue growth,
-    profit growth, margin improvement, leverage improvement (falling borrowings/equity
-    ratio), no share dilution. Deliberately scoped to only the metrics Task 2 actually
-    archives — not a claim of full academic-Piotroski fidelity (that needs cash-flow-
-    statement + current-ratio inputs this archive doesn't collect).
+    """Quality trend score over the archived annual history.
+
+    Five year-over-year sub-checks (latest year vs prior year): revenue growth, profit
+    growth, margin improvement, leverage improvement (falling borrowings/equity ratio),
+    no share dilution. Plus two multi-year sub-checks reading the FULL history: debt
+    trend (borrowings flat/down) and earnings consistency (EPS trend up, not wildly
+    volatile) — design spec Stage 1 checks 3 and 4. Deliberately scoped to only the
+    metrics Task 2 actually archives — not a claim of full academic-Piotroski fidelity
+    (that needs cash-flow-statement + current-ratio inputs this archive doesn't collect).
 
     Returns (score, available, reasons). `available` counts the sub-checks that were
     actually MEASURABLE (both required inputs present), separately from how many passed.
@@ -103,6 +108,43 @@ def compute_quality_trend_score(annual_history: list) -> tuple:
         latest.equity_capital is not None and prior.equity_capital is not None,
         latest.equity_capital is not None and prior.equity_capital is not None
         and latest.equity_capital <= prior.equity_capital * 1.01,
+    )
+
+    # --- multi-year sub-checks: these read the FULL history, not just latest-vs-prior ---
+
+    # Debt trend (design spec Stage 1 check 3): borrowings trending flat/down across the
+    # whole archived window. Distinct from `leverage_improving` above, which is a
+    # borrowings-to-net-worth RATIO compared for one year only. With just 2 years of
+    # history this reduces to a single comparison; the multi-year capability activates by
+    # itself once more years are archived.
+    debt_pairs = [
+        (a.borrowings, b.borrowings)
+        for a, b in zip(annual_history, annual_history[1:])
+        if a.borrowings is not None and b.borrowings is not None
+    ]
+    _record(
+        "debt_trend_flat_or_down",
+        len(debt_pairs) > 0,
+        all(later <= earlier for earlier, later in debt_pairs),
+    )
+
+    # Earnings consistency (design spec Stage 1 check 4): multi-year EPS trend positive
+    # and not wildly volatile. Kept deliberately crude — new, untuned logic; a proper
+    # CAGR-with-volatility-penalty formula would need backtest evidence first.
+    eps_series = [f.eps for f in annual_history if f.eps is not None]
+    eps_measurable = len(eps_series) >= 2
+    eps_trend_up = eps_measurable and eps_series[-1] > eps_series[0]
+    # "not wildly volatile": no year-over-year more-than-halving among the available
+    # points. A non-positive prior year can't express a meaningful % drop, so it's skipped
+    # rather than counted as a violation.
+    eps_not_volatile = all(
+        not (earlier > 0 and later < earlier * 0.5)
+        for earlier, later in zip(eps_series, eps_series[1:])
+    )
+    _record(
+        "earnings_consistency",
+        eps_measurable,
+        eps_trend_up and eps_not_volatile,
     )
 
     total = len(checks)
