@@ -237,3 +237,95 @@ def test_rank_universe_tied_fail_open_zeros_sink_to_bottom_not_inflated():
 
     # the zero group must genuinely be the bottom -- strictly below both real scorers.
     assert zero_confidence < confidences["MID"] < confidences["TOP"]
+
+
+from datetime import date
+
+from src.data import fundamentals_archive as fa
+from src.core.scoring_investment import (
+    AnnualFinancials,
+    QualityInputs,
+    evaluate_quality_gate,
+    compute_technical_timing_raw,
+    compute_ownership_flow_raw,
+    compute_sector_tailwind_raw,
+    rank_universe,
+)
+
+
+def test_archive_to_stage1_to_stage2_end_to_end(tmp_path, monkeypatch):
+    monkeypatch.setattr(fa, "_DB_PATH", str(tmp_path / "e2e.db"))
+
+    # Seed two years of improving annual financials + shareholding for one "good" stock.
+    for period_end, rev, np_, opm, borrow, eq, res in [
+        (date(2023, 3, 31), 450000, 90000, 24.0, 15000, 365, 80000),
+        (date(2024, 3, 31), 500000, 100000, 25.0, 12000, 365, 90000),
+    ]:
+        fa.store_metric("GOODCO", "revenue", "annual", period_end, rev)
+        fa.store_metric("GOODCO", "net_profit", "annual", period_end, np_)
+        fa.store_metric("GOODCO", "opm_pct", "annual", period_end, opm)
+        fa.store_metric("GOODCO", "borrowings", "annual", period_end, borrow)
+        fa.store_metric("GOODCO", "equity_capital", "annual", period_end, eq)
+        fa.store_metric("GOODCO", "reserves", "annual", period_end, res)
+
+    for period_end, promoter, fii, dii in [
+        (date(2023, 9, 30), 54.0, 15.0, 10.0),
+        (date(2023, 12, 31), 54.5, 16.0, 10.0),
+        (date(2024, 3, 31), 55.0, 17.0, 10.0),
+    ]:
+        fa.store_metric("GOODCO", "promoter_pct", "quarterly", period_end, promoter)
+        fa.store_metric("GOODCO", "fii_pct", "quarterly", period_end, fii)
+        fa.store_metric("GOODCO", "dii_pct", "quarterly", period_end, dii)
+
+    as_of = date(2024, 6, 1)  # after all disclosure lags have passed
+
+    # --- Stage 1: build QualityInputs from the archive, evaluate the gate ---
+    annual_rows = {}
+    for metric in ["revenue", "net_profit", "opm_pct", "borrowings", "equity_capital", "reserves"]:
+        for period_end, value in fa.get_metric_history("GOODCO", metric, "annual", as_of_date=as_of):
+            annual_rows.setdefault(period_end, {})[metric] = value
+
+    annual_history = [
+        AnnualFinancials(
+            period_end=pe,
+            revenue=vals.get("revenue"),
+            net_profit=vals.get("net_profit"),
+            opm_pct=vals.get("opm_pct"),
+            borrowings=vals.get("borrowings"),
+            equity_capital=vals.get("equity_capital"),
+            reserves=vals.get("reserves"),
+        )
+        for pe, vals in sorted(annual_rows.items())
+    ]
+
+    gate_result = evaluate_quality_gate(QualityInputs(
+        annual_history=annual_history,
+        current_pe=22.0,
+        sector_pe_avg=25.0,
+        own_pe_history=None,
+    ))
+
+    assert gate_result.passed is True
+
+    # --- Stage 2: only run if Stage 1 passed (mirrors how the real orchestrator will gate) ---
+    promoter_hist = [v for _, v in fa.get_metric_history("GOODCO", "promoter_pct", "quarterly", as_of_date=as_of)]
+    fii_hist = [v for _, v in fa.get_metric_history("GOODCO", "fii_pct", "quarterly", as_of_date=as_of)]
+    dii_hist = [v for _, v in fa.get_metric_history("GOODCO", "dii_pct", "quarterly", as_of_date=as_of)]
+
+    raw_scores = {
+        "GOODCO": {
+            "technical": compute_technical_timing_raw(close=100.0, sma50=99.0, sma200=90.0, rsi=48.0),
+            "ownership": compute_ownership_flow_raw(promoter_hist, fii_hist, dii_hist),
+            "sector": compute_sector_tailwind_raw(sector_return_pct=10.0, nifty_return_pct=5.0),
+        },
+        "PEER": {  # a mediocre comparison stock so rank_universe has something to rank against
+            "technical": 30.0,
+            "ownership": 10.0,
+            "sector": 40.0,
+        },
+    }
+
+    confidences = rank_universe(raw_scores)
+
+    assert confidences["GOODCO"] > confidences["PEER"]
+    assert 0 <= confidences["GOODCO"] <= 100
