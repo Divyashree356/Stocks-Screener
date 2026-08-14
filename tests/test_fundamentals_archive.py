@@ -88,8 +88,14 @@ def test_get_metric_history_respects_as_of_date_disclosure_lag():
     assert after_disclosure == [(date(2024, 6, 30), 12.5)]
 
 
+# Fixtures mirror the real Screener.in DOM: every table lives inside its own section
+# wrapper div (#profit-loss, #balance-sheet, #quarters, #shareholding). This matters
+# because _extract_table_row now fails CLOSED when a named section is absent — a fixture
+# without the wrapper would exercise a fallback path that no longer exists rather than
+# the real scraping path.
 _ANNUAL_TABLE_HTML = """
 <html><body>
+<div id="profit-loss">
 <table>
   <tr><th></th><th>Mar 2023</th><th>Mar 2024</th><th>TTM</th></tr>
   <tr><td class="text">Sales</td><td>450000</td><td>500000</td><td>510000</td></tr>
@@ -97,12 +103,15 @@ _ANNUAL_TABLE_HTML = """
   <tr><td class="text">Net Profit</td><td>90000</td><td>100000</td><td>102000</td></tr>
   <tr><td class="text">EPS in Rs</td><td>24.5</td><td>27.2</td><td>27.9</td></tr>
 </table>
+</div>
+<div id="balance-sheet">
 <table>
   <tr><th></th><th>Mar 2023</th><th>Mar 2024</th></tr>
   <tr><td class="text">Equity Capital</td><td>365</td><td>365</td></tr>
   <tr><td class="text">Reserves</td><td>80000</td><td>90000</td></tr>
   <tr><td class="text">Borrowings</td><td>15000</td><td>12000</td></tr>
 </table>
+</div>
 </body></html>
 """
 
@@ -159,11 +168,37 @@ def test_extract_table_row_scoped_to_section_ignores_other_sections():
     assert values == [450000.0, 500000.0]
 
 
-def test_extract_table_row_without_section_id_keeps_unscoped_fallback_behaviour():
+def test_extract_table_row_fails_closed_when_named_section_is_absent():
+    """Finding 3: section-scoping must fail CLOSED. Previously _scoped_soup fell back to
+    the whole page when the named section was missing, so a renamed/absent Screener.in
+    section id meant quarterly numbers got silently archived as annual ones. A section
+    that was asked for but isn't there = row genuinely unavailable -> None."""
+    from bs4 import BeautifulSoup
+    # only a #quarters section exists; #profit-loss is absent
+    html = """
+    <html><body>
+    <div id="quarters">
+    <table>
+      <tr><th></th><th>Jun 2024</th><th>Sep 2024</th></tr>
+      <tr><td class="text">Sales</td><td>120000</td><td>130000</td></tr>
+    </table>
+    </div>
+    </body></html>
+    """
+    soup = BeautifulSoup(html, "html.parser")
+
+    assert fa._scoped_soup(soup, "profit-loss") is None
+    # must NOT fall back to the quarterly row that IS present elsewhere on the page
+    assert fa._extract_table_row(soup, "Sales", section_id="profit-loss") is None
+
+
+def test_extract_table_row_with_no_section_id_argument_searches_whole_soup():
+    """The section_id-not-given path is semantically different from "section given but
+    missing" and is intentionally preserved: callers that don't scope at all still get a
+    whole-soup search (first match in DOM order — the quarterly row here)."""
     from bs4 import BeautifulSoup
     soup = BeautifulSoup(_MIXED_QUARTERLY_AND_ANNUAL_HTML, "html.parser")
 
-    # No section_id -> existing unscoped behaviour, first match in DOM order (quarterly here).
     periods, values = fa._extract_table_row(soup, "Sales")
 
     assert periods == ["Jun 2024", "Sep 2024"]
@@ -194,11 +229,13 @@ def test_scrape_annual_financials_returns_all_metrics_excluding_ttm():
 
 _QUARTERLY_TABLE_HTML = """
 <html><body>
+<div id="quarters">
 <table>
   <tr><th></th><th>Jun 2023</th><th>Sep 2023</th><th>Dec 2023</th><th>Mar 2024</th></tr>
   <tr><td class="text">Sales</td><td>110000</td><td>115000</td><td>120000</td><td>125000</td></tr>
   <tr><td class="text">EPS in Rs</td><td>6.1</td><td>6.4</td><td>6.7</td><td>6.9</td></tr>
 </table>
+</div>
 </body></html>
 """
 
@@ -219,6 +256,7 @@ def test_scrape_quarterly_eps_returns_one_row_per_quarter():
 
 _SHAREHOLDING_TABLE_HTML = """
 <html><body>
+<div id="shareholding">
 <table>
   <tr><th></th><th>Sep 2023</th><th>Dec 2023</th><th>Mar 2024</th></tr>
   <tr><td class="text">Promoters</td><td>55.20</td><td>55.20</td><td>54.80</td></tr>
@@ -226,6 +264,7 @@ _SHAREHOLDING_TABLE_HTML = """
   <tr><td class="text">DIIs</td><td>12.30</td><td>12.10</td><td>12.40</td></tr>
   <tr><td class="text">Public</td><td>14.40</td><td>14.20</td><td>13.80</td></tr>
 </table>
+</div>
 </body></html>
 """
 
@@ -289,8 +328,17 @@ def test_backfill_symbol_stores_rows_from_all_scrapers(monkeypatch):
     stored = fa.backfill_symbol("TCS")
 
     assert stored > 0
+    # Now that every fixture carries its real section wrapper div (Finding 3), this
+    # genuinely proves "one unscoped full-page soup is safe because each scraper
+    # self-scopes" — the annual scrape must return the #profit-loss numbers, never the
+    # identically-labelled #quarters "Sales" row.
     revenue_rows = fa.get_metric_history("TCS", "revenue", "annual")
-    assert len(revenue_rows) == 2
+    assert revenue_rows == [(date(2023, 3, 31), 450000.0), (date(2024, 3, 31), 500000.0)]
+    # annual EPS from #profit-loss, quarterly EPS from #quarters — separate period_types
+    assert fa.get_metric_history("TCS", "eps", "annual") == [
+        (date(2023, 3, 31), 24.5), (date(2024, 3, 31), 27.2)
+    ]
+    assert len(fa.get_metric_history("TCS", "eps", "quarterly")) == 4
     promoter_rows = fa.get_metric_history("TCS", "promoter_pct", "quarterly")
     assert len(promoter_rows) == 3
 

@@ -148,11 +148,16 @@ def _num(text: str) -> Optional[float]:
 
 
 def _scoped_soup(soup, section_id: str):
-    """Return the soup scoped to a Screener.in page section, if that section exists.
-    Falls back to the full soup when the section id isn't found — fail-open, and keeps
-    this testable without needing section wrapper divs in every fixture."""
-    section = soup.find(id=section_id)
-    return section if section is not None else soup
+    """Return the soup scoped to a Screener.in page section, or None when that section
+    isn't present.
+
+    Deliberately fails CLOSED. Falling back to the whole page would mean that if a
+    Screener.in section id ever changes or goes missing, the caller silently harvests
+    rows from the WRONG table (the quarterly-results table reuses the exact same row
+    labels as the annual P&L one) and archives them under the wrong period_type. Same
+    philosophy as _scrape_shareholding's docstring: a best-effort, wrong signal is worse
+    than an honestly-absent one."""
+    return soup.find(id=section_id)
 
 
 def _extract_table_row(
@@ -168,9 +173,17 @@ def _extract_table_row(
     "Balance Sheet" tables on the same page with identical row labels (e.g. "Sales").
     When section_id is given, the search is scoped to that DOM section so callers
     sharing one full-page soup across scrapers don't cross-contaminate periods from
-    the wrong table. Left as None (default), behaviour is unchanged — whole-soup search.
+    the wrong table — and if that section is absent, this returns None (the row is
+    genuinely unavailable) rather than searching elsewhere and returning the wrong
+    table's numbers. Left as None (the parameter-not-given path, semantically distinct
+    from "section given but missing"), behaviour is a whole-soup search.
     """
-    search_root = soup if section_id is None else _scoped_soup(soup, section_id)
+    if section_id is None:
+        search_root = soup
+    else:
+        search_root = _scoped_soup(soup, section_id)
+        if search_root is None:
+            return None
     for td in search_root.find_all("td", class_="text"):
         if row_label in td.get_text(strip=True):
             row = td.find_parent("tr")
