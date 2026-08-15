@@ -289,9 +289,14 @@ def rank_universe(raw_scores: dict) -> dict:
     when most stocks scored 95%+ on momentum).
 
     raw_scores: {symbol: {"technical": float, "ownership": float, "sector": float}}
-    Returns: {symbol: int} 0-100 confidence.
+    Returns: {symbol: int} 0-100 confidence. Below `cfg.INVESTMENT_MIN_UNIVERSE_SIZE`
+    eligible candidates, percentile rank is unreliable (the best of 1-3 survivors would
+    always score ~100 regardless of absolute quality), so no signal is emitted at all.
     """
     if not raw_scores:
+        return {}
+
+    if len(raw_scores) < cfg.INVESTMENT_MIN_UNIVERSE_SIZE:
         return {}
 
     symbols = list(raw_scores.keys())

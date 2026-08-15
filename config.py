@@ -176,6 +176,10 @@ if INVESTMENT_TECHNICAL_WEIGHT + INVESTMENT_OWNERSHIP_WEIGHT + INVESTMENT_SECTOR
 
 MIN_CONFIDENCE_INVESTMENT = int(os.getenv("MIN_CONFIDENCE_INVESTMENT", "65"))
 
+# Stage 2 percentile ranking is only meaningful with enough candidates -- below this,
+# even the best of a tiny eligible universe would score ~100 on relative rank alone.
+INVESTMENT_MIN_UNIVERSE_SIZE = int(os.getenv("INVESTMENT_MIN_UNIVERSE_SIZE", "5"))
+
 # Market Regime Settings
 REGIME_SIDEWAYS_ADJUSTMENT = int(os.getenv("REGIME_SIDEWAYS_ADJUSTMENT", "10"))
 REGIME_BEAR_ADJUSTMENT = int(os.getenv("REGIME_BEAR_ADJUSTMENT", "25"))  # Effectively filters bear market signals

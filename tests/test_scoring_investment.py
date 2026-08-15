@@ -363,11 +363,16 @@ def test_rank_universe_converts_raw_scores_to_percentile_and_weights():
         "AAA": {"technical": 90.0, "ownership": 10.0, "sector": 50.0},
         "BBB": {"technical": 50.0, "ownership": 50.0, "sector": 50.0},
         "CCC": {"technical": 10.0, "ownership": 90.0, "sector": 50.0},
+        # padding so the universe clears INVESTMENT_MIN_UNIVERSE_SIZE (Finding 5) --
+        # not otherwise exercised by this test's assertions.
+        "DDD": {"technical": 60.0, "ownership": 40.0, "sector": 50.0},
+        "EEE": {"technical": 40.0, "ownership": 60.0, "sector": 50.0},
     }
+    assert len(raw_scores) >= cfg.INVESTMENT_MIN_UNIVERSE_SIZE
 
     confidences = rank_universe(raw_scores)
 
-    assert set(confidences.keys()) == {"AAA", "BBB", "CCC"}
+    assert set(confidences.keys()) == set(raw_scores.keys())
     assert all(0 <= v <= 100 for v in confidences.values())
     # BBB is exactly the median on every factor -> lands in the middle
     assert confidences["BBB"] < max(confidences["AAA"], confidences["CCC"]) or confidences["BBB"] == confidences["AAA"] == confidences["CCC"]
@@ -429,6 +434,22 @@ def test_rank_universe_tied_fail_open_zeros_sink_to_bottom_not_inflated():
 
     # the zero group must genuinely be the bottom -- strictly below both real scorers.
     assert zero_confidence < confidences["MID"] < confidences["TOP"]
+
+
+def test_rank_universe_below_min_universe_size_returns_empty_dict():
+    # Finding 5: percentile-only ranking lets the best of a tiny eligible universe
+    # score ~100 regardless of how bad its absolute raw scores are. Below
+    # cfg.INVESTMENT_MIN_UNIVERSE_SIZE (default 5), rank_universe should refuse to
+    # rank at all rather than emit an unreliable signal.
+    assert cfg.INVESTMENT_MIN_UNIVERSE_SIZE == 5  # documents the default this test relies on
+    raw_scores = {
+        "AAA": {"technical": 90.0, "ownership": 90.0, "sector": 90.0},
+        "BBB": {"technical": 50.0, "ownership": 50.0, "sector": 50.0},
+        "CCC": {"technical": 10.0, "ownership": 10.0, "sector": 10.0},
+    }
+
+    assert len(raw_scores) < cfg.INVESTMENT_MIN_UNIVERSE_SIZE
+    assert rank_universe(raw_scores) == {}
 
 
 from datetime import date
@@ -508,7 +529,13 @@ def test_archive_to_stage1_to_stage2_end_to_end(tmp_path, monkeypatch):
             "ownership": 10.0,
             "sector": 40.0,
         },
+        # padding so the universe clears INVESTMENT_MIN_UNIVERSE_SIZE (Finding 5) --
+        # this end-to-end test is about the archive->scorer pivot, not universe sizing.
+        "PEER2": {"technical": 20.0, "ownership": 15.0, "sector": 35.0},
+        "PEER3": {"technical": 25.0, "ownership": 20.0, "sector": 30.0},
+        "PEER4": {"technical": 15.0, "ownership": 25.0, "sector": 45.0},
     }
+    assert len(raw_scores) >= cfg.INVESTMENT_MIN_UNIVERSE_SIZE
 
     confidences = rank_universe(raw_scores)
 
