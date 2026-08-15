@@ -161,7 +161,12 @@ LONG_MIN_CONFIDENCE_LARGE_CAP = int(os.getenv("LONG_MIN_CONFIDENCE_LARGE_CAP", "
 INVESTMENT_DISCLOSURE_LAG_DAYS = int(os.getenv("INVESTMENT_DISCLOSURE_LAG_DAYS", "45"))
 
 # Stage 1 quality gate
-INVESTMENT_QUALITY_MIN_SCORE = int(os.getenv("INVESTMENT_QUALITY_MIN_SCORE", "3"))  # out of 5 (see scoring_investment.py)
+INVESTMENT_QUALITY_MIN_SCORE = int(os.getenv("INVESTMENT_QUALITY_MIN_SCORE", "3"))
+# out of 7 (was 5 pre-Finding-6; two multi-year checks -- debt trend + earnings
+# consistency -- were added but this threshold was deliberately left unchanged.
+# 3-of-7 (43%) vs the original 3-of-5 (60%) is untuned -- Phase 1 is not yet wired to
+# live scoring, so there's no data to calibrate against yet. Revalidate with a
+# backtest before Phase 2 wires this gate live. See scoring_investment.py.
 INVESTMENT_SECTOR_PE_TOLERANCE_PCT = float(os.getenv("INVESTMENT_SECTOR_PE_TOLERANCE_PCT", "20.0"))  # PE within +20% of sector avg = acceptable
 INVESTMENT_OWN_PE_BAND_MIN_DAYS = int(os.getenv("INVESTMENT_OWN_PE_BAND_MIN_DAYS", "126"))  # ~6mo trading days before own-PE-band check activates (fail-open below this)
 INVESTMENT_OWN_PE_BAND_MAX_PERCENTILE = float(os.getenv("INVESTMENT_OWN_PE_BAND_MAX_PERCENTILE", "70.0"))  # current PE must be <= this percentile of its own trailing history

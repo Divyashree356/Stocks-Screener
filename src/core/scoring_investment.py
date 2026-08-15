@@ -60,8 +60,12 @@ def compute_quality_trend_score(annual_history: list) -> tuple:
     a partial scrape could silently disqualify an excellent business. The caller
     (evaluate_quality_gate) gates on min(MIN_SCORE, available) instead — see there.
 
-    The total sub-check count is derived from the checks actually registered below, so
-    adding a sub-check needs no threshold recalibration anywhere.
+    The total sub-check count (`total`, used only for `available`'s denominator context)
+    is derived from the checks actually registered below. cfg.INVESTMENT_QUALITY_MIN_SCORE
+    does NOT auto-scale with it, though — it's an external, hand-set absolute pass count.
+    Adding a sub-check changes what fraction of the gate that count represents (Finding 6
+    raised the check count 5→7 without touching MIN_SCORE, an untuned change — see
+    config.py's comment on INVESTMENT_QUALITY_MIN_SCORE).
     """
     if len(annual_history) < 2:
         return 0, 0, ["insufficient_history"]

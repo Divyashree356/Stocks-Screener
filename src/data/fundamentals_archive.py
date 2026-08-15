@@ -365,6 +365,14 @@ def backfill_symbol(symbol: str) -> int:
     if dividend_row is not None:
         all_rows.append(dividend_row)
 
+    if not all_rows:
+        # Page fetched but every scraper came back empty -- almost always a changed
+        # Screener.in DOM (section ids renamed, layout change), not "this stock has no
+        # data". Don't stamp meta / count as processed: a silently broken scraper must
+        # keep retrying daily, not report false success and go quiet for good.
+        logger.warning(f"backfill_symbol {clean}: page fetched but 0 rows scraped, not marking backfilled")
+        return 0
+
     for row in all_rows:
         # 'snapshot' rows (e.g. dividend payout %) are scraped live off the page — their
         # period_end IS the scrape date and the value was publicly visible that same day,

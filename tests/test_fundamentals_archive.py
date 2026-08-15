@@ -409,6 +409,23 @@ def test_backfill_symbol_returns_zero_when_page_fetch_fails(monkeypatch):
     assert fa.backfill_symbol("UNKNOWNSYM") == 0
 
 
+def test_backfill_symbol_does_not_mark_backfilled_when_page_parses_but_zero_rows_scraped(monkeypatch):
+    # Finding 8: a page that fetches fine but yields 0 rows from every scraper (e.g.
+    # Screener.in renamed a section id) must NOT stamp fundamentals_archive_meta or be
+    # counted as processed -- it needs to keep retrying daily, not silently go quiet.
+    from bs4 import BeautifulSoup
+    empty_soup = BeautifulSoup("<html><body>no matching sections here</body></html>", "html.parser")
+    monkeypatch.setattr(fa, "_fetch_screener_page", lambda symbol: empty_soup)
+
+    assert fa.backfill_symbol("BROKENSCRAPE") == 0
+
+    with fa._get_conn() as conn:
+        meta = conn.execute(
+            "SELECT last_backfill_date FROM fundamentals_archive_meta WHERE symbol='BROKENSCRAPE'"
+        ).fetchone()
+    assert meta is None
+
+
 class _FakeIndexFetcher:
     def __init__(self, caps: dict):
         self._caps = caps
