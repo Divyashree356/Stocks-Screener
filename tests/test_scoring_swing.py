@@ -623,15 +623,18 @@ class TestSwingModeThreshold:
         assert s._determine_signal_type(82, make_stock(), tier="medium", delivery_available=True) == "HOLD"
         assert s._determine_signal_type(83, make_stock(), tier="medium", delivery_available=True) == "WATCH"
 
-    def test_swing_delivery_normalization_applies(self):
-        # delivery_available=False → threshold scaled down for swing, same as btst
-        # bull: threshold=80, no-delivery → ~72 (credit=1.0, max_achievable=90, scaled=72, delta=8)
-        # score=75: HOLD with delivery (75 < 80), BUY without (75 > 72)
+    def test_swing_no_delivery_keeps_bar(self):
+        """P3-3: swing bar is NOT lowered when delivery is missing (sim never lowered it;
+        the old 80→72 drop was untested). Score 75 = HOLD either way in bull."""
         s = self._screener("bull", mode="swing")
-        result_with    = s._determine_signal_type(75, make_stock(), tier="medium", delivery_available=True)
-        result_without = s._determine_signal_type(75, make_stock(), tier="medium", delivery_available=False)
-        assert result_with == "HOLD"
-        assert result_without == "BUY"
+        assert s._determine_signal_type(75, make_stock(), tier="medium", delivery_available=True) == "HOLD"
+        assert s._determine_signal_type(75, make_stock(), tier="medium", delivery_available=False) == "HOLD"
+
+    @pytest.mark.parametrize("regime", ["bull", "sideways", "bear"])
+    def test_swing_threshold_same_with_or_without_delivery(self, regime):
+        s = self._screener(regime, mode="swing")
+        assert (s._compute_effective_threshold(regime, "medium", "swing", delivery_available=False)
+                == s._compute_effective_threshold(regime, "medium", "swing", delivery_available=True))
 
     def test_btst_delivery_normalization_still_applies(self):
         # BTST bull + no delivery → threshold scaled DOWN (so 65 may become BUY even with lower raw score)
@@ -766,6 +769,36 @@ class TestPullbackGuard:
     def test_fails_insufficient_history(self):
         from src.core.scoring_swing import pullback_uptrend_guard
         ok, reason = pullback_uptrend_guard(make_df([100.0] * 50), 100.0, rs_value=1.0)
+        assert ok is False and "220" in reason
+
+    # --- P0-6: NaN must not slip through (NaN compares are always False) ---
+
+    def test_gentle_downtrend_with_one_nan_rejected(self):
+        """Bug: one NaN close → SMA50/200 NaN → every reject check False → 'intact'."""
+        from src.core.scoring_swing import pullback_uptrend_guard
+        df = make_df(list(np.linspace(200.0, 180.0, 230)))
+        df.iloc[-5, df.columns.get_loc("Close")] = np.nan
+        ok, reason = pullback_uptrend_guard(df, 180.0, rs_value=1.0)
+        assert ok is False
+
+    def test_uptrend_with_one_nan_still_passes(self):
+        """One stray NaN row must not cost a real trade — skip the row, don't reject."""
+        from src.core.scoring_swing import pullback_uptrend_guard
+        df = self._rising()
+        df.iloc[-5, df.columns.get_loc("Close")] = np.nan
+        ok, reason = pullback_uptrend_guard(df, float(df["Close"].iloc[-1]), rs_value=1.0)
+        assert ok is True, reason
+
+    def test_nan_price_rejected(self):
+        from src.core.scoring_swing import pullback_uptrend_guard
+        ok, reason = pullback_uptrend_guard(self._rising(), float("nan"), rs_value=1.0)
+        assert ok is False
+
+    def test_too_few_valid_bars_after_nan_rejected(self):
+        from src.core.scoring_swing import pullback_uptrend_guard
+        df = self._rising()
+        df.iloc[-30:, df.columns.get_loc("Close")] = np.nan   # 200 valid < 221 needed
+        ok, reason = pullback_uptrend_guard(df, 190.0, rs_value=1.0)
         assert ok is False and "220" in reason
 
     def test_fails_price_below_sma50(self):

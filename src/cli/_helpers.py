@@ -20,7 +20,7 @@ def check_setup() -> bool:
     return True
 
 
-def _print_regime_header(regime: dict, min_confidence: int, upcoming_events: list = None):
+def _print_regime_header(regime: dict, min_confidence: int, upcoming_events: list = None, bull_bar: Optional[str] = None):
     """Print market regime context header before signals table."""
     regime_name = regime.get("regime", "unknown").upper()
     nifty_price = regime.get("nifty_price", 0)
@@ -39,6 +39,9 @@ def _print_regime_header(regime: dict, min_confidence: int, upcoming_events: lis
             f"  RS gate active (>+2%→BUY, >0%→WATCH)"
             f" | base confidence: {buy_conf} (BUY) · {watch_conf} (WATCH)"
         )
+    elif bull_bar is not None:
+        # Caller passes the screener's real BUY bar (per mode) — not min_confidence + adj
+        threshold_part = f"  BUY bar: {bull_bar}"
     else:
         adj_str = f" (+{adjustment} {regime_name.lower()})" if adjustment != 0 else ""
         threshold_part = f"  threshold: {effective_threshold}{adj_str}"

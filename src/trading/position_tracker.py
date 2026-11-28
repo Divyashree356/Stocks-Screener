@@ -449,6 +449,8 @@ class PositionTracker:
         SL detection: exit_reason contains 'stop'/'sl' OR exit_price within
         stop_tolerance of hard_stop_price (handles free-text reason entries).
         """
+        if cooldown_days <= 0:  # P3-4: rule off
+            return set()
         cutoff = date.today() - timedelta(days=cooldown_days)
         stopped = set()
         for p in self.get_closed_positions():

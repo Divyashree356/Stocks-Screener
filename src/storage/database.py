@@ -161,13 +161,7 @@ class DatabaseManager:
             )
         """)
 
-        # ── Market breadth history (pct of Nifty50 above SMA20 per day) ──
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS breadth_history (
-                date TEXT PRIMARY KEY,
-                pct_above_sma20 REAL NOT NULL
-            )
-        """)
+        # breadth_history removed (P4-5): sim computes breadth in memory since P1-5.
 
         # ── FII/DII daily activity (accumulated going forward — no free historical API) ──
         cursor.execute("""
@@ -214,3 +208,26 @@ class DatabaseManager:
         conn.row_factory = sqlite3.Row
         return conn
 
+
+_CACHE_MAX_AGE_S = 400 * 86400   # > the 1y stale fallback some caches rely on (index constituents)
+_STOCK_META_MAX_AGE_DAYS = 30    # stock_meta is a daily cache; older rows are never read
+
+
+def run_housekeeping(vacuum: bool = False) -> dict:
+    """P4-5: drop dead tables, prune old cache rows, optionally VACUUM (slow on a big DB)."""
+    import time as _time
+    conn = get_db()
+    out = {}
+    try:
+        with conn:
+            conn.execute("DROP TABLE IF EXISTS breadth_history")
+            out["cache_deleted"] = conn.execute(
+                "DELETE FROM cache WHERE cached_at < ?", (_time.time() - _CACHE_MAX_AGE_S,)).rowcount
+            out["stock_meta_deleted"] = conn.execute(
+                "DELETE FROM stock_meta WHERE cache_date < date('now', ?)",
+                (f"-{_STOCK_META_MAX_AGE_DAYS} days",)).rowcount
+        if vacuum:
+            conn.execute("VACUUM")
+    finally:
+        conn.close()
+    return out

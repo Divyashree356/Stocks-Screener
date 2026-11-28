@@ -20,6 +20,135 @@ from ._group import cli, console, accuracy_tracker
 from ._helpers import _print_regime_header, _display_signals_table, _display_capital_summary, _display_add_more_table, _print_market_context, _print_global_cues, _print_gift_nifty
 
 
+def _scan_fetch_kinds(mode: str) -> list:
+    """Per-symbol fetches the bulk scan runs in parallel.
+
+    Delivery is always fetched: it reads the bhavcopy DB (last completed trading day)
+    first, so it is valid after market close too. It used to run only while the market
+    was open — a leftover from the live-NSE-API era — which left evening/weekend scans
+    scoring every stock with delivery=None.
+    """
+    kinds = ["stock", "earnings", "delivery"]
+    if mode in ("long", "auto"):
+        kinds.append("fundamentals")
+    return kinds
+
+
+def _delivery_warning(missing: list, total: int) -> Optional[str]:
+    """Warning line for symbols scored without delivery data (None when nothing missing)."""
+    if not missing:
+        return None
+    names = ", ".join(s.replace(".NS", "") for s in list(missing)[:5])
+    extra = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+    return f"ℹ Delivery data unavailable ({len(missing)}/{total}): {names}{extra}"
+
+
+
+def _expected_last_bar(now_ist):
+    """Thin wrapper — rule lives in market_hours.expected_last_bar (shared with screener)."""
+    from src.market.market_hours import expected_last_bar
+    return expected_last_bar(now_ist)
+
+
+def _delivery_lag_line(lag_date) -> Optional[str]:
+    """Info line when evening scan had to use the previous day's delivery (review fix #3)."""
+    if lag_date is None:
+        return None
+    return (f"ℹ Delivery % from {lag_date.isoformat()} — today's NSE file isn't out yet "
+            "(usually ~6–7pm IST). Re-scan later to match the tested setup.")
+
+
+def _sizing_stop_pct(entry, stop, atr) -> Optional[float]:
+    """Risk % used for position sizing (review fix #4). None = don't size.
+
+    Dual-bar sets entry to the live price but keeps the tested stop, so the live price can sit
+    right on (or under) the stop. Risk distance is never smaller than 1×ATR → a near-stop live
+    price gives a SMALLER position, not the max. At/below stop → no size (setup broken today).
+    """
+    if not entry or not stop or entry <= 0:
+        return 1.5  # old default when levels are missing
+    if entry <= stop:
+        return None
+    risk = max(entry - stop, float(atr) if atr and atr > 0 else 0.0)
+    return max(risk / entry * 100, 0.5)
+
+
+def _scan_health_lines(skipped: list, total: int, last_bar, expected, regime: dict) -> list:
+    """Warnings the scan always prints (P4-4e/f). Empty list = all healthy."""
+    lines = []
+    if skipped:
+        names = ", ".join(s.replace(".NS", "") for s in list(skipped)[:5])
+        extra = f" (+{len(skipped) - 5} more)" if len(skipped) > 5 else ""
+        lines.append(f"⚠ No price history for {len(skipped)}/{total} stocks — not scored: {names}{extra}")
+    if last_bar is not None and expected is not None and last_bar < expected:
+        lines.append(
+            f"⚠ Price data looks stale — newest bar {last_bar.isoformat()}, expected {expected.isoformat()}. "
+            "Re-run with --fresh."
+        )
+    if (regime or {}).get("is_stale"):
+        secs = regime.get("stale_seconds", -1)
+        age = f"{secs // 60} min old" if secs and secs > 0 else "from disk cache"
+        lines.append(f"⚠ Market regime is a cached fallback (Nifty fetch failed) — {age}")
+    return lines
+
+def _forming_lines(signals: list, top_n: int = 10) -> list:
+    """FORMING list (P0-5): passes BUY only on today's live, unfinished bar.
+
+    Shown, never hidden — but not a tested BUY. Confirm with an evening scan.
+    """
+    forming = sorted(
+        (s for s in signals if getattr(s, "forming", False)),
+        key=lambda s: s.forming_confidence or 0, reverse=True,
+    )[:top_n]
+    if not forming:
+        return []
+    lines = [f"FORMING ({len(forming)}) — passes BUY on today's live bar only. Confirm after 3:30pm:"]
+    for s in forming:
+        sym = s.symbol.replace(".NS", "").replace(".BO", "")
+        fin = f"finished bar {s.confidence}" if s.scored_bar_date else "no finished-bar setup"
+        lines.append(f"  {sym:<12} live {s.forming_confidence} · {fin} · ₹{s.current_price:.2f}")
+    return lines
+
+
+def _live_warning_lines(signals: list) -> list:
+    """⚠ lines from today's live bar for shown BUYs (P0-5). Info only, never blocks."""
+    out = []
+    for s in signals:
+        sym = s.symbol.replace(".NS", "").replace(".BO", "")
+        for r in s.reasoning:
+            if r.startswith("⚠"):
+                out.append(f"  {sym:<12} {r}")
+    return out
+
+
+def _blocker_label(sig) -> str:
+    """Why this stock is not a BUY/WATCH — the gate that forced HOLD."""
+    if sig.signal_type in ("BUY", "WATCH"):
+        return "—"
+    joined = " ".join(sig.reasoning or []).lower()
+    if "adx" in joined and "floor" in joined:
+        return "ADX<floor"
+    if "pullback guard" in joined:
+        return "pullback-guard"
+    if "trend too weak" in joined or "uptrend" in joined or "knife" in joined:
+        return "knife-guard"
+    if "sector weak" in joined or "skip until sector" in joined:
+        return "sector-weak"
+    # Must match the actual force-HOLD gate message (screener.py "Distribution
+    # signal at resistance: ..."), not breadth.py's unrelated "broad distribution"
+    # phrase — that collision used to mislabel almost every low-confidence stock.
+    if "distribution signal at resistance" in joined:
+        return "distribution"
+    if "vix" in joined:
+        return "VIX"
+    if "earnings" in joined:
+        return "earnings"
+    if "breadth" in joined:
+        return "breadth-weak"
+    # No gate phrase → fell through on confidence/RS thresholds
+    return "low conf/RS"
+
+
 @cli.command()
 @click.option('--symbols', '-s', help='Comma-separated stock symbols')
 @click.option('--index', '-i', default=None, help='Single index (e.g. nifty50). If not provided, uses profile default_indices.')
@@ -53,6 +182,13 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     except Exception:
         pass
 
+    # P4-5: cheap cache pruning each scan (no VACUUM — that's a manual one-off)
+    try:
+        from src.storage.database import run_housekeeping
+        run_housekeeping(vacuum=False)
+    except Exception:
+        pass
+
     # Get effective capital from flag or profile
     effective_capital = get_effective_capital(capital)
 
@@ -72,7 +208,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
 
     # holding_days default — mode-aware so requested_days aligns with the mode's tiers
     if holding_days is None:
-        _mode_defaults = {"btst": 5, "swing": 10, "long": 25, "auto": 30}
+        _mode_defaults = {"btst": 5, "swing": config.SWING_HOLD_DAYS, "long": 25, "auto": 30}
         holding_days = _mode_defaults.get(mode, config.DEFAULT_HOLDING_PERIOD)
     holding_days = max(1, min(holding_days, 30))
 
@@ -219,8 +355,35 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     events_calendar = EventsCalendar()
     upcoming_events = events_calendar.get_upcoming_events(config.EVENTS_LOOKAHEAD_DAYS)
 
+    # Real BUY bar comes from the screener's own threshold logic — the regime dict's
+    # confidence_adjustment is display-only and never used for gating (it showed
+    # "75 (-5 bull)" while swing actually needs 80 in bull).
+    from src.core.scoring import holding_tier
+
+    def _buy_bar(sig) -> int:
+        """Confidence this signal needed for BUY (mirrors _determine_signal_type)."""
+        rname = regime.get("regime", "unknown")
+        if rname in ("sideways", "bear", "unknown"):
+            bar = config.RS_BUY_CONFIDENCE_BEAR if rname in ("bear", "unknown") else config.RS_BUY_CONFIDENCE_SIDEWAYS
+        else:
+            eff_mode = screener._effective_mode(sig.holding_period_days) if mode == "auto" else mode
+            bar = screener._compute_effective_threshold(
+                rname, holding_tier(sig.holding_period_days), eff_mode,
+                delivery_available=sig.delivery_available,
+            )
+        return max(bar, min_confidence) if user_set_confidence else bar
+
+    def _bull_bar(m: str) -> int:
+        bar = screener._compute_effective_threshold("bull", "long", m)
+        return max(bar, min_confidence) if user_set_confidence else bar
+
+    if mode == "auto":
+        bull_bar_label = " · ".join(f"{m} {_bull_bar(m)}" for m in ("btst", "swing", "long"))
+    else:
+        bull_bar_label = str(_bull_bar(mode))
+
     # Display market regime header with events
-    _print_regime_header(regime, min_confidence, upcoming_events)
+    _print_regime_header(regime, min_confidence, upcoming_events, bull_bar=bull_bar_label)
     if fresh:
         console.print("[dim]--fresh: caches bypassed. Note: yfinance quotes are ~15min delayed — not real-time tick.[/dim]\n")
 
@@ -372,14 +535,13 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     meta_delivery: dict = {}
     meta_fundamentals: dict = {sym: None for sym in ns_symbols}
 
-    from src.market.market_hours import is_market_open_simple
-    _market_open = is_market_open_simple()
-
-    task_fns = [_fetch_stock, _fetch_earnings]
-    if _market_open:
-        task_fns.append(_fetch_delivery)
-    if mode in ("long", "auto"):
-        task_fns.append(_fetch_fundamentals)
+    _fetchers = {
+        "stock": _fetch_stock,
+        "earnings": _fetch_earnings,
+        "delivery": _fetch_delivery,
+        "fundamentals": _fetch_fundamentals,
+    }
+    task_fns = [_fetchers[k] for k in _scan_fetch_kinds(mode)]
 
     failed_fetches = {}  # Track failures for debug
     with ThreadPoolExecutor(max_workers=20) as executor:
@@ -427,6 +589,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     # 4. Score each symbol sequentially (CPU-bound, no IO)
     signals = []
     skipped_no_history = 0
+    skipped_hist_syms: list = []
     skipped_no_meta = 0
     skipped_no_stock = 0
     for orig_sym, ns_sym in ns_map.items():
@@ -435,6 +598,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         if not meta or history is None or history.empty:
             if history is None or history.empty:
                 skipped_no_history += 1
+                skipped_hist_syms.append(ns_sym)
             else:
                 skipped_no_meta += 1
             continue
@@ -467,6 +631,20 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
             f"[yellow]⚠ {skipped_no_stock} stock(s) skipped — no live price and no usable history "
             f"(yfinance likely throttled). Re-run shortly for full coverage.[/yellow]"
         )
+
+    # P4-4e/f: always warn on skipped stocks, stale prices, stale regime
+    try:
+        from src.market.market_hours import get_current_ist_time
+        _last_bars = [h.index[-1] for h in bulk_history.values() if h is not None and not h.empty]
+        _last_bar = max(pd.Timestamp(t).date() for t in _last_bars) if _last_bars else None
+        for _line in _scan_health_lines(skipped_hist_syms, len(ns_map), _last_bar,
+                                        _expected_last_bar(get_current_ist_time()), regime):
+            console.print(f"[yellow]{_line}[/yellow]")
+        _lag = _delivery_lag_line(getattr(screener, "delivery_lag_date", None))
+        if _lag:
+            console.print(f"[dim]{_lag}[/dim]")
+    except Exception:
+        pass
 
     # Debug: show fetch/scoring diagnostics
     if debug:
@@ -503,26 +681,6 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
     if debug:
         from rich.table import Table
 
-        def _blocker(sig) -> str:
-            """Why this stock is not a BUY/WATCH — the gate that forced HOLD."""
-            if sig.signal_type in ("BUY", "WATCH"):
-                return "—"
-            joined = " ".join(sig.reasoning or []).lower()
-            if "adx" in joined and "floor" in joined:
-                return "ADX<floor"
-            if "trend too weak" in joined or "uptrend" in joined or "knife" in joined:
-                return "knife-guard"
-            if "sector weak" in joined or "skip until sector" in joined:
-                return "sector-weak"
-            if "distribution" in joined:
-                return "distribution"
-            if "vix" in joined:
-                return "VIX"
-            if "earnings" in joined:
-                return "earnings"
-            # No gate phrase → fell through on confidence/RS thresholds
-            return "low conf/RS"
-
         if signals:
             debug_table = Table(title="Debug: All Stocks (pre-filter)", show_lines=False)
             debug_table.add_column("Symbol", style="cyan", no_wrap=True)
@@ -539,7 +697,7 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                 adx_str = f"{s.adx:.0f}" if s.adx is not None else "N/A"
                 color = color_map.get(s.signal_type, "white")
                 sym = s.symbol.replace(".NS", "").replace(".BO", "")
-                blk = _blocker(s)
+                blk = _blocker_label(s)
                 blocker_counts[blk] = blocker_counts.get(blk, 0) + 1
                 debug_table.add_row(sym, str(s.confidence), rs_str, adx_str, f"[{color}]{s.signal_type}[/{color}]", blk)
             console.print(debug_table)
@@ -609,20 +767,30 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                 from src.trading.position_sizer import PositionSizer
                 sizer = PositionSizer(total_capital=capital)
                 position_data = {}
+                no_size = []
                 for signal in buy_signals:
-                    sl_pct = 1.5  # default
-                    if signal.suggested_stop_loss and signal.suggested_entry and signal.suggested_entry > 0:
-                        sl_pct = abs((signal.suggested_entry - signal.suggested_stop_loss) / signal.suggested_entry * 100)
-                        sl_pct = max(sl_pct, 0.5)  # floor at 0.5%
+                    entry = signal.suggested_entry or signal.current_price
+                    sl_pct = _sizing_stop_pct(entry, signal.suggested_stop_loss, signal.atr_value)
+                    if sl_pct is None:
+                        no_size.append(signal.symbol.replace(".NS", ""))
+                        continue
                     pos = sizer.calculate_position(
                         symbol=signal.symbol,
-                        entry_price=signal.suggested_entry or signal.current_price,
+                        entry_price=entry,
                         stop_loss_pct=sl_pct,
                         confidence=signal.confidence,
                         market_cap_category=signal.market_cap_category,
                         vix_multiplier=vix_multiplier,
                     )
+                    # Show the REAL (tested) stop and the real loss if it's hit — sizing may have
+                    # used a wider 1×ATR risk distance, which only makes the position smaller.
+                    if signal.suggested_stop_loss and signal.suggested_stop_loss < entry:
+                        pos.hard_stop_price = round(signal.suggested_stop_loss, 2)
+                        pos.max_loss_amount = round((entry - signal.suggested_stop_loss) * pos.shares, 2)
                     position_data[signal.symbol] = pos
+                if no_size:
+                    console.print(f"[yellow]⚠ No position size for {', '.join(no_size)}: live price at/below the stop "
+                                  f"today — setup broken intraday, wait for the close.[/yellow]")
 
             # Allocation % — relative sizing adjusted by VIX + global cues
             total_conf = sum(s.confidence for s in buy_signals) or 1
@@ -641,6 +809,13 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                 pass
 
             _display_signals_table(buy_signals, position_data=position_data, allocation_data=allocation_data, bulk_buy_symbols=buy_symbols)
+
+            # Today's live bar: warnings only (BUY decided on the finished bar)
+            _warn = _live_warning_lines(buy_signals)
+            if _warn:
+                console.print("\n[yellow]Today's move (live, info only):[/yellow]")
+                for line in _warn:
+                    console.print(f"[yellow]{line}[/yellow]")
 
             # Show capital summary if capital provided
             if capital and position_data:
@@ -681,14 +856,21 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
         console.print(f"\n[yellow]Found {len(watch_signals)} WATCH candidate(s) — monitor, do not trade (showing top {min(top_n, len(watch_signals))})[/yellow]")
         _display_signals_table(watch_signals)
 
-    # Show delivery % warning only if it affects a minority of stocks (< half)
-    if screener.delivery_unavailable_symbols:
-        n_unavail = len(screener.delivery_unavailable_symbols)
-        n_total = len(symbol_list)
-        if n_unavail < n_total / 2:
-            unavail = ", ".join(s.replace(".NS", "") for s in list(screener.delivery_unavailable_symbols)[:5])
-            extra = f" (+{n_unavail - 5} more)" if n_unavail > 5 else ""
-            console.print(f"[dim]ℹ Delivery data unavailable for: {unavail}{extra}[/dim]")
+    # FORMING: live-bar-only setups (market hours). Shown, never hidden, not saved.
+    if not portfolio:
+        _flines = _forming_lines(signals, top_n)
+        if _flines:
+            console.print(f"\n[cyan]{_flines[0]}[/cyan]")
+            for line in _flines[1:]:
+                console.print(f"[cyan]{line}[/cyan]")
+        _sbd = next((s.scored_bar_date for s in signals if s.scored_bar_date), None)
+        if _sbd and any(s.forming_confidence is not None for s in signals):
+            console.print(f"[dim]ℹ Market open — scores use the finished bar of {_sbd}; entry uses the live price.[/dim]")
+
+    # Always warn — a majority missing delivery is the case that matters most
+    _dwarn = _delivery_warning(sorted(screener.delivery_unavailable_symbols), len(symbol_list))
+    if _dwarn:
+        console.print(f"[dim]{_dwarn}[/dim]")
 
     if suppressed_buys:
         syms = ", ".join(suppressed_buys)
@@ -711,7 +893,21 @@ def scan(symbols: Optional[str], index: Optional[str], indices: Optional[str], f
                     buy_c, watch_c = max(buy_c, min_confidence), max(watch_c, min_confidence)
                 console.print(f"\n[dim]No signals — needs RS >+2% & conf ≥{buy_c} (BUY), or RS >0% & conf ≥{watch_c} (WATCH).[/dim]")
             else:
-                console.print(f"\n[dim]No signals met threshold ({min_confidence}).[/dim]")
+                console.print(f"\n[dim]No signals met BUY bar ({bull_bar_label}).[/dim]")
+
+            # Near-misses: tells "quiet market" apart from "something broken"
+            # without needing --debug.
+            if signals:
+                closest = sorted(signals, key=lambda s: s.confidence, reverse=True)[:5]
+                console.print("[dim]Closest:[/dim]")
+                for s in closest:
+                    sym = s.symbol.replace(".NS", "").replace(".BO", "")
+                    bar = _buy_bar(s)
+                    rs_str = f"RS {s.rs_value:+.1f}%" if s.rs_value is not None else "RS N/A"
+                    console.print(
+                        f"[dim]  {sym:<12} {s.confidence:>3} (bar {bar}, {s.confidence - bar:+d})"
+                        f" · {rs_str} · {_blocker_label(s)}[/dim]"
+                    )
     
     # Export if requested
     if export:
@@ -1094,7 +1290,9 @@ def stocks(index_name: str):
 @click.option("--lower-ext-gates", is_flag=True, default=False,
               help="Option A: relaxed extension thresholds (bear>=65, sideways>=60, bull>=58)")
 @click.option("--sl-grace-days", default=None, type=int,
-              help="Days to ignore stop-loss after entry (default: 3). Higher = more breathing room.")
+              help="Days to ignore stop-loss after entry (default: config SL_GRACE_DAYS=7). Higher = more breathing room.")
+@click.option("--grace-disaster-pct", default=None, type=float,
+              help="During SL grace, sell if price falls this %% below the stop (default: config SL_GRACE_HARD_BREACH). <=0 = off.")
 @click.option("--no-cache", "no_cache", is_flag=True, default=False,
               help="Force re-fetch OHLCV and stock metadata (ignore 24h disk cache).")
 @click.option("--overfit-check", "overfit_check", is_flag=True, default=False,
@@ -1102,7 +1300,7 @@ def stocks(index_name: str):
                    "A change is only real if it also lifts HOLDOUT. Best with --period 1y/2y.")
 @click.option("--split", default=0.6, type=float, show_default=True,
               help="TRAIN fraction for --overfit-check (rest is HOLDOUT).")
-def simulate(index, indices, period, holding_days, capital, max_positions, min_confidence, mode, skip_bootstrap, sideways_adj, bear_adj, adaptive_holding, lower_ext_gates, sl_grace_days, no_cache, overfit_check, split):
+def simulate(index, indices, period, holding_days, capital, max_positions, min_confidence, mode, skip_bootstrap, sideways_adj, bear_adj, adaptive_holding, lower_ext_gates, sl_grace_days, grace_disaster_pct, no_cache, overfit_check, split):
     """Paper-trade last N months historically to generate outcome data for weight retuning.
 
     Downloads NSE bhavcopy (delivery %) once, then replays OHLCV day-by-day with your
@@ -1156,7 +1354,7 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
 
     # Default holding_days by mode
     if holding_days is None:
-        holding_days = {"btst": 5, "swing": 10, "long": 25, "auto": 5}.get(mode, 5)
+        holding_days = {"btst": 5, "swing": config.SWING_HOLD_DAYS, "long": 25, "auto": 5}.get(mode, 5)
 
     # Default min_confidence by mode
     if min_confidence is None:
@@ -1182,7 +1380,9 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
         """Fresh PaperTrader per run (state isolation) over [s_date, e_date]."""
         t = PaperTrader(mode=mode, max_positions=max_positions, min_confidence=min_confidence,
                         sideways_adj=sideways_adj, bear_adj=bear_adj, adaptive_holding=adaptive_holding,
-                        lower_ext_gates=lower_ext_gates, sl_grace_days=sl_grace_days, use_cache=not no_cache)
+                        lower_ext_gates=lower_ext_gates, sl_grace_days=sl_grace_days, use_cache=not no_cache,
+                        **({} if grace_disaster_pct is None
+                           else {"grace_disaster_pct": grace_disaster_pct if grace_disaster_pct > 0 else None}))
         return t.run(symbols=all_symbols, holding_days=holding_days, start_date=s_date,
                      end_date=e_date, capital=effective_capital, fetch_period=period)
 
@@ -1379,6 +1579,21 @@ def simulate(index, indices, period, holding_days, capital, max_positions, min_c
         for reason, count in result.rejections.items():
             rej_table.add_row(reason, str(count), f"{count/total_rejected*100:.1f}%")
         console.print(rej_table)
+
+    # P1-6: bought near the stop (within 1×ATR at the open) vs the rest — measure only
+    gs = getattr(result, "gap_stats", None) or {}
+    if gs.get("near_stop", {}).get("trades") or gs.get("normal", {}).get("trades"):
+        gap_table = Table(title="Entry at Open: near stop (<1×ATR) vs normal", box=box.SIMPLE)
+        for col in ("Group", "Trades", "Win%", "Avg Ret", "P&L"):
+            gap_table.add_column(col, justify="left" if col == "Group" else "right")
+        for key, label in (("near_stop", "Near stop"), ("normal", "Normal")):
+            g = gs.get(key, {})
+            gap_table.add_row(label, str(g.get("trades", 0)), f"{g.get('win_rate', 0):.1f}%",
+                              f"{g.get('avg_return_pct', 0):+.2f}%", f"₹{g.get('pnl', 0):+,.0f}")
+        console.print(gap_table)
+        miss = gs.get("open_missing", {}).get("count", 0)
+        if miss:
+            console.print(f"[dim]  {miss} entries had no Open price → used previous close[/dim]")
 
     # Pattern breakdown (long mode only)
     if result.pattern_breakdown:

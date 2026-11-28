@@ -458,16 +458,11 @@ class TestRegimeNiftyHistory:
             "Low": closes * 0.99, "Volume": [1_000_000] * n,
         })
         with patch("src.analysis.market_regime.yf.Ticker") as mock_ticker, \
-             patch("src.analysis.market_regime.calculate_ema") as mock_ema, \
              patch("src.analysis.market_regime.calculate_adx") as mock_adx, \
              patch("src.market.pcr.fetch_pcr", return_value=None), \
              patch("src.market.pcr.pcr_threshold_adjustment", return_value=0), \
              patch("src.market.pcr.pcr_label", return_value="neutral"):
             mock_ticker.return_value.history.return_value = df
-            mock_ema.side_effect = [
-                pd.Series([105.0] * n, index=df.index),
-                pd.Series([100.0] * n, index=df.index),
-            ]
             mock_adx.return_value = pd.Series([30.0] * n, index=df.index)
             from src.analysis.market_regime import RegimeDetector as RD
             RD._cache = None

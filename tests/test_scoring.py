@@ -666,62 +666,55 @@ class TestBreakevenStopNoAutoClose:
 # ---------------------------------------------------------------------------
 
 class TestRegimeADXThreshold:
-    def _run_detect(self, price, ema_50, ema_200, adx):
+    """Live RegimeDetector._detect goes through the shared classify_regime (P1-3)."""
+
+    @staticmethod
+    def _shape(kind):
+        import numpy as np
+        if kind == "above":   # steady uptrend → close above EMA50 & EMA200
+            return np.linspace(100, 200, 260)
+        if kind == "below":   # steady downtrend → close below both
+            return np.linspace(200, 100, 260)
+        # mixed: long decline then sharp rally → above EMA50, below EMA200
+        return np.r_[np.linspace(200, 100, 230), np.linspace(100, 125, 20)]
+
+    def _run_detect(self, kind, adx):
         from src.analysis.market_regime import RegimeDetector
-        from unittest.mock import patch, MagicMock
+        from unittest.mock import patch
         import pandas as pd
 
-        n = 210
-        closes = pd.Series([price] * n,
-                           index=pd.date_range("2023-01-01", periods=n, freq="D"))
-        df = pd.DataFrame({
-            "Close": closes,
-            "High": closes * 1.01,
-            "Low": closes * 0.99,
-            "Volume": [1_000_000] * n,
-        })
-
+        closes = pd.Series(self._shape(kind), index=pd.bdate_range("2023-01-02", periods=len(self._shape(kind))))
+        df = pd.DataFrame({"Close": closes, "High": closes * 1.01, "Low": closes * 0.99,
+                           "Volume": [1_000_000] * len(closes)})
         with patch("src.analysis.market_regime.yf.Ticker") as mock_ticker, \
-             patch("src.analysis.market_regime.calculate_ema") as mock_ema, \
-             patch("src.analysis.market_regime.calculate_adx") as mock_adx, \
-             patch("src.analysis.market_regime.RegimeDetector._detect",
-                   wraps=RegimeDetector()._detect):
+             patch("src.analysis.market_regime.calculate_adx",
+                   return_value=pd.Series([adx] * len(df), index=df.index)), \
+             patch("src.market.pcr.fetch_pcr", return_value=None), \
+             patch("src.market.pcr.pcr_threshold_adjustment", return_value=0), \
+             patch("src.market.pcr.pcr_label", return_value="neutral"):
             mock_ticker.return_value.history.return_value = df
-            mock_ema.side_effect = [
-                pd.Series([ema_50] * n, index=df.index),
-                pd.Series([ema_200] * n, index=df.index),
-            ]
-            mock_adx.return_value = pd.Series([adx] * n, index=df.index)
-
-            with patch("src.market.pcr.fetch_pcr", return_value=None), \
-                 patch("src.market.pcr.pcr_threshold_adjustment", return_value=0), \
-                 patch("src.market.pcr.pcr_label", return_value="neutral"):
-                detector = RegimeDetector()
-                RegimeDetector._cache = None
-                return detector._detect()
+            mock_ticker.return_value.fast_info.last_price = None
+            RegimeDetector._cache = None
+            return RegimeDetector()._detect()
 
     def test_bull_requires_adx_above_25(self):
-        # price above both EMAs, ADX=24 → sideways (not bull)
-        result = self._run_detect(price=110, ema_50=100, ema_200=100, adx=24)
-        assert result["regime"] == "sideways"
+        assert self._run_detect("above", adx=24)["regime"] == "sideways"
 
     def test_bull_confirmed_at_adx_26(self):
-        result = self._run_detect(price=110, ema_50=100, ema_200=100, adx=26)
-        assert result["regime"] == "bull"
+        assert self._run_detect("above", adx=26)["regime"] == "bull"
 
-    def test_bear_requires_adx_above_25(self):
-        # price below both EMAs, ADX=24 → sideways (not bear)
-        result = self._run_detect(price=90, ema_50=100, ema_200=100, adx=24)
-        assert result["regime"] == "sideways"
+    def test_bear_requires_adx_above_bear_min(self):
+        import config
+        assert self._run_detect("below", adx=config.REGIME_BEAR_ADX_MIN - 1)["regime"] == "sideways"
 
-    def test_bear_confirmed_at_adx_26(self):
-        result = self._run_detect(price=90, ema_50=100, ema_200=100, adx=26)
-        assert result["regime"] == "bear"
+    def test_bear_confirmed_above_bear_min(self):
+        import config
+        assert self._run_detect("below", adx=config.REGIME_BEAR_ADX_MIN + 1)["regime"] == "bear"
 
     def test_mixed_ema_always_sideways(self):
-        # price above EMA50 but below EMA200 → sideways regardless of ADX
-        result = self._run_detect(price=105, ema_50=100, ema_200=110, adx=30)
-        assert result["regime"] == "sideways"
+        r = self._run_detect("mixed", adx=30)
+        assert r["ema_50"] < r["nifty_price"] < r["ema_200"]
+        assert r["regime"] == "sideways"
 
 
 # ---------------------------------------------------------------------------
@@ -734,8 +727,18 @@ class TestModeSmartTiers:
         assert BTSTScreener(mode="btst")._smart_tiers == [1, 3, 5]
 
     def test_swing_tiers(self):
+        """P3-2: swing pinned to the sim-validated hold (3y A/B: 15d HOLDOUT ₹−42 / 50.8% WR
+        vs 10d ₹+2,538 / 60.7%). Live used to pick 15d on 37/40 stocks."""
+        import config
         from src.core.screener import BTSTScreener
-        assert BTSTScreener(mode="swing")._smart_tiers == [7, 10, 15]
+        assert config.SWING_HOLD_DAYS == 10
+        assert BTSTScreener(mode="swing")._smart_tiers == [10]
+
+    def test_swing_tier_follows_config(self, monkeypatch):
+        import config
+        from src.core.screener import BTSTScreener
+        monkeypatch.setattr(config, "SWING_HOLD_DAYS", 7)
+        assert BTSTScreener(mode="swing")._smart_tiers == [7]
 
     def test_long_tiers(self):
         from src.core.screener import BTSTScreener

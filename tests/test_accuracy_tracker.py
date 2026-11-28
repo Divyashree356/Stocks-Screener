@@ -176,12 +176,12 @@ class TestUpdateOutcomes:
             stop_loss=95.0,
             holding_days=3,
         )
-        dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(3)]
+        dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(4)]  # signal day + 3 trading days
         ohlc = make_ohlc(
             dates=dates,
-            highs= [102, 103, 104],
-            lows=  [99,  99,  99 ],
-            closes=[101, 102, 103],
+            highs= [101, 102, 103, 104],
+            lows=  [99,  99,  99,  99 ],
+            closes=[100, 101, 102, 103],
         )
         result = self._run(sig, ohlc)
 
@@ -198,12 +198,12 @@ class TestUpdateOutcomes:
             stop_loss=93.0,
             holding_days=3,
         )
-        dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(3)]
+        dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(4)]  # signal day + 3 trading days
         ohlc = make_ohlc(
             dates=dates,
-            highs= [101, 100, 99],
-            lows=  [98,  97,  96],
-            closes=[100, 98,  97],
+            highs= [101, 101, 100, 99],
+            lows=  [99,  98,  97,  96],
+            closes=[100, 100, 98,  97],
         )
         result = self._run(sig, ohlc)
 
@@ -234,6 +234,62 @@ class TestUpdateOutcomes:
             tracker.update_outcomes()
 
         assert sig.status == "pending"
+
+
+# ---------------------------------------------------------------------------
+# P4-3: trading days, no fake "resolved", upsert instead of delete-all
+# ---------------------------------------------------------------------------
+
+class TestOutcomeTradingDays(TestUpdateOutcomes):
+
+    def test_weekend_not_counted(self):
+        """Signal Fri, hold 3 → expires Wed (3 trading days), not Mon (3 calendar days)."""
+        sig = make_record(signal_date=date(2024, 1, 5), holding_days=3, target_price=110, stop_loss=90)
+        dates = [date(2024, 1, 5), date(2024, 1, 8), date(2024, 1, 9), date(2024, 1, 10)]
+        res = self._run(sig, make_ohlc(dates, [101, 101, 101, 101], [99, 99, 99, 99], [100, 100, 100, 102]))
+        assert res.status == "expired" and res.exit_date == date(2024, 1, 10)
+
+    def test_pending_until_n_trading_days(self):
+        sig = make_record(signal_date=date(2024, 1, 5), holding_days=3, target_price=110, stop_loss=90)
+        dates = [date(2024, 1, 5), date(2024, 1, 8), date(2024, 1, 9)]
+        res = self._run(sig, make_ohlc(dates, [101] * 3, [99] * 3, [100] * 3))
+        assert res.status == "pending"
+
+    def test_bars_after_hold_ignored(self):
+        """Target hit on day 5 of a 3-day hold must not count."""
+        sig = make_record(signal_date=date(2024, 1, 2), holding_days=3, target_price=105, stop_loss=90)
+        dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(6)]
+        res = self._run(sig, make_ohlc(dates, [101, 101, 101, 101, 106, 106], [99] * 6, [100] * 6))
+        assert res.status == "expired" and res.exit_date == dates[3]
+
+    def test_all_nan_window_stays_pending_and_not_counted(self):
+        sig = make_record(signal_date=date(2024, 1, 2), holding_days=2)
+        dates = [date(2024, 1, 2) + timedelta(days=i) for i in range(4)]
+        nan = float("nan")
+        ohlc = make_ohlc(dates, [nan] * 4, [nan] * 4, [nan] * 4)
+        tracker = make_tracker_with_signals([sig])
+        t = MagicMock(); t.history.return_value = ohlc
+        with patch("src.analysis.accuracy_tracker.yf.Ticker", return_value=t), \
+             patch.object(tracker, "_save_signals") as save:
+            tracker.update_outcomes()
+        assert sig.status == "pending"
+        save.assert_not_called()
+
+
+class TestSaveSignalsUpsert:
+
+    def test_save_keeps_rows_not_in_memory(self, tmp_path, monkeypatch):
+        """A failed/partial load must not wipe live history on the next save."""
+        import src.storage.database as dbm
+        monkeypatch.setattr(dbm, "_DEFAULT_DB_PATH", str(tmp_path / "t.db"))
+        a, b = make_record(symbol="AAA"), make_record(symbol="BBB")
+        make_tracker_with_signals([a, b])._save_signals()
+        b.status = "hit_target"
+        make_tracker_with_signals([b])._save_signals()   # only B in memory
+        conn = dbm.get_db()
+        rows = dict(conn.execute("SELECT symbol, status FROM signal_records").fetchall())
+        conn.close()
+        assert rows == {"AAA": "pending", "BBB": "hit_target"}
 
 
 # ---------------------------------------------------------------------------

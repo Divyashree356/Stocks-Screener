@@ -83,6 +83,13 @@ class BTSTSignal(BaseModel):
     # Scan mode that generated this signal
     mode: str = Field(default="btst", description="btst, swing, long, or auto")
 
+    # Dual-bar scoring (P0-5, see docs/flow-changelog.md). During market hours the
+    # score comes from the last FINISHED daily bar; today's live bar only feeds entry,
+    # warnings, and the FORMING flag.
+    scored_bar_date: Optional[str] = Field(None, description="Date (YYYY-MM-DD) of the daily bar the score was computed on")
+    forming: bool = Field(default=False, description="True when only today's live (unfinished) bar passes BUY — confirm after close")
+    forming_confidence: Optional[int] = Field(None, description="Confidence on today's live bar (set when a forming bar exists)")
+
     # Timestamp
     timestamp: datetime = Field(default_factory=datetime.now)
 

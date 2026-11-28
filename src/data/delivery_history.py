@@ -3,6 +3,8 @@
 import logging
 import os
 import sqlite3
+import time
+from contextlib import contextmanager
 from datetime import date, timedelta
 from typing import Optional
 
@@ -18,41 +20,172 @@ _MIN_BHAVCOPY_EQ_ROWS = 1500
 # Retention for delivery history. Live only needs a 60-day baseline, but the simulator
 # backtests over long windows and needs deep history. 2 years covers any realistic sim
 # period; delivery rows are tiny (~2460/trading day). Was 85 days — too short for sim.
-_DELIVERY_RETENTION_DAYS = 730
+# 2026-11-28: was 730 — a live scan's refresh pruned everything older than 2y and silently
+# starved the 3y sim's TRAIN window of delivery data (171 → 131 trades). 4y covers 3y + 90d warmup.
+_DELIVERY_RETENTION_DAYS = 1460
 
 # Calendar days of delivery to fetch BEFORE a sim's start_date, so day-1 trades already
 # have a z-score baseline (z-score needs ~60 trading days ≈ 90 calendar days of history).
 _DELIVERY_BASELINE_LOOKBACK_DAYS = 90
 
+# Missing bhavcopy only retried when the date is this recent (review fix #2)
+_RETRY_RECENT_DAYS = 7
+
+# P4-2: NSE renames. New name → old name. Lookups for the new name also read the old
+# name's rows (dates don't overlap), so the 60-day baseline survives the rename.
+SYMBOL_ALIASES = {
+    "ICICILIFE": "ICICIPRULI",   # 2026-10-23
+    "LTM": "LTIM",               # 2026-02-27
+    "TMPV": "TATAMOTORS",        # 2025-10-24 (Tata Motors → TM Passenger Vehicles, same listing)
+    "ETERNAL": "ZOMATO",         # 2025-04-09
+}
+
+
+def _names(symbol: str) -> tuple:
+    """(symbol, old_name) for an IN (?, ?) lookup; old_name = symbol when not renamed."""
+    s = symbol.upper().replace(".NS", "").replace(".BO", "")
+    return s, SYMBOL_ALIASES.get(s, s)
+
+
 # Per-process guard: each symbol bootstrapped at most once per run
 _bootstrap_attempted: set = set()
 
 
-def _get_conn() -> sqlite3.Connection:
+_schema_ready: set = set()  # DB paths whose tables already exist (skip CREATE each call)
+
+
+@contextmanager
+def _get_conn():
+    """Connection as a context manager: commit on success, rollback on error, ALWAYS close.
+
+    P4-4c: was a bare `sqlite3.connect` used as `with _get_conn() as conn:` — sqlite's own
+    context manager commits but never closes, so every lookup leaked a connection.
+    """
     os.makedirs("data", exist_ok=True)
     conn = sqlite3.connect(_DB_PATH)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS delivery_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            symbol TEXT NOT NULL,
-            date TEXT NOT NULL,
-            delivery_pct REAL NOT NULL,
-            UNIQUE(symbol, date)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS delivery_meta (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS delivery_bulk_dates (
-            date TEXT PRIMARY KEY
-        )
-    """)
-    conn.commit()
-    return conn
+    try:
+        if _DB_PATH not in _schema_ready:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS delivery_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    delivery_pct REAL NOT NULL,
+                    UNIQUE(symbol, date)
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS delivery_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS delivery_bulk_dates (
+                    date TEXT PRIMARY KEY
+                )
+            """)
+            conn.commit()
+            _schema_ready.add(_DB_PATH)
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+# ── P4-1: no holiday "phantom" days ───────────────────────────────────────────
+
+def _skip_date(d: date) -> bool:
+    """Weekend or known NSE holiday → no bhavcopy to fetch."""
+    from src.market.market_hours import NSE_HOLIDAYS
+    return d.weekday() >= 5 or d.isoformat() in NSE_HOLIDAYS
+
+
+def _now_ist():
+    from src.market.market_hours import get_current_ist_time
+    return get_current_ist_time()
+
+
+_BHAVCOPY_READY_HOUR = 18  # NSE publishes the day's sec_bhavdata_full file ~18:00–19:00 IST
+
+
+def _refresh_end_date(now_ist) -> date:
+    """Newest date worth requesting: today after 18:00 on a trading day, else the previous
+    trading day (review fix #3 — evening scans need today's delivery, like the sim)."""
+    d = now_ist.date()
+    if not _skip_date(d) and now_ist.hour >= _BHAVCOPY_READY_HOUR:
+        return d
+    d -= timedelta(days=1)
+    while _skip_date(d):
+        d -= timedelta(days=1)
+    return d
+
+
+def _parse_bhavcopy(text: str, check_date: date) -> Optional[list]:
+    """[(symbol, delivery_pct)] for EQ rows, or None if the file is unusable.
+
+    Rejects the whole file when its DATE1 column is for another day: NSE used to serve
+    the previous day's file on holiday URLs → 38 exact-copy "phantom" days in the DB.
+    """
+    from datetime import datetime
+    lines = text.splitlines() if text else []
+    if not lines:
+        return None
+    header = [h.strip() for h in lines[0].split(",")]
+    try:
+        sym_idx, series_idx, deliv_idx = header.index("SYMBOL"), header.index("SERIES"), header.index("DELIV_PER")
+    except ValueError:
+        return None
+    date_idx = header.index("DATE1") if "DATE1" in header else None
+    out = []
+    for line in lines[1:]:
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) <= max(sym_idx, series_idx, deliv_idx):
+            continue
+        if date_idx is not None and len(parts) > date_idx:
+            try:
+                if datetime.strptime(parts[date_idx], "%d-%b-%Y").date() != check_date:
+                    logger.debug(f"bhavcopy for {check_date}: file dated {parts[date_idx]} — phantom, skipped")
+                    return None
+            except ValueError:
+                pass
+            date_idx = None  # one row is enough to confirm the file's date
+        if parts[series_idx] != "EQ":
+            continue
+        try:
+            out.append((parts[sym_idx], float(parts[deliv_idx])))
+        except ValueError:
+            pass
+    return out
+
+
+def find_phantom_delivery_days(min_rows: int = 2, same_frac: float = 0.99) -> list:
+    """Dates whose delivery rows are (≥99%) identical to the previous stored date."""
+    with _get_conn() as conn:
+        dates = [r[0] for r in conn.execute("SELECT DISTINCT date FROM delivery_history ORDER BY date")]
+        bad = []
+        for prev, cur in zip(dates, dates[1:]):
+            n, same = conn.execute(
+                """SELECT COUNT(*), SUM(CASE WHEN b.delivery_pct = a.delivery_pct THEN 1 ELSE 0 END)
+                   FROM delivery_history a LEFT JOIN delivery_history b
+                     ON b.symbol = a.symbol AND b.date = ?
+                   WHERE a.date = ?""", (prev, cur)).fetchone()
+            if n >= min_rows and (same or 0) / n >= same_frac:
+                bad.append(cur)
+    return bad
+
+
+def purge_phantom_delivery_days(dry_run: bool = True) -> list:
+    """Delete phantom days from delivery_history + delivery_bulk_dates. Back up the DB first."""
+    bad = find_phantom_delivery_days()
+    if bad and not dry_run:
+        with _get_conn() as conn:
+            conn.executemany("DELETE FROM delivery_history WHERE date = ?", [(d,) for d in bad])
+            conn.executemany("DELETE FROM delivery_bulk_dates WHERE date = ?", [(d,) for d in bad])
+    return bad
 
 
 def record_delivery(symbol: str, delivery_pct: float) -> None:
@@ -80,8 +213,8 @@ def get_delivery_zscore(symbol: str, min_days: int = None) -> Optional[float]:
     try:
         with _get_conn() as conn:
             rows = conn.execute(
-                "SELECT delivery_pct FROM delivery_history WHERE symbol = ? ORDER BY date DESC LIMIT 60",
-                (symbol.upper(),),
+                "SELECT delivery_pct FROM delivery_history WHERE symbol IN (?, ?) ORDER BY date DESC LIMIT 60",
+                (*_names(symbol),),
             ).fetchall()
 
         if len(rows) < min_days:
@@ -207,13 +340,15 @@ def get_delivery_zscore_as_of(symbol: str, as_of_date: date, min_days: int = Non
     try:
         with _get_conn() as conn:
             rows = conn.execute(
-                "SELECT delivery_pct FROM delivery_history WHERE symbol = ? AND date < ? ORDER BY date DESC LIMIT 60",
-                (symbol.upper(), as_of_date.isoformat()),
+                "SELECT delivery_pct FROM delivery_history WHERE symbol IN (?, ?) AND date < ? ORDER BY date DESC LIMIT 60",
+                (*_names(symbol), as_of_date.isoformat()),
             ).fetchall()
             # Also get the value ON that exact date
             today_row = conn.execute(
-                "SELECT delivery_pct FROM delivery_history WHERE symbol = ? AND date = ?",
-                (symbol.upper(), as_of_date.isoformat()),
+                # prefer the current name's row if both names ever have one on the same date
+                "SELECT delivery_pct FROM delivery_history WHERE symbol IN (?, ?) AND date = ? "
+                "ORDER BY symbol = ? DESC LIMIT 1",
+                (*_names(symbol), as_of_date.isoformat(), _names(symbol)[0]),
             ).fetchone()
 
         if today_row is None:
@@ -238,19 +373,34 @@ def get_delivery_zscore_as_of(symbol: str, as_of_date: date, min_days: int = Non
         return None
 
 
+_bulk_date_cache: Optional[tuple] = None  # (fetched_at_monotonic, date | None)
+_BULK_DATE_TTL_S = 300
+
+
+def _reset_bulk_date_cache() -> None:
+    global _bulk_date_cache
+    _bulk_date_cache = None
+
+
 def get_latest_bulk_date() -> Optional[date]:
     """Return the newest trading day for which a full bhavcopy was bulk-loaded.
 
     This is the last COMPLETED trading day's delivery (published EOD). Used as the
     authoritative live delivery source: deterministic, complete, no per-symbol NSE
     hammering. Returns None if no bulk fetch has run yet.
+    P4-4c: cached 5 min (was one DB read per stock per scan); refresh/bootstrap reset it.
     """
+    global _bulk_date_cache
+    if _bulk_date_cache is not None and time.monotonic() - _bulk_date_cache[0] < _BULK_DATE_TTL_S:
+        return _bulk_date_cache[1]
     try:
         with _get_conn() as conn:
             row = conn.execute(
                 "SELECT MAX(date) FROM delivery_bulk_dates"
             ).fetchone()
-        return date.fromisoformat(row[0]) if row and row[0] else None
+        val = date.fromisoformat(row[0]) if row and row[0] else None
+        _bulk_date_cache = (time.monotonic(), val)
+        return val
     except Exception as e:
         logger.debug(f"get_latest_bulk_date failed: {e}")
         return None
@@ -261,8 +411,10 @@ def get_historical_delivery(symbol: str, trade_date: date) -> Optional[float]:
     try:
         with _get_conn() as conn:
             row = conn.execute(
-                "SELECT delivery_pct FROM delivery_history WHERE symbol = ? AND date = ?",
-                (symbol.upper(), trade_date.isoformat()),
+                # prefer the current name's row if both names ever have one on the same date
+                "SELECT delivery_pct FROM delivery_history WHERE symbol IN (?, ?) AND date = ? "
+                "ORDER BY symbol = ? DESC LIMIT 1",
+                (*_names(symbol), trade_date.isoformat(), _names(symbol)[0]),
             ).fetchone()
         return float(row[0]) if row else None
     except Exception as e:
@@ -275,11 +427,12 @@ def bulk_refresh_delivery() -> int:
 
     First ever run: backfills 90 trading days (~130 calendar days).
     Subsequent runs: fetches only days since last refresh (typically 1 day).
-    Skips entirely if already run today.
+    Skips (no network) when every trading day up to _refresh_end_date is loaded.
     Prunes rows older than 85 calendar days after successful fetch.
     Returns total rows inserted.
     """
     import requests
+    _reset_bulk_date_cache()  # P4-4c: new dates may land
 
     try:
         with _get_conn() as conn:
@@ -291,10 +444,9 @@ def bulk_refresh_delivery() -> int:
         logger.debug(f"bulk_refresh_delivery: meta read failed: {e}")
         last_refresh = None
 
-    today = date.today()
-    if last_refresh == today:
-        logger.debug("bulk_refresh_delivery: already refreshed today, skipping")
-        return 0
+    now = _now_ist()
+    today = now.date()
+    end = _refresh_end_date(now)
 
     # First run: go back far enough for 90 trading days (~130 calendar days)
     # Subsequent runs: go back from last_refresh
@@ -302,6 +454,24 @@ def bulk_refresh_delivery() -> int:
         fetch_from = today - timedelta(days=130)
     else:
         fetch_from = last_refresh
+
+    # Nothing to fetch (every trading day up to `end` already bulk-loaded) → no network.
+    # Replaces the old once-per-day skip, which blocked the evening fetch of today's file.
+    try:
+        with _get_conn() as conn:
+            done = {r[0] for r in conn.execute(
+                "SELECT date FROM delivery_bulk_dates WHERE date >= ?", (fetch_from.isoformat(),))}
+    except Exception:
+        done = set()
+    d, needed = fetch_from, False
+    while d <= end:
+        if not _skip_date(d) and d.isoformat() not in done:
+            needed = True
+            break
+        d += timedelta(days=1)
+    if not needed:
+        logger.debug("bulk_refresh_delivery: up to date, skipping")
+        return 0
 
     try:
         session = requests.Session()
@@ -320,8 +490,8 @@ def bulk_refresh_delivery() -> int:
         any_incomplete = False  # a date returned a partial file → don't advance last_refresh
         check_date = fetch_from
 
-        while check_date < today:
-            if check_date.weekday() >= 5:
+        while check_date <= end:
+            if _skip_date(check_date):
                 check_date += timedelta(days=1)
                 continue
 
@@ -343,41 +513,27 @@ def bulk_refresh_delivery() -> int:
             try:
                 resp = session.get(url, timeout=15)
                 if resp.status_code != 200:
+                    # P4-4a: trading day with no file yet (or NSE hiccup) → retry next scan,
+                    # don't advance last_refresh past it (was: day silently lost forever).
+                    # Retry only recent days (file may not be published yet / NSE hiccup).
+                    # Older 404s = unknown holiday or permanent archive gap → don't block forever.
+                    if (today - check_date).days <= _RETRY_RECENT_DAYS:
+                        any_incomplete = True
+                    logger.debug(f"bulk_refresh {date_str}: HTTP {resp.status_code}")
                     check_date += timedelta(days=1)
                     continue
 
-                lines = resp.text.splitlines()
-                if not lines:
+                rows = _parse_bhavcopy(resp.text, check_date)
+                if rows is None:  # empty, bad header, or phantom (file for another day)
                     check_date += timedelta(days=1)
                     continue
 
-                header = [h.strip() for h in lines[0].split(",")]
-                try:
-                    sym_idx    = header.index("SYMBOL")
-                    series_idx = header.index("SERIES")
-                    deliv_idx  = header.index("DELIV_PER")
-                except ValueError:
-                    logger.debug(f"bulk_refresh {date_str}: unexpected header: {header[:5]}")
-                    check_date += timedelta(days=1)
-                    continue
-
-                day_stored = 0
                 with _get_conn() as conn:
-                    for line in lines[1:]:
-                        parts = [p.strip() for p in line.split(",")]
-                        if len(parts) <= max(sym_idx, series_idx, deliv_idx):
-                            continue
-                        if parts[series_idx] != "EQ":
-                            continue
-                        try:
-                            pct = float(parts[deliv_idx])
-                            conn.execute(
-                                "INSERT OR IGNORE INTO delivery_history (symbol, date, delivery_pct) VALUES (?, ?, ?)",
-                                (parts[sym_idx], date_iso, pct),
-                            )
-                            day_stored += 1
-                        except (ValueError, IndexError):
-                            pass
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO delivery_history (symbol, date, delivery_pct) VALUES (?, ?, ?)",
+                        [(sym, date_iso, pct) for sym, pct in rows],
+                    )
+                    day_stored = len(rows)
                     # Completeness guard: only mark this date done if the file looked full.
                     # A partial file (HTTP 200 but ~100 rows) stays unmarked → refetched next run.
                     if day_stored >= _MIN_BHAVCOPY_EQ_ROWS:
@@ -395,6 +551,8 @@ def bulk_refresh_delivery() -> int:
                 logger.debug(f"bulk_refresh {date_str}: stored {day_stored} rows")
 
             except Exception as exc:
+                if (today - check_date).days <= _RETRY_RECENT_DAYS:
+                    any_incomplete = True  # P4-4a: network error on a recent day → retry next scan
                 logger.debug(f"bulk_refresh fetch {date_str} failed: {exc}")
 
             check_date += timedelta(days=1)
@@ -433,8 +591,8 @@ def get_delivery_trend_score_as_of(symbol: str, as_of_date: date, min_signal_cov
     try:
         with _get_conn() as conn:
             rows = conn.execute(
-                "SELECT delivery_pct FROM delivery_history WHERE symbol = ? AND date < ? ORDER BY date DESC LIMIT 60",
-                (symbol.upper(), as_of_date.isoformat()),
+                "SELECT delivery_pct FROM delivery_history WHERE symbol IN (?, ?) AND date < ? ORDER BY date DESC LIMIT 60",
+                (*_names(symbol), as_of_date.isoformat()),
             ).fetchall()
 
         if len(rows) < min_signal_coverage:
@@ -494,8 +652,8 @@ def get_delivery_trend_score(symbol: str, min_signal_coverage: int = 15) -> Opti
     try:
         with _get_conn() as conn:
             rows = conn.execute(
-                "SELECT delivery_pct FROM delivery_history WHERE symbol = ? ORDER BY date DESC LIMIT 60",
-                (symbol.upper(),),
+                "SELECT delivery_pct FROM delivery_history WHERE symbol IN (?, ?) ORDER BY date DESC LIMIT 60",
+                (*_names(symbol),),
             ).fetchall()
 
         if len(rows) < min_signal_coverage:
@@ -553,6 +711,7 @@ def bootstrap_bulk(symbols: list, start_date: date) -> int:
     have a z-score baseline. Returns total rows stored.
     """
     import requests
+    _reset_bulk_date_cache()  # P4-4c: new dates may land
 
     stored = 0
     fetch_from = start_date - timedelta(days=_DELIVERY_BASELINE_LOOKBACK_DAYS)
@@ -573,7 +732,7 @@ def bootstrap_bulk(symbols: list, start_date: date) -> int:
         check_date = fetch_from
 
         while check_date < today:
-            if check_date.weekday() >= 5:
+            if _skip_date(check_date):
                 check_date += timedelta(days=1)
                 continue
 
@@ -598,38 +757,17 @@ def bootstrap_bulk(symbols: list, start_date: date) -> int:
                     check_date += timedelta(days=1)
                     continue
 
-                lines = resp.text.splitlines()
-                if not lines:
+                rows = _parse_bhavcopy(resp.text, check_date)  # full market EQ; None = phantom/bad
+                if rows is None:
                     check_date += timedelta(days=1)
                     continue
 
-                header = [h.strip() for h in lines[0].split(",")]
-                try:
-                    sym_idx    = header.index("SYMBOL")
-                    series_idx = header.index("SERIES")
-                    deliv_idx  = header.index("DELIV_PER")
-                except ValueError:
-                    check_date += timedelta(days=1)
-                    continue
-
-                day_stored = 0
                 with _get_conn() as conn:
-                    for line in lines[1:]:
-                        parts = [p.strip() for p in line.split(",")]
-                        if len(parts) <= max(sym_idx, series_idx, deliv_idx):
-                            continue
-                        sym = parts[sym_idx]
-                        if parts[series_idx] != "EQ":  # store full market, not just `symbols`
-                            continue
-                        try:
-                            pct = float(parts[deliv_idx])
-                            conn.execute(
-                                "INSERT OR IGNORE INTO delivery_history (symbol, date, delivery_pct) VALUES (?, ?, ?)",
-                                (sym, check_date.isoformat(), pct),
-                            )
-                            day_stored += 1
-                        except (ValueError, IndexError):
-                            pass
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO delivery_history (symbol, date, delivery_pct) VALUES (?, ?, ?)",
+                        [(sym, date_iso, pct) for sym, pct in rows],
+                    )
+                    day_stored = len(rows)
                     # Completeness guard (same as bulk_refresh): only mark done if full,
                     # so a partial file doesn't lock live out of refetching the date.
                     if day_stored >= _MIN_BHAVCOPY_EQ_ROWS:

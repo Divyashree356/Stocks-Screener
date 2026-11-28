@@ -129,6 +129,7 @@ class TestBestTierSelection:
             risk_reward_ratio=rr,
             reasoning=[],
             market_regime={"regime": "bull", "confidence_adjustment": 0},
+            delivery_available=True,  # isolate ranking from delivery-missing bar changes (P3-3)
         )
 
     def test_picks_highest_ranked_not_first(self):

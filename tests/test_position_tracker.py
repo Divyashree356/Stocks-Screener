@@ -402,3 +402,51 @@ class TestRecentlyStopped:
         tracker.positions = [_make_position()]  # open only
         stopped = tracker.get_recently_stopped_symbols(cooldown_days=5)
         assert stopped == set()
+
+
+# ---------------------------------------------------------------------------
+# P1-7: grace disaster stop 3% below SL (3y A/B: 8% never helped, 3% cut worst
+# trade −13.4% → −8.9% with HOLDOUT P&L unchanged). Sim uses the same config value.
+# ---------------------------------------------------------------------------
+
+class TestGraceBreachLevels:
+
+    @staticmethod
+    def _pnl_for(price):
+        return (price / ENTRY - 1) * 100
+
+    def test_config_levels(self):
+        assert config.SL_GRACE_HARD_BREACH == pytest.approx(0.03)
+        assert config.SL_GRACE_SOFT_BREACH < config.SL_GRACE_HARD_BREACH
+
+    def test_4pct_below_stop_in_grace_exits(self):
+        pos = _make_position(days_remaining=28)  # held 2 days, stop 95
+        _refresh(pos, self._pnl_for(95 * 0.96))
+        assert pos.action == "EXIT"
+
+    def test_2pct_below_stop_in_grace_watch(self):
+        pos = _make_position(days_remaining=28)
+        _refresh(pos, self._pnl_for(95 * 0.98))
+        assert pos.action == "WATCH"
+
+    def test_sim_default_follows_config(self):
+        from src.analysis.paper_trader import PaperTrader
+        assert PaperTrader(mode="swing").grace_disaster_pct == pytest.approx(3.0)
+
+
+# P3-4: re-entry cooldown OFF by default (3y A/B: 0d ≥ 5d, rule fires 1–2×/3y)
+class TestReentryCooldownOff:
+
+    def test_config_default_off(self):
+        assert config.SL_REENTRY_COOLDOWN_DAYS == 0
+
+    def test_zero_days_returns_nothing_even_if_stopped_today(self):
+        from src.trading.position_tracker import PositionTracker
+        pos = _make_position()
+        pos.exit_date = date.today()
+        pos.exit_price = 94.0
+        pos.exit_reason = "stop loss"
+        t = PositionTracker.__new__(PositionTracker)
+        with patch.object(PositionTracker, "get_closed_positions", return_value=[pos]):
+            assert t.get_recently_stopped_symbols(cooldown_days=0) == set()
+            assert t.get_recently_stopped_symbols(cooldown_days=5) == {"TEST"}

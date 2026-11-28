@@ -137,6 +137,32 @@ class TestRSGate:
         sig = screener._generate_signal_from_df(_stock(), df, holding_days=3)
         assert sig.rs_value is not None
 
+    def test_rs_aligns_ist_stock_dates_with_nifty(self, screener):
+        """Stock with IST-tz index (Ticker.history path) must align to Nifty by IST date.
+
+        Identical price paths → RS must be 0. Bug: tz_convert("UTC") shifted every stock
+        date back one day, so RS compared stock day D against Nifty day D+1.
+        """
+        n = 90
+        idx = pd.date_range("2026-07-01", periods=n, freq="B")
+        closes = 100 * np.cumprod(1 + np.where(np.arange(n) % 2 == 0, 0.02, -0.01))
+        df = pd.DataFrame({
+            "Open": closes * 0.995, "High": closes * 1.01, "Low": closes * 0.99,
+            "Close": closes, "Volume": np.full(n, 1_000_000.0),
+        }, index=idx.tz_localize("Asia/Kolkata"))
+        nifty_hist = pd.DataFrame({"Close": closes}, index=idx)  # tz-naive IST dates
+        screener.current_regime = {
+            "regime": "bull",
+            "confidence_adjustment": 0,
+            "nifty_history": nifty_hist,
+        }
+        with patch("src.market.market_hours.is_market_open_simple", return_value=False):
+            sig = screener._generate_signal_from_df(
+                _stock(price=float(closes[-1])), df, holding_days=3
+            )
+        assert sig.rs_value is not None
+        assert abs(sig.rs_value) < 0.01, f"identical paths gave RS {sig.rs_value} — dates misaligned"
+
 
 # ---------------------------------------------------------------------------
 # Earnings penalty
@@ -536,3 +562,263 @@ class TestBestTierSignal:
             result = s._best_tier_signal(_stock(), bullish_df(), None, None, 3)
 
         assert result.holding_period_days == 3
+
+
+class TestPartialCandleDetection:
+    """Bug P0-4: market open → last bar always dropped, even when it is yesterday's
+    finished bar (cache fetched before today's first print)."""
+
+    def _df(self, last_day, last_vol=1_000_000):
+        import pandas as pd
+        idx = pd.bdate_range(end=last_day, periods=30)
+        vols = [1_000_000] * 29 + [last_vol]
+        return pd.DataFrame({"Close": 100.0, "Volume": vols}, index=idx)
+
+    def _now(self, y, m, d, hh, mm):
+        from datetime import datetime
+        from src.market.market_hours import IST
+        return IST.localize(datetime(y, m, d, hh, mm))
+
+    def test_open_and_last_bar_today_is_partial(self):
+        from src.core.screener import _detect_partial_candle
+        df = self._df("2026-11-09")
+        assert _detect_partial_candle(df, self._now(2026, 11, 9, 11, 0)) is True
+
+    def test_open_but_last_bar_yesterday_not_dropped(self):
+        from src.core.screener import _detect_partial_candle
+        df = self._df("2026-11-06")  # Fri; scan Mon 9:20, no Mon bar yet
+        assert _detect_partial_candle(df, self._now(2026, 11, 9, 9, 20)) is False
+
+    def test_pre_market_yesterday_bar_not_dropped(self):
+        from src.core.screener import _detect_partial_candle
+        df = self._df("2026-11-06")
+        assert _detect_partial_candle(df, self._now(2026, 11, 9, 9, 5)) is False
+
+    def test_closed_low_volume_finished_bar_kept(self):
+        """P1-4: market closed → a quiet day is a finished bar, never dropped for low volume
+        (old volume guess dropped ~21% of real bars)."""
+        from src.core.screener import _detect_partial_candle
+        df = self._df("2026-11-09", last_vol=100_000)
+        assert _detect_partial_candle(df, self._now(2026, 11, 9, 18, 0)) is False
+
+    def test_open_low_volume_yesterday_bar_kept(self):
+        from src.core.screener import _detect_partial_candle
+        df = self._df("2026-11-06", last_vol=100_000)
+        assert _detect_partial_candle(df, self._now(2026, 11, 9, 11, 0)) is False
+
+    def test_volume_may_be_updating_right_after_close(self):
+        from src.core.screener import _volume_may_be_updating
+        df = self._df("2026-11-09", last_vol=100_000)
+        assert _volume_may_be_updating(df, self._now(2026, 11, 9, 15, 45)) is True
+
+    def test_volume_updating_not_flagged_later_or_full_or_old(self):
+        from src.core.screener import _volume_may_be_updating
+        assert _volume_may_be_updating(self._df("2026-11-09", 100_000), self._now(2026, 11, 9, 18, 0)) is False
+        assert _volume_may_be_updating(self._df("2026-11-09"), self._now(2026, 11, 9, 15, 45)) is False
+        assert _volume_may_be_updating(self._df("2026-11-06", 100_000), self._now(2026, 11, 9, 15, 45)) is False
+
+    def test_closed_full_volume_kept(self):
+        from src.core.screener import _detect_partial_candle
+        df = self._df("2026-11-09")
+        assert _detect_partial_candle(df, self._now(2026, 11, 9, 18, 0)) is False
+
+    def test_ist_tz_index_today(self):
+        from src.core.screener import _detect_partial_candle
+        df = self._df("2026-11-09")
+        df.index = df.index.tz_localize("Asia/Kolkata")
+        assert _detect_partial_candle(df, self._now(2026, 11, 9, 11, 0)) is True
+
+
+# ---------------------------------------------------------------------------
+# P0-5: dual-bar scoring (finished bar = BUY, live bar = FORMING)
+# ---------------------------------------------------------------------------
+
+class TestDualBarScoring:
+    """Bug P0-5: during market hours today's half bar leaked into price, guard, ADX,
+    S/R, patterns. Fix: score on the finished bar (what the sim validated); use the
+    live bar only for entry price, warnings, and a separate FORMING flag."""
+
+    TODAY = "2026-11-11"  # Wed (11-10 is an NSE holiday)
+
+    def _screener(self):
+        s = BTSTScreener(mode="swing")
+        s.current_regime = {"regime": "bull", "confidence_adjustment": 0, "nifty_history": None}
+        s.futures_fetcher = MagicMock()
+        s.futures_fetcher.get_futures_premium.return_value = None
+        s.sector_strength = MagicMock()
+        s.sector_strength.get_adjustment.return_value = (0, "")
+        s.breadth_calculator = MagicMock()
+        s.breadth_calculator.get_penalty.return_value = (0, "")
+        return s
+
+    def _finished_df(self):
+        df = bullish_year_df()
+        df.index = pd.bdate_range(end="2026-11-09", periods=len(df))
+        return df
+
+    def _with_today(self, df, close_mult=0.95, vol=300_000):
+        last = df.iloc[-1]
+        c = float(last["Close"]) * close_mult
+        bar = pd.DataFrame(
+            {"Open": [float(last["Close"])], "High": [float(last["Close"]) * 1.001],
+             "Low": [c * 0.995], "Close": [c], "Volume": [vol]},
+            index=[pd.Timestamp(self.TODAY)],
+        )
+        return pd.concat([df, bar])
+
+    def _real_stock(self, df):
+        from src.core.models.market import Stock
+        last, prev = df.iloc[-1], df.iloc[-2]
+        return Stock(
+            symbol="TEST.NS", company_name="TEST", current_price=float(last["Close"]),
+            previous_close=float(prev["Close"]), open_price=float(last["Open"]),
+            day_high=float(last["High"]), day_low=float(last["Low"]),
+            change=float(last["Close"] - prev["Close"]),
+            change_percent=float((last["Close"] - prev["Close"]) / prev["Close"] * 100),
+            volume=int(last["Volume"]), market_cap=3e12,
+        )
+
+    def _run(self, s, stock, df, hh, mm):
+        from datetime import datetime
+        from src.market.market_hours import IST
+        now = IST.localize(datetime(2026, 11, 11, hh, mm))
+        with patch("src.market.market_hours.get_current_ist_time", return_value=now), \
+             patch("src.data.vix_fetcher.get_india_vix", return_value=None), \
+             patch("src.data.fii_fetcher.store_fii_today", return_value=None), \
+             patch("src.data.fii_fetcher.get_fii_signal",
+                   return_value={"penalty": 0, "consecutive_selling": 0, "net_5d": None}):
+            return s._signal_dual_bar(stock, df, None, None, 10, None)
+
+    def test_partial_bar_does_not_change_score(self):
+        """Same history + a wild half bar at 11am → identical score to finished-only."""
+        s = self._screener()
+        fin = self._finished_df()
+        base = self._run(s, self._real_stock(fin), fin, 18, 0)  # no today bar, closed
+        live_df = self._with_today(fin)
+        sig = self._run(s, self._real_stock(live_df), live_df, 11, 0)
+        assert sig.confidence == base.confidence
+        assert sig.signal_type == base.signal_type
+        assert sig.holding_period_days == base.holding_period_days
+        assert sig.scored_bar_date == "2026-11-09"
+
+    def test_entry_and_current_price_are_live(self):
+        s = self._screener()
+        live_df = self._with_today(self._finished_df())
+        stock = self._real_stock(live_df)
+        sig = self._run(s, stock, live_df, 11, 0)
+        assert sig.current_price == pytest.approx(stock.current_price, abs=0.01)
+        assert sig.suggested_entry == pytest.approx(stock.current_price, abs=0.01)
+
+    def test_down_today_warning(self):
+        s = self._screener()
+        live_df = self._with_today(self._finished_df(), close_mult=0.95)  # −5% today
+        sig = self._run(s, self._real_stock(live_df), live_df, 11, 0)
+        assert any("today" in r.lower() and "down" in r.lower() for r in sig.reasoning)
+
+    def test_after_close_unchanged_path(self):
+        """No forming bar → no dual scoring, same result as plain _best_tier_signal."""
+        s = self._screener()
+        fin = self._finished_df()
+        stock = self._real_stock(fin)
+        sig = self._run(s, stock, fin, 18, 0)
+        assert sig.forming is False
+        assert sig.scored_bar_date == "2026-11-09"
+
+
+class TestMergeDualBar:
+    """FORMING flag: finished bar not BUY, live bar BUY → shown, never hidden/blocked."""
+
+    def _sig(self, sig_type, conf, entry=100.0, sl=95.0, tgt=110.0):
+        from src.core.models.signals import BTSTSignal
+        return BTSTSignal(symbol="X.NS", signal_type=sig_type, confidence=conf,
+                          current_price=entry, suggested_entry=entry,
+                          suggested_stop_loss=sl, suggested_target=tgt,
+                          risk_reward_ratio=2.0, holding_period_days=10, mode="swing")
+
+    def _stock(self, price=100.0, chg=0.0):
+        return make_stock(change_pct=chg, price=price)
+
+    def _df(self):
+        idx = pd.bdate_range(end="2026-11-09", periods=60)
+        return pd.DataFrame({"Close": np.linspace(90, 100, 60), "Volume": 1e6}, index=idx)
+
+    def test_live_buy_finished_hold_is_forming(self):
+        from src.core.screener import _merge_dual_bar
+        out = _merge_dual_bar(self._sig("HOLD", 70), self._sig("BUY", 84), self._stock(), self._df())
+        assert out.signal_type == "HOLD"     # BUY stays the tested signal only
+        assert out.forming is True
+        assert out.forming_confidence == 84
+        assert any("FORMING" in r for r in out.reasoning)
+
+    def test_finished_buy_not_forming(self):
+        from src.core.screener import _merge_dual_bar
+        out = _merge_dual_bar(self._sig("BUY", 82), self._sig("HOLD", 60), self._stock(), self._df())
+        assert out.signal_type == "BUY"      # today's move never blocks a BUY
+        assert out.forming is False
+
+    def test_rr_stays_tested_value_live_rr_as_info(self):
+        """R:R shown = finished-bar (tested) R:R; live-entry R:R only as an info line."""
+        from src.core.screener import _merge_dual_bar
+        out = _merge_dual_bar(self._sig("BUY", 82), self._sig("BUY", 82),
+                              self._stock(price=102.5), self._df())
+        assert out.suggested_entry == pytest.approx(102.5)
+        assert out.risk_reward_ratio == pytest.approx(2.0)
+        live_rr = (110 - 102.5) / (102.5 - 95)
+        assert any(f"1:{live_rr:.2f}" in r for r in out.reasoning)
+
+    def test_live_price_near_stop_warns_noise(self):
+        """ABB case: live price within 1 ATR of stop → huge fake live R:R → warn."""
+        from src.core.screener import _merge_dual_bar
+        fin = self._sig("BUY", 82)
+        fin.atr_value = 3.0
+        out = _merge_dual_bar(fin, self._sig("HOLD", 50), self._stock(price=96.0), self._df())
+        assert out.signal_type == "BUY"                    # warning only, never blocks
+        assert out.risk_reward_ratio == pytest.approx(2.0)  # not (110-96)/(96-95)=14
+        assert any("noise" in r.lower() for r in out.reasoning)
+
+    def test_live_price_far_from_stop_no_noise_warning(self):
+        from src.core.screener import _merge_dual_bar
+        fin = self._sig("BUY", 82)
+        fin.atr_value = 3.0
+        out = _merge_dual_bar(fin, self._sig("BUY", 82), self._stock(price=100.0), self._df())
+        assert not any("noise" in r.lower() for r in out.reasoning)
+
+    def test_live_below_stop_warns(self):
+        from src.core.screener import _merge_dual_bar
+        out = _merge_dual_bar(self._sig("BUY", 82), self._sig("HOLD", 50),
+                              self._stock(price=94.0), self._df())
+        assert out.signal_type == "BUY"
+        assert any("stop" in r.lower() for r in out.reasoning)
+
+    def test_finished_none_live_buy(self):
+        from src.core.screener import _merge_dual_bar
+        out = _merge_dual_bar(None, self._sig("BUY", 84), self._stock(), self._df())
+        assert out.signal_type != "BUY" and out.forming is True
+
+
+# ---------------------------------------------------------------------------
+# P3-5: weak-fundamentals −10 removed for swing (scan never fetched it, analyze
+# applied it only when cached, sim can't apply it). BTST unchanged.
+# ---------------------------------------------------------------------------
+
+class TestWeakFundamentalsSwing:
+
+    @staticmethod
+    def _weak():
+        from src.analysis.fundamentals_fetcher import FundamentalsResult
+        return FundamentalsResult(score=1, detail="PE✗ D/E✗ Rev✗ Mgn✓ ROE✗", source="test")
+
+    def test_swing_ignores_weak_fundamentals(self, screener):
+        screener.mode = "swing"
+        base = screener._generate_signal_from_df(_stock(), bullish_df(), holding_days=10)
+        weak = screener._generate_signal_from_df(_stock(), bullish_df(), holding_days=10,
+                                                 fundamentals_result=self._weak())
+        assert weak.confidence == base.confidence
+        assert not any("Weak fundamentals" in r for r in weak.reasoning)
+
+    def test_btst_still_penalises(self, screener):
+        base = screener._generate_signal_from_df(_stock(), bullish_df(), holding_days=3)
+        weak = screener._generate_signal_from_df(_stock(), bullish_df(), holding_days=3,
+                                                 fundamentals_result=self._weak())
+        assert any("Weak fundamentals" in r for r in weak.reasoning)
+        assert weak.confidence <= base.confidence

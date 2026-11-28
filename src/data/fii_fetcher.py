@@ -9,7 +9,7 @@ going forward. Sim integration possible once 3-6 months accumulated.
 
 import logging
 import time
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 import requests
@@ -17,7 +17,27 @@ import requests
 logger = logging.getLogger(__name__)
 
 _FII_CACHE_TTL = 60 * 60  # 1 hour — daily figure, refreshes EOD
-_fii_cache: tuple[Optional[float], float] = (None, 0.0)  # (fii_net_crores, fetched_at)
+# (full result dict, fetched_at). Full dict so cache hits keep DII + NSE date (P0-7).
+_fii_cache: Optional[tuple[dict, float]] = None
+_STALE_DAYS = 4  # newest stored row older than this → no FII signal
+
+
+def _today() -> date:
+    """Today's date in IST (patchable in tests)."""
+    from src.market.market_hours import get_current_ist_time
+    return get_current_ist_time().date()
+
+
+def _parse_nse_date(d) -> Optional[str]:
+    """NSE '06-Nov-2026' → '2026-11-06'. None if unparseable."""
+    if not d:
+        return None
+    for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(str(d).strip(), fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
 
 _NSE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -46,9 +66,8 @@ def fetch_latest_fii() -> Optional[dict]:
         or None if fetch fails.
     """
     global _fii_cache
-    cached_val, fetched_at = _fii_cache
-    if cached_val is not None and (time.time() - fetched_at) < _FII_CACHE_TTL:
-        return {"fii_net": cached_val, "date": str(date.today()), "dii_net": None}
+    if _fii_cache is not None and (time.time() - _fii_cache[1]) < _FII_CACHE_TTL:
+        return dict(_fii_cache[0])
 
     try:
         s = _get_session()
@@ -75,8 +94,12 @@ def fetch_latest_fii() -> Optional[dict]:
                 if result["date"] is None:
                     result["date"] = dt
 
+        result["date"] = _parse_nse_date(result["date"])
+        if result["fii_net"] is not None and result["date"] is None:
+            logger.warning("FII: NSE date missing/unparseable — not using this response")
+            return None
         if result["fii_net"] is not None:
-            _fii_cache = (result["fii_net"], time.time())
+            _fii_cache = (dict(result), time.time())
             logger.debug(f"FII net fetched: {result['fii_net']:.1f} cr on {result['date']}")
             return result
 
@@ -94,7 +117,7 @@ def store_fii_today() -> Optional[float]:
     Called once per scan run to accumulate history.
     """
     data = fetch_latest_fii()
-    if data is None or data.get("fii_net") is None:
+    if data is None or data.get("fii_net") is None or not data.get("date"):
         return None
 
     try:
@@ -104,7 +127,8 @@ def store_fii_today() -> Optional[float]:
             with conn:
                 conn.execute(
                     "INSERT OR REPLACE INTO fii_history (date, fii_net, dii_net) VALUES (?, ?, ?)",
-                    (str(date.today()), data["fii_net"], data.get("dii_net")),
+                    # NSE's own trade date (P0-7) — not the scan date. Same day re-fetched → same key.
+                    (data["date"], data["fii_net"], data.get("dii_net")),
                 )
         finally:
             conn.close()
@@ -136,20 +160,26 @@ def get_fii_signal(lookback_days: int = 5) -> dict:
         from src.storage.database import get_db
         conn = get_db()
         try:
+            # Window by DATE, not row count (P0-7): "last 5 rows" used to span 17 days
+            # when scans were sparse. ~lookback trading days ≈ lookback+3 calendar days.
+            today = _today()
+            cutoff = (today - timedelta(days=lookback_days + 3)).isoformat()
             rows = conn.execute(
-                "SELECT date, fii_net FROM fii_history ORDER BY date DESC LIMIT ?",
-                (lookback_days,),
+                "SELECT date, fii_net FROM fii_history WHERE date >= ? AND date <= ? "
+                "ORDER BY date DESC LIMIT ?",
+                (cutoff, today.isoformat(), lookback_days),
             ).fetchall()
         finally:
             conn.close()
 
         if not rows:
             return result
+        newest = datetime.strptime(str(rows[0]["date"])[:10], "%Y-%m-%d").date()
+        if (today - newest).days > _STALE_DAYS:
+            return result  # stale — no signal rather than a warning from old data
 
         nets = [r["fii_net"] for r in rows]
         result["net_5d"] = sum(nets)
-
-        from datetime import datetime, timedelta
 
         def _parse_date(d) -> "datetime.date":
             if isinstance(d, str):

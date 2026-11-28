@@ -208,13 +208,23 @@ def pullback_uptrend_guard(
     source of truth — do not reimplement). Returns (passed, reason).
     Mirrors the validated premise-check definition (2026-06-05).
     """
+    # NaN-safe (P0-6): any compare with NaN is False, so a NaN SMA/price used to skip
+    # every reject check and return "intact". Drop rows with no Close/High (stray
+    # yfinance gaps — don't cost a real trade over one bad row), then reject if what
+    # remains is still too short or any value is NaN.
+    if df is not None:
+        df = df.dropna(subset=["Close", "High"])
     if df is None or len(df) < 221:
         return False, "pullback guard: need 220+ bars for SMA200"
+    if price is None or pd.isna(price):
+        return False, "pullback guard: no valid price"
     close = df["Close"]
     sma50 = close.rolling(50).mean()
     sma200 = close.rolling(200).mean()
     s50_now, s50_prev = float(sma50.iloc[-1]), float(sma50.iloc[-11])
     s200_now, s200_prev = float(sma200.iloc[-1]), float(sma200.iloc[-21])
+    if any(pd.isna(v) for v in (s50_now, s50_prev, s200_now, s200_prev)):
+        return False, "pullback guard: SMA50/SMA200 unavailable (NaN)"
 
     if price < s50_now:
         return False, "pullback guard: price below SMA50 — trend not intact"
@@ -226,6 +236,8 @@ def pullback_uptrend_guard(
         return False, "pullback guard: not outperforming Nifty (RS<=0)"
 
     high_60 = float(df["High"].rolling(60).max().iloc[-1])
+    if pd.isna(high_60):
+        return False, "pullback guard: 60d high unavailable (NaN)"
     if high_60 > 0:
         depth = (high_60 - price) / high_60 * 100
         if depth > config.SWING_PULLBACK_MAX_DEPTH_PCT:

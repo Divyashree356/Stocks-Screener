@@ -1,7 +1,7 @@
 """Market Hours Module - Handles NSE market status, trading hours, and holidays."""
 
 import logging
-from datetime import datetime, time
+from datetime import date, datetime, time
 from typing import Optional
 
 import pytz
@@ -20,27 +20,33 @@ NORMAL_MARKET_END = time(15, 30)
 POST_MARKET_START = time(15, 40)
 POST_MARKET_END = time(16, 0)
 
-# NSE Trading Holidays 2026
-NSE_HOLIDAYS_2026 = {
-    # Format: "MM-DD": "Holiday Name"
-    "01-01": "New Year's Day",
-    "01-26": "Republic Day",
-    "02-26": "Mahashivratri",
-    "03-14": "Holi",
-    "03-31": "Id-Ul-Fitr (Ramadan Eid)",
-    "04-10": "Good Friday",
-    "04-14": "Ambedkar Jayanti",
-    "04-18": "Ram Navami",
-    "05-01": "Maharashtra Day / Labour Day",
-    "06-27": "Bakri Id",
-    "08-15": "Independence Day",
-    "08-27": "Ganesh Chaturthi",
-    "10-02": "Gandhi Jayanti",
-    "10-21": "Diwali Laxmi Pujan",
-    "10-22": "Diwali Balipratipada",
-    "11-05": "Guru Nanak Jayanti",
-    "12-25": "Christmas",
+# NSE equity (CM) trading holidays, keyed by full date "YYYY-MM-DD".
+# Source: NSE /api/holiday-master?type=trading (fetched 2026-11-08). Past 2026 weekday
+# holidays cross-checked against ^NSEI: every weekday without a bar is listed here.
+# Weekend holidays (Mahashivratri 02-15, Id-Ul-Fitr 03-21, Independence Day 08-15,
+# Diwali Laxmi Pujan 11-08 = Muhurat session) omitted — weekends are closed anyway.
+# Add the next year's list when NSE publishes it; unknown years fall back to the
+# weekday-only rule with a warning.
+NSE_HOLIDAYS = {
+    "2026-01-15": "Municipal Corporation Election - Maharashtra",
+    "2026-01-26": "Republic Day",
+    "2026-03-03": "Holi",
+    "2026-03-26": "Shri Ram Navami",
+    "2026-03-31": "Shri Mahavir Jayanti",
+    "2026-04-03": "Good Friday",
+    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2026-05-01": "Maharashtra Day",
+    "2026-05-28": "Bakri Id",
+    "2026-06-26": "Muharram",
+    "2026-09-14": "Ganesh Chaturthi",
+    "2026-10-02": "Mahatma Gandhi Jayanti",
+    "2026-10-20": "Dussehra",
+    "2026-11-10": "Diwali-Balipratipada",
+    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2026-12-25": "Christmas",
 }
+_HOLIDAY_YEARS = {int(k[:4]) for k in NSE_HOLIDAYS}
+_warned_years: set = set()
 
 WEEKEND_DAYS = [5, 6]  # Saturday=5, Sunday=6
 
@@ -84,9 +90,16 @@ def is_trading_holiday(dt: Optional[datetime] = None) -> tuple[bool, Optional[st
     if dt is None:
         dt = get_current_ist_time()
     
-    date_key = dt.strftime("%m-%d")
-    holiday_name = NSE_HOLIDAYS_2026.get(date_key)
-    
+    if dt.year not in _HOLIDAY_YEARS:
+        if dt.year not in _warned_years:
+            _warned_years.add(dt.year)
+            logger.warning(
+                f"No NSE holiday list for {dt.year} — treating only weekends as closed. "
+                f"Add {dt.year} dates to NSE_HOLIDAYS in market_hours.py."
+            )
+        return False, None
+
+    holiday_name = NSE_HOLIDAYS.get(dt.strftime("%Y-%m-%d"))
     return (holiday_name is not None), holiday_name
 
 
@@ -228,15 +241,16 @@ def get_trading_days_in_month(year: int, month: int) -> list[str]:
     return trading_days
 
 
-def is_market_open_simple() -> bool:
+def is_market_open_simple(dt: Optional[datetime] = None) -> bool:
     """
-    Simple check if market is open (for quick boolean checks).
-    
-    Returns:
-        bool: True if market is open, False otherwise
+    True only during the NORMAL session (9:15–15:30 IST) on a trading day.
+
+    Pre-market (9:00–9:15) and post-market (15:40–16:00) are NOT counted: no new
+    daily candle is forming then, so callers (partial-candle detection, futures
+    premium) must treat them as closed. `is_market_open()` still reports them.
     """
-    status = is_market_open()
-    return status["is_open"]
+    status = is_market_open(dt)
+    return status["is_open"] and status.get("session") == "normal_market"
 
 
 def get_market_status_summary() -> str:
@@ -269,3 +283,23 @@ def get_market_status_summary() -> str:
     lines.append("=" * 50)
     
     return "\n".join(lines)
+
+
+def expected_last_bar(now_ist) -> date:
+    """Newest FINISHED daily bar a healthy feed should have = the bar live scoring uses.
+
+    Trading day after 15:30 → today. Otherwise the previous trading day (weekends and
+    NSE_HOLIDAYS skipped). Shared by scan health warnings and live delivery lookup.
+    """
+    from datetime import time as _t, timedelta as _td
+
+    def _trading(d):
+        return d.weekday() < 5 and d.isoformat() not in NSE_HOLIDAYS
+
+    d = now_ist.date()
+    if _trading(d) and now_ist.time() >= _t(15, 30):
+        return d
+    d -= _td(days=1)
+    while not _trading(d):
+        d -= _td(days=1)
+    return d

@@ -12,7 +12,11 @@ SCORING_VERSION = int(os.getenv("SCORING_VERSION", "44"))  # 44: removed v43 RSI
 # Screener Settings
 MIN_CONFIDENCE_THRESHOLD = int(os.getenv("MIN_CONFIDENCE_THRESHOLD", "75"))
 MIN_CONFIDENCE_BULL = int(os.getenv("MIN_CONFIDENCE_BULL", "65"))  # lower threshold in confirmed bull (ADX>25 + above EMA50&200)
-MIN_CONFIDENCE_SWING = int(os.getenv("MIN_CONFIDENCE_SWING", "80"))  # data-confirmed optimal (May-02 sweep + 2y backtest: 80-90 band 36.3% WR vs 70-80 at 25%)
+MIN_CONFIDENCE_SWING = int(os.getenv("MIN_CONFIDENCE_SWING", "80"))  # data-confirmed optimal (May-02 sweep + 2y backtest: 80-90 band 36.3% WR vs 70-80 at 25%); re-checked on pullback 2026-11-16: 70 → HOLDOUT 54.5% vs 56.5% @80, keep 80
+# P3-2 (2026-11-28): swing hold period, ONE value for live tiers + sim default.
+# 3y nifty100 A/B: 7d HOLDOUT ₹+2,226 · 10d ₹+2,538 (60.7% WR) · 15d ₹−42 (50.8% WR).
+# Live used to try 7/10/15 and picked 15d on 37/40 stocks (bigger target → bigger R:R → won the rank).
+SWING_HOLD_DAYS = int(os.getenv("SWING_HOLD_DAYS", "10"))
 
 # Holding Period Settings (in days)
 DEFAULT_HOLDING_PERIOD = int(os.getenv("DEFAULT_HOLDING_PERIOD", "30"))  # 1 = BTST, 2-30 = short term
@@ -155,6 +159,11 @@ LONG_MIN_CONFIDENCE_LARGE_CAP = int(os.getenv("LONG_MIN_CONFIDENCE_LARGE_CAP", "
 REGIME_SIDEWAYS_ADJUSTMENT = int(os.getenv("REGIME_SIDEWAYS_ADJUSTMENT", "10"))
 REGIME_BEAR_ADJUSTMENT = int(os.getenv("REGIME_BEAR_ADJUSTMENT", "25"))  # Effectively filters bear market signals
 REGIME_CACHE_MINUTES = int(os.getenv("REGIME_CACHE_MINUTES", "60"))
+# Regime classifier (shared live + sim, P1-3). Bull needs ADX > BULL_MIN, bear ADX > BEAR_MIN.
+# Bear: sim used 20, live 25. A/B 2026-11-16 (nifty100 3y swing): HOLDOUT tie (56.7% ₹3,306 @20
+# vs 56.5% ₹3,363 @25), TRAIN 57.4→58.6% → 25 kept (= old live, symmetric with bull).
+REGIME_BULL_ADX_MIN = float(os.getenv("REGIME_BULL_ADX_MIN", "25"))
+REGIME_BEAR_ADX_MIN = float(os.getenv("REGIME_BEAR_ADX_MIN", "25"))
 
 # Relative Strength vs Nifty
 RS_LOOKBACK_BTST             = int(os.getenv("RS_LOOKBACK_BTST", "3"))
@@ -193,6 +202,8 @@ SWING_SR_PROXIMITY_PCT  = float(os.getenv("SWING_SR_PROXIMITY_PCT", "0.05"))
 # Floor=25 still too high for nifty50 in sideways/bear periods (ADX rarely exceeds 25).
 # Lowered to 20 — internal scoring_swing.py already penalizes ADX 20-25 (graduated reduction).
 SWING_ADX_FLOOR = int(os.getenv("SWING_ADX_FLOOR", "20"))
+# P5-10 (A/B switch): skip swing entry when buy price is within N×ATR of the stop. 0 = off.
+NEAR_STOP_GATE_ATR = float(os.getenv("NEAR_STOP_GATE_ATR", "0"))
 
 # Phase 9 — Futures Premium (BTST only)
 FUTURES_PREMIUM_HIGH          = float(os.getenv("FUTURES_PREMIUM_HIGH", "0.3"))   # >0.3% → +FUTURES_PREMIUM_BONUS_HIGH pts
@@ -206,8 +217,10 @@ FUTURES_DISCOUNT_PENALTY      = int(os.getenv("FUTURES_DISCOUNT_PENALTY",   "3")
 FUNDAMENTALS_WEAK_THRESHOLD   = int(os.getenv("FUNDAMENTALS_WEAK_THRESHOLD", "1"))   # score ≤ 1/5 = weak
 FUNDAMENTALS_WEAK_PENALTY     = int(os.getenv("FUNDAMENTALS_WEAK_PENALTY",   "10"))  # confidence pts deducted
 
-# Re-entry cooldown after SL exit (live scan)
-SL_REENTRY_COOLDOWN_DAYS      = int(os.getenv("SL_REENTRY_COOLDOWN_DAYS", "5"))
+# Re-entry cooldown after SL exit (live scan + sim). OFF (P3-4, 2026-11-28): 3y nifty100 A/B
+# 0d TRAIN ₹+3,838 / HOLDOUT ₹+2,919 · 5d ₹+3,646 / ₹+2,578 · 10d ₹+1,984 / ₹+2,458. Fires 1–2×/3y.
+# Live version also needed logged positions and wrongly counted trailing/breakeven profit exits.
+SL_REENTRY_COOLDOWN_DAYS      = int(os.getenv("SL_REENTRY_COOLDOWN_DAYS", "0"))
 SL_REENTRY_STOP_TOLERANCE     = float(os.getenv("SL_REENTRY_STOP_TOLERANCE", "0.02"))  # exit within 2% of hard stop = SL hit
 
 # Phase 6 — Delivery Z-Score
@@ -228,8 +241,11 @@ SLIPPAGE_PCT = float(os.getenv("SLIPPAGE_PCT", "0.001"))           # 0.1% each s
 
 # SL grace period for paper trading — SL ignored for first N days to allow recovery from noise
 SL_GRACE_DAYS = int(os.getenv("SL_GRACE_DAYS", "7"))  # simulation confirmed: 7d grace → 55.3% win rate vs 46.5% at 3d
-SL_GRACE_SOFT_BREACH = float(os.getenv("SL_GRACE_SOFT_BREACH", "0.03"))  # >3% below SL during grace → WATCH (not HOLD)
-SL_GRACE_HARD_BREACH = float(os.getenv("SL_GRACE_HARD_BREACH", "0.08"))  # >8% below SL during grace → EXIT immediately
+SL_GRACE_SOFT_BREACH = float(os.getenv("SL_GRACE_SOFT_BREACH", "0.015"))  # >1.5% below SL during grace → WATCH (not HOLD)
+# P1-7 (2026-11-27): disaster stop during grace. Live tracker EXIT + sim exit (broker order at SL×0.97 on day 1).
+# 3y nifty100 A/B (grace 7): off ₹7,555 worst −13.4% | 8% ₹6,195 worst −12.9% (never helped) |
+# 5% ₹6,896 worst −11.6% | 3% ₹6,299 worst −8.9%, HOLDOUT ₹2,975 vs off ₹2,993. Chosen 3% (risk-first).
+SL_GRACE_HARD_BREACH = float(os.getenv("SL_GRACE_HARD_BREACH", "0.03"))  # >3% below SL during grace → EXIT
 
 # Trailing stop — activates once position is up TRAILING_ACTIVATE_PCT%, trails TRAILING_STOP_PCT% below peak
 TRAILING_ACTIVATE_PCT = float(os.getenv("TRAILING_ACTIVATE_PCT", "6.0"))
