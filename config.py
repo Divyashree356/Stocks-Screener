@@ -155,6 +155,40 @@ if LONG_TECHNICAL_WEIGHT + LONG_MOMENTUM_WEIGHT + LONG_VOLUME_WEIGHT + LONG_FUND
 # Minimum confidence for large cap long signals — large caps track index, need stronger setup
 LONG_MIN_CONFIDENCE_LARGE_CAP = int(os.getenv("LONG_MIN_CONFIDENCE_LARGE_CAP", "75"))
 
+# ── Investment Mode (Phase 1: fundamentals archive + 2-stage scorer) ──────────────
+# 6mo+ long-term investment screener — replaces 20-30d long mode (see
+# docs/superpowers/specs/2026-08-04-long-term-investment-screener-design.md).
+# Not yet wired to screener.py/CLI — Phase 2. Defaults below are initial values,
+# to be tuned via investment_backtester.py once it exists, same workflow as every
+# other threshold in this file.
+
+INVESTMENT_DISCLOSURE_LAG_DAYS = int(os.getenv("INVESTMENT_DISCLOSURE_LAG_DAYS", "45"))
+
+# Stage 1 quality gate
+INVESTMENT_QUALITY_MIN_SCORE = int(os.getenv("INVESTMENT_QUALITY_MIN_SCORE", "3"))
+# out of 7 (was 5 pre-Finding-6; two multi-year checks -- debt trend + earnings
+# consistency -- were added but this threshold was deliberately left unchanged.
+# 3-of-7 (43%) vs the original 3-of-5 (60%) is untuned -- Phase 1 is not yet wired to
+# live scoring, so there's no data to calibrate against yet. Revalidate with a
+# backtest before Phase 2 wires this gate live. See scoring_investment.py.
+INVESTMENT_SECTOR_PE_TOLERANCE_PCT = float(os.getenv("INVESTMENT_SECTOR_PE_TOLERANCE_PCT", "20.0"))  # PE within +20% of sector avg = acceptable
+INVESTMENT_OWN_PE_BAND_MIN_DAYS = int(os.getenv("INVESTMENT_OWN_PE_BAND_MIN_DAYS", "126"))  # ~6mo trading days before own-PE-band check activates (fail-open below this)
+INVESTMENT_OWN_PE_BAND_MAX_PERCENTILE = float(os.getenv("INVESTMENT_OWN_PE_BAND_MAX_PERCENTILE", "70.0"))  # current PE must be <= this percentile of its own trailing history
+
+# Stage 2 entry-timing weights (must sum to 100)
+INVESTMENT_TECHNICAL_WEIGHT = int(os.getenv("INVESTMENT_TECHNICAL_WEIGHT", "40"))
+INVESTMENT_OWNERSHIP_WEIGHT = int(os.getenv("INVESTMENT_OWNERSHIP_WEIGHT", "35"))
+INVESTMENT_SECTOR_WEIGHT    = int(os.getenv("INVESTMENT_SECTOR_WEIGHT",    "25"))
+
+if INVESTMENT_TECHNICAL_WEIGHT + INVESTMENT_OWNERSHIP_WEIGHT + INVESTMENT_SECTOR_WEIGHT != 100:
+    raise ValueError("Investment Stage 2 weights must sum to 100")
+
+MIN_CONFIDENCE_INVESTMENT = int(os.getenv("MIN_CONFIDENCE_INVESTMENT", "65"))
+
+# Stage 2 percentile ranking is only meaningful with enough candidates -- below this,
+# even the best of a tiny eligible universe would score ~100 on relative rank alone.
+INVESTMENT_MIN_UNIVERSE_SIZE = int(os.getenv("INVESTMENT_MIN_UNIVERSE_SIZE", "5"))
+
 # Market Regime Settings
 REGIME_SIDEWAYS_ADJUSTMENT = int(os.getenv("REGIME_SIDEWAYS_ADJUSTMENT", "10"))
 REGIME_BEAR_ADJUSTMENT = int(os.getenv("REGIME_BEAR_ADJUSTMENT", "25"))  # Effectively filters bear market signals
