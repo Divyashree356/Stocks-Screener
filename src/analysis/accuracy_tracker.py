@@ -50,7 +50,8 @@ class AccuracyTracker:
         conn = get_db()
         try:
             with conn:
-                conn.execute("DELETE FROM signal_records WHERE source='live' OR source IS NULL")
+                # P4-3: upsert by id (INSERT OR REPLACE below). No delete-all: a failed or
+                # partial load used to wipe every live row on the next save.
                 seen = set()
                 deduped = []
                 for s in self._signals:
@@ -161,7 +162,8 @@ class AccuracyTracker:
                 time.sleep(0.3)
             try:
                 earliest = min(s.signal_date for s in signals)
-                latest_exit = max(s.signal_date + timedelta(days=s.holding_days) for s in signals)
+                # Fetch enough calendar days to cover N trading days (+ holidays)
+                latest_exit = max(s.signal_date + timedelta(days=s.holding_days * 2 + 7) for s in signals)
                 latest_exit = min(latest_exit, date.today())
 
                 ticker = yf.Ticker(symbol)
@@ -173,19 +175,20 @@ class AccuracyTracker:
                 hist.index = [d.date() if hasattr(d, "date") else d for d in hist.index]
 
                 for sig in signals:
-                    exit_limit = sig.signal_date + timedelta(days=sig.holding_days)
-                    # Drop rows with NaN OHLC (yfinance data glitches / partial bars) —
-                    # a NaN High/Low/Close silently loses every comparison, which used to
-                    # let a NaN Close slip through as a fake "expired" exit price.
-                    window = {
-                        d: row for d, row in hist.iterrows()
-                        if sig.signal_date <= d <= min(exit_limit, date.today())
+                    # P4-3: hold = N TRADING days after the signal day (was calendar days).
+                    # Drop rows with NaN OHLC (yfinance glitches / partial bars) — a NaN
+                    # silently loses every comparison and used to fake an "expired" exit.
+                    valid = sorted(
+                        d for d, row in hist.iterrows()
+                        if d >= sig.signal_date
                         and pd.notna(row["High"]) and pd.notna(row["Low"]) and pd.notna(row["Close"])
-                    }
+                    )
+                    after = [d for d in valid if d > sig.signal_date]
+                    window_days = [d for d in valid if d <= sig.signal_date] + after[: sig.holding_days]
 
                     resolved = False
-                    for day in sorted(window):
-                        row = window[day]
+                    for day in window_days:
+                        row = hist.loc[day]
                         both_hit = row["High"] >= sig.target_price and row["Low"] <= sig.stop_loss
                         if both_hit:
                             # Ambiguous same-day — conservative: SL
@@ -201,18 +204,12 @@ class AccuracyTracker:
                             resolved = True
                             break
 
-                    if not resolved and date.today() >= exit_limit:
-                        # Holding period over — exit at close on last day with valid data.
-                        # If every row in-window was NaN, leave pending rather than fabricate
-                        # an exit — better to retry next run than record a fake outcome.
-                        if window:
-                            last_day = max(window)
-                            last_close = float(window[last_day]["Close"])
-                            sig.update_outcome(last_close, last_day, "expired")
-                            resolved = True
-                        else:
-                            console.print(f"  [yellow]{symbol}: no valid OHLC in window — leaving pending[/yellow]")
+                    if not resolved and len(after) >= sig.holding_days:
+                        # Hold over — exit at the close of the Nth trading day after the signal.
+                        last_day = after[sig.holding_days - 1]
+                        sig.update_outcome(float(hist.loc[last_day]["Close"]), last_day, "expired")
                         resolved = True
+                    # Not enough valid bars yet (or all NaN) → stays pending, retried next run.
 
                     if resolved:
                         updated_count += 1

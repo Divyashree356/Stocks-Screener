@@ -73,6 +73,168 @@ _RS_LOOKBACK = {
 
 
 
+
+def _detect_partial_candle(df: pd.DataFrame, now_ist=None) -> bool:
+    """Is the last bar of `df` today's still-forming candle?
+
+    Only when the normal session is open AND the last bar is dated today (IST).
+    P1-4: the old low-volume guess (< 60% of 20d avg → "partial") was removed — when
+    the market is closed every bar is finished; the guess dropped ~21% of real bars
+    (quiet days) and scored on the day before. See _volume_may_be_updating for the
+    just-after-close info line.
+    """
+    return _has_forming_bar(df, now_ist)
+
+
+def _volume_may_be_updating(df: pd.DataFrame, now_ist=None) -> bool:
+    """Info only: 15:30–16:00 IST, last bar dated today, volume < threshold × 20d avg →
+    yfinance may still be filling today's volume. Never used to drop a bar."""
+    if df is None or len(df) < 2:
+        return False
+    from datetime import time as _t
+    from src.market.market_hours import get_current_ist_time
+    now_ist = now_ist or get_current_ist_time()
+    if _bar_date(df.index[-1]) != now_ist.date() or not (_t(15, 30) <= now_ist.time() < _t(16, 0)):
+        return False
+    avg = df["Volume"].rolling(20).mean().iloc[-1]
+    if pd.isna(avg) or avg <= 0:
+        return False
+    return bool(df["Volume"].iloc[-1] < avg * config.PARTIAL_CANDLE_VOLUME_THRESHOLD)
+
+
+def _bar_date(ts) -> date:
+    """IST calendar date of a bar timestamp (tz-aware → IST; naive = already local)."""
+    from src.market.market_hours import IST
+    t = pd.Timestamp(ts)
+    return (t.tz_convert(IST) if t.tzinfo else t).date()
+
+
+def _has_forming_bar(df: pd.DataFrame, now_ist=None) -> bool:
+    """Normal session open AND last bar is dated today → today's bar is still forming."""
+    if df is None or len(df) <= 1:
+        return False
+    from src.market.market_hours import get_current_ist_time, is_market_open_simple
+    now_ist = now_ist or get_current_ist_time()
+    return is_market_open_simple(now_ist) and _bar_date(df.index[-1]) == now_ist.date()
+
+
+def _stock_from_finished_bar(stock, finished_df: pd.DataFrame):
+    """Copy of `stock` with price/range/volume fields taken from the last FINISHED bar.
+
+    Mirrors how the sim builds its Stock (paper_trader.py ~310) so finished-bar
+    scoring sees exactly what the sim sees. Sector/industry/market cap kept.
+    """
+    import copy
+    last, prev = finished_df.iloc[-1], finished_df.iloc[-2]
+    price, prev_close = float(last["Close"]), float(prev["Close"])
+    avg20 = finished_df["Volume"].rolling(20).mean().iloc[-1]
+    avg20 = None if pd.isna(avg20) or avg20 <= 0 else float(avg20)
+    vol = float(last["Volume"]) if not pd.isna(last["Volume"]) else 0.0
+    out = copy.copy(stock)
+    updates = dict(
+        current_price=price,
+        previous_close=prev_close,
+        open_price=float(last.get("Open", price)),
+        day_high=float(last.get("High", price)),
+        day_low=float(last.get("Low", price)),
+        change=price - prev_close,
+        change_percent=(price - prev_close) / prev_close * 100 if prev_close else 0.0,
+        volume=int(vol),
+        avg_volume_20d=int(avg20) if avg20 else None,
+        volume_spike=(vol / avg20) if avg20 else None,
+    )
+    for k, v in updates.items():
+        setattr(out, k, v)
+    return out
+
+
+# Live-bar warning thresholds (display only — never block a signal)
+_DOWN_TODAY_WARN_PCT = -3.0
+_NEAR_STOP_FALLBACK_PCT = 1.0  # used only when ATR missing: live price < 1% above stop → noise warning
+
+
+def _merge_dual_bar(finished_sig, live_sig, live_stock, finished_df: pd.DataFrame):
+    """Combine the finished-bar signal (tested → decides BUY) with today's live bar.
+
+    Rules (P0-5, docs/flow-changelog.md):
+      - signal_type/confidence come ONLY from the finished bar. Today's move never
+        blocks or creates a BUY.
+      - entry + current price = live price; R:R recomputed from live entry against
+        the finished bar's stop/target levels.
+      - live bar passes BUY but finished doesn't → forming=True (shown as FORMING).
+      - today's move → warning lines only (down big, below SMA50, past stop/target).
+    """
+    if finished_sig is None and live_sig is None:
+        return None
+
+    scored_date = _bar_date(finished_df.index[-1]).isoformat()
+    live_price = round(float(live_stock.current_price), 2)
+
+    if finished_sig is None:
+        # Finished bar gave no viable trade (e.g. target too small) — surface the live
+        # view for visibility, but it is not a tested BUY.
+        out = live_sig.model_copy(deep=True)
+        out.forming = out.signal_type == "BUY"
+        out.forming_confidence = live_sig.confidence
+        if out.signal_type == "BUY":
+            out.signal_type = "WATCH"
+        out.scored_bar_date = None
+        out.reasoning = list(out.reasoning) + [
+            "No viable setup on the finished bar — this view is from today's live bar only (untested)"
+        ]
+        if out.forming:
+            out.reasoning.append(
+                f"FORMING: passes BUY on today's live bar (conf {live_sig.confidence}) — confirm after 3:30pm close"
+            )
+        return out
+
+    out = finished_sig.model_copy(deep=True)
+    out.scored_bar_date = scored_date
+    out.forming_confidence = live_sig.confidence if live_sig is not None else None
+    reasons = list(out.reasoning)
+    reasons.append(f"Scored on finished bar {scored_date} (today's bar still forming)")
+
+    # Live entry; stop/target levels stay from the finished-bar setup.
+    # risk_reward_ratio stays the TESTED (finished-bar) value — recomputing it from the
+    # live price against a stop that's now very close gave fake huge R:R (ABB 1:19.8,
+    # stop 0.5% away). Live R:R shown as info; near-stop → noise warning. Never blocks.
+    out.current_price = live_price
+    out.suggested_entry = live_price
+    sl, tgt = out.suggested_stop_loss, out.suggested_target
+    if sl is not None and tgt is not None and sl < live_price < tgt:
+        live_rr = (tgt - live_price) / (live_price - sl)
+        reasons.append(f"R:R at live price ₹{live_price:.2f}: 1:{live_rr:.2f} (tested R:R uses finished bar)")
+        gap = live_price - sl
+        atr = out.atr_value
+        near = gap < atr if atr else gap / live_price < _NEAR_STOP_FALLBACK_PCT / 100
+        if near:
+            gap_txt = f"{gap / atr:.1f}×ATR" if atr else f"{gap / live_price * 100:.1f}%"
+            reasons.append(
+                f"⚠ Live price only ₹{gap:.2f} ({gap_txt}) above stop ₹{sl:.2f} — "
+                "normal daily noise can hit it; live R:R not reliable"
+            )
+    else:
+        if sl is not None and live_price <= sl:
+            reasons.append(f"⚠ Live price ₹{live_price:.2f} at/below stop ₹{sl:.2f} today — setup broken intraday")
+        elif tgt is not None and live_price >= tgt:
+            reasons.append(f"⚠ Live price ₹{live_price:.2f} at/above target ₹{tgt:.2f} today — move already done")
+
+    chg = getattr(live_stock, "change_percent", None)
+    if chg is not None and chg <= _DOWN_TODAY_WARN_PCT:
+        reasons.append(f"⚠ Down {chg:.1f}% today (live)")
+    sma50 = finished_df["Close"].rolling(50).mean().iloc[-1] if len(finished_df) >= 50 else None
+    if sma50 is not None and not pd.isna(sma50) and live_price < float(sma50) <= float(finished_df["Close"].iloc[-1]):
+        reasons.append(f"⚠ Broke below SMA50 (₹{float(sma50):.2f}) today (live)")
+
+    if out.signal_type != "BUY" and live_sig is not None and live_sig.signal_type == "BUY":
+        out.forming = True
+        reasons.append(
+            f"FORMING: passes BUY on today's live bar (conf {live_sig.confidence}) — confirm after 3:30pm close"
+        )
+    out.reasoning = reasons
+    return out
+
+
 class BTSTScreener:
     """Stock screening engine with variable holding periods."""
 
@@ -88,11 +250,15 @@ class BTSTScreener:
         self.sector_strength = SectorStrength()
         # Track symbols where delivery % was unavailable (for CLI warnings)
         self.delivery_unavailable_symbols: set[str] = set()
+        # Review fix #3: which date each symbol's delivery came from; set when evening scan
+        # had to fall back to an earlier day (today's bhavcopy not published yet).
+        self._delivery_dates: dict = {}
+        self.delivery_lag_date = None
         # Store current market regime
         self.current_regime: dict = None
         # Mode-specific smart tiers (override class-level default)
         if mode == "swing":
-            self._smart_tiers = [7, 10, 15]
+            self._smart_tiers = [config.SWING_HOLD_DAYS]  # P3-2: sim-validated hold only
         elif mode == "long":
             self._smart_tiers = [20, 25, 30]
         elif mode == "auto":
@@ -109,13 +275,31 @@ class BTSTScreener:
         listing or a holiday gap before bulk_refresh catches up).
         """
         from src.data.delivery_history import get_latest_bulk_date, get_historical_delivery
+        clean = symbol.replace(".NS", "").replace(".BO", "")
+        # Review fix #3: delivery dated like the bar being scored (= sim). Evening scan → today's
+        # file (refresh loads it after ~18:00); before it's out → latest earlier day, flagged.
+        target = self._delivery_target_date()
+        if target is not None:
+            val = get_historical_delivery(clean, target)
+            if val is not None:
+                self._delivery_dates[clean] = target
+                return val
         bulk_date = get_latest_bulk_date()
-        if bulk_date is not None:
-            clean = symbol.replace(".NS", "").replace(".BO", "")
+        if bulk_date is not None and (target is None or bulk_date <= target):
             val = get_historical_delivery(clean, bulk_date)
             if val is not None:
+                self._delivery_dates[clean] = bulk_date
+                if target is not None and bulk_date < target:
+                    self.delivery_lag_date = bulk_date
                 return val
         return self.delivery_fetcher.get_delivery_percent(symbol)  # fallback: live
+
+    def _delivery_target_date(self):
+        try:
+            from src.market.market_hours import expected_last_bar, get_current_ist_time
+            return expected_last_bar(get_current_ist_time())
+        except Exception:
+            return None
 
     def set_holding_period(self, days: int):
         """Set the target holding period in days."""
@@ -161,9 +345,8 @@ class BTSTScreener:
             from src.analysis.fundamentals_fetcher import load_from_cache_only
             fundamentals_result = load_from_cache_only(symbol)
 
-        if exact_days:
-            return self._generate_signal_from_df(stock, history, self.holding_days, delivery_pct, earnings_date, fundamentals_result)
-        return self._best_tier_signal(stock, history, delivery_pct, earnings_date, self.holding_days, fundamentals_result)
+        return self._signal_dual_bar(stock, history, delivery_pct, earnings_date, self.holding_days,
+                                     fundamentals_result, exact_days=exact_days)
 
     # Tier representatives for smart-days evaluation
     _SMART_TIERS = [5, 15, 25]
@@ -215,10 +398,57 @@ class BTSTScreener:
             if clean not in self.delivery_unavailable_symbols:
                 self.delivery_unavailable_symbols.add(clean)
 
-        if exact_days:
-            return self._generate_signal_from_df(stock, df, holding_days, delivery_pct, earnings_date, fundamentals_result, fii_signal=fii_signal)
+        return self._signal_dual_bar(stock, df, delivery_pct, earnings_date, holding_days,
+                                     fundamentals_result, exact_days=exact_days, fii_signal=fii_signal)
 
-        return self._best_tier_signal(stock, df, delivery_pct, earnings_date, holding_days, fundamentals_result, fii_signal=fii_signal)
+    def _signal_dual_bar(
+        self,
+        stock: Stock,
+        df: pd.DataFrame,
+        delivery_pct: Optional[float],
+        earnings_date,
+        holding_days: int,
+        fundamentals_result=None,
+        exact_days: bool = False,
+        fii_signal: Optional[dict] = None,
+    ) -> Optional[BTSTSignal]:
+        """Entry point for live signals (scan + analyze). P0-5, docs/flow-changelog.md.
+
+        No forming bar (market closed, or no bar for today yet) → old single path.
+        Forming bar (9:15–15:30 and last bar dated today) → score twice:
+          1. finished bars only (df minus today) + Stock rebuilt from that bar
+             → decides BUY/HOLD/WATCH + confidence (what the sim validated)
+          2. full df incl. today's live bar → only for the FORMING flag
+        then _merge_dual_bar: live entry price, warnings, forming flag.
+        """
+        def _run(s, d, assume_complete):
+            if exact_days:
+                return self._generate_signal_from_df(
+                    s, d, holding_days, delivery_pct, earnings_date, fundamentals_result,
+                    fii_signal=fii_signal, assume_complete=assume_complete,
+                )
+            return self._best_tier_signal(
+                s, d, delivery_pct, earnings_date, holding_days, fundamentals_result,
+                fii_signal=fii_signal, assume_complete=assume_complete,
+            )
+
+        if not _has_forming_bar(df):
+            sig = _run(stock, df, assume_complete=False)
+            if sig is not None and len(df):
+                sig.scored_bar_date = _bar_date(df.index[-1]).isoformat()
+                if _volume_may_be_updating(df):
+                    sig.reasoning = list(sig.reasoning) + [
+                        "ℹ Today's volume looks low just after close — yfinance may still be updating; re-scan after 4pm"
+                    ]
+            return sig
+
+        finished_df = df.iloc[:-1]
+        if len(finished_df) < 2:
+            return _run(stock, df, assume_complete=False)
+        finished_stock = _stock_from_finished_bar(stock, finished_df)
+        finished_sig = _run(finished_stock, finished_df, assume_complete=True)
+        live_sig = _run(stock, df, assume_complete=True)
+        return _merge_dual_bar(finished_sig, live_sig, stock, finished_df)
 
     def _best_tier_signal(
         self,
@@ -229,8 +459,12 @@ class BTSTScreener:
         requested_days: int,
         fundamentals_result=None,
         fii_signal: Optional[dict] = None,
+        assume_complete: bool = False,
     ) -> BTSTSignal:
         """Score tier representatives, return the best viable signal.
+
+        assume_complete=True: treat df's last bar as finished (no partial-candle drop).
+        Used by _signal_dual_bar, which has already split finished vs live bars.
 
         Selection logic:
         1. Filter: min target 2%, regime-aware max tier (bear=15d, sideways=25d, bull=any)
@@ -280,6 +514,7 @@ class BTSTScreener:
                 precomputed_resistance=pre_resistance,
                 precomputed_rsi=_tier_rsi[holding_tier(days)],
                 fii_signal=_fii_signal,
+                assume_complete=assume_complete,
             )
             if sig is None:
                 continue
@@ -300,6 +535,7 @@ class BTSTScreener:
                 precomputed_resistance=pre_resistance,
                 precomputed_rsi=_tier_rsi[holding_tier(clamped_days)],
                 fii_signal=_fii_signal,
+                assume_complete=assume_complete,
             )
             if fallback is None:
                 return None
@@ -337,6 +573,7 @@ class BTSTScreener:
         precomputed_resistance: Optional[float] = None,
         precomputed_rsi: Optional[float] = None,
         fii_signal: Optional[dict] = None,
+        assume_complete: bool = False,
     ) -> BTSTSignal:
         """Generate trading signal from a single DataFrame.
 
@@ -386,19 +623,9 @@ class BTSTScreener:
 
         # --- Partial-candle detection (computed early: RS must use completed bar) ---
         # Today's intraday bar moves price/volume continuously during the session.
-        # Scoring uses the completed candle (yesterday) when today's volume is partial;
+        # Scoring uses the completed candle (yesterday) while today's bar is forming;
         # RS must do the same or its endpoint drifts every fetch → non-deterministic signals.
-        avg_vol = df['Volume'].rolling(20).mean().iloc[-1]
-        if pd.isna(avg_vol):
-            avg_vol = df['Volume'].mean()
-        # Market open → today's bar is always forming → never score off it (else confidence
-        # drifts every fetch as price/volume move, and the volume>60% heuristic flips
-        # mid-session). Closed → volume heuristic as fallback (stale data / half-day bars).
-        from src.market.market_hours import is_market_open_simple
-        is_partial_candle = len(df) > 1 and (
-            is_market_open_simple()
-            or latest['Volume'] < avg_vol * config.PARTIAL_CANDLE_VOLUME_THRESHOLD
-        )
+        is_partial_candle = (not assume_complete) and _detect_partial_candle(df)
         completed_row = df.iloc[-2] if is_partial_candle else latest
         completed_df = df.iloc[:-1] if is_partial_candle else df
 
@@ -408,17 +635,20 @@ class BTSTScreener:
         regime = self.get_market_regime()
         nifty_history = regime.get("nifty_history")
         if nifty_history is not None and not nifty_history.empty and len(completed_df) >= rs_lookback + 1:
-            # Normalize both indexes to tz-naive date-only before alignment.
-            # yf.download() returns UTC-based dates; yf.Ticker().history() returns IST.
-            # Stripping time component (not just tz) ensures isin() matches regardless of source.
+            # Normalize both indexes to tz-naive IST trading dates before alignment.
+            # yf.download() returns tz-naive local dates; yf.Ticker().history() returns
+            # IST midnight. Drop tz WITHOUT converting to UTC first — UTC turns IST
+            # midnight into 18:30 of the previous day and shifts every date back one.
             # Use completed_df (drops today's partial bar) so the RS endpoint is a closed
             # candle. Nifty endpoint auto-drops today too: nifty_tail aligns to stock dates
             # via isin(), and today's date is absent from completed_df.
             df_idx = completed_df.copy()
             if df_idx.index.tz is not None:
-                df_idx.index = df_idx.index.tz_convert("UTC").tz_localize(None)
+                df_idx.index = df_idx.index.tz_localize(None)
             df_idx.index = df_idx.index.normalize()  # floor to midnight
             nifty_idx = nifty_history.copy()
+            if nifty_idx.index.tz is not None:
+                nifty_idx.index = nifty_idx.index.tz_localize(None)
             nifty_idx.index = nifty_idx.index.normalize()
             # Align dates: only use trading days present in both series
             nifty_tail = nifty_idx[nifty_idx.index.isin(df_idx.index)].tail(rs_lookback + 1)
@@ -456,9 +686,9 @@ class BTSTScreener:
         if delivery_pct is not None:
             try:
                 from src.data.delivery_history import get_latest_bulk_date, get_delivery_zscore_as_of
-                bulk_date = get_latest_bulk_date()
-                if bulk_date is not None:
-                    delivery_zscore = get_delivery_zscore_as_of(clean_sym, bulk_date)
+                z_date = self._delivery_dates.get(clean_sym) or get_latest_bulk_date()  # same day as delivery_pct
+                if z_date is not None:
+                    delivery_zscore = get_delivery_zscore_as_of(clean_sym, z_date)
             except Exception:
                 pass
 
@@ -776,8 +1006,10 @@ class BTSTScreener:
                     f"Ascending flag: {flag_pole_pct:.1f}% pole + tight consolidation + volume dry-up (+{flag_bonus}pts)"
                 )
 
-        # Weak fundamentals gap-down risk filter (btst/swing only — long uses full scorer)
-        if eff_mode in ("btst", "swing"):
+        # Weak fundamentals gap-down risk filter (btst only — long uses full scorer).
+        # Swing removed (P3-5, 2026-11-28): scan never fetched fundamentals, analyze applied it only
+        # when cached, sim can't (no history) → random + untested. analyze still shows the info line.
+        if eff_mode == "btst":
             if (fundamentals_result is not None
                     and fundamentals_result.score is not None
                     and fundamentals_result.score <= config.FUNDAMENTALS_WEAK_THRESHOLD):
@@ -1009,8 +1241,8 @@ class BTSTScreener:
 
         Applies two adjustments:
         1. Tier-aware regime adjustment — bear hits long holds harder than short.
-        2. Delivery normalization — scales threshold when delivery data unavailable,
-           weighted by regime (bull=full credit, bear=minimal).
+        2. Delivery normalization (BTST only) — scales threshold when delivery data
+           unavailable, weighted by regime (bull=full credit, bear=minimal).
         """
         if tier == "short":
             bear_adj, sideways_adj = 10, 12
@@ -1032,11 +1264,10 @@ class BTSTScreener:
                 threshold = config.MIN_CONFIDENCE_BULL
 
         # Delivery normalization: lower threshold when delivery data unavailable.
-        if not delivery_available and mode in ("btst", "swing"):
-            max_achievable = (
-                100 - config.VOLUME_WEIGHT // 2 if mode == "btst"
-                else 100 - config.SWING_VOLUME_WEIGHT  # delivery = full swing volume weight
-            )
+        # BTST only. Swing removed (P3-3, 2026-11-28): sim never lowered the swing bar,
+        # so the old 80→72 drop was untested. Missing delivery = those 10 pts simply missing.
+        if not delivery_available and mode == "btst":
+            max_achievable = 100 - config.VOLUME_WEIGHT // 2
             full_scaled = int(threshold * max_achievable / 100)
             credit = self._DELIVERY_NORM_CREDIT.get(regime_name, 0.3)
             threshold -= int((threshold - full_scaled) * credit)
@@ -1177,7 +1408,15 @@ class BTSTScreener:
                     pass
             metadata[sym] = (stock, earnings_date, delivery_map.get(sym))
 
-        # 5. Score each symbol sequentially (pure CPU, no IO)
+        # 5. Score each symbol sequentially (pure CPU, no IO). FII fetched/stored ONCE here —
+        # without it _best_tier_signal wrote store_fii_today() per stock (×2 in dual-bar).
+        _fii = None
+        try:
+            from src.data.fii_fetcher import store_fii_today, get_fii_signal
+            store_fii_today()
+            _fii = get_fii_signal(lookback_days=5)
+        except Exception:
+            pass
         signals = []
         for sym in ns_symbols:
             history = bulk_history.get(sym)
@@ -1193,7 +1432,8 @@ class BTSTScreener:
                 if clean not in self.delivery_unavailable_symbols:
                     self.delivery_unavailable_symbols.add(clean)
 
-            sig = self._best_tier_signal(stock, history, delivery_pct, earnings_date, self.holding_days, fundamentals_map.get(sym))
+            sig = self._signal_dual_bar(stock, history, delivery_pct, earnings_date, self.holding_days,
+                                        fundamentals_map.get(sym), fii_signal=_fii)
             if sig:
                 sig.market_regime = regime
                 signals.append(sig)

@@ -94,6 +94,37 @@ def check_data_freshness(df: pd.DataFrame, symbol: str) -> dict:
     }
 
 
+
+def _fake_mask(df: pd.DataFrame) -> pd.Series:
+    """Flat (O=H=L=C) + zero-volume bar = yfinance placeholder on an NSE holiday (P4-4d)."""
+    return (
+        (df["Volume"].fillna(0) == 0)
+        & (df["High"] == df["Low"]) & (df["Open"] == df["Close"]) & (df["High"] == df["Close"])
+    )
+
+
+def drop_fake_bars(df: pd.DataFrame) -> pd.DataFrame:
+    """Single-symbol frame without holiday placeholder bars."""
+    if df is None or df.empty or not {"Open", "High", "Low", "Close", "Volume"} <= set(df.columns):
+        return df
+    return df[~_fake_mask(df)]
+
+
+def blank_fake_bars(data: pd.DataFrame) -> pd.DataFrame:
+    """Multi-symbol (MultiIndex columns) frame: set each symbol's placeholder rows to NaN."""
+    if data is None or data.empty or not isinstance(data.columns, pd.MultiIndex):
+        return drop_fake_bars(data)
+    data = data.copy()
+    for sym in data.columns.get_level_values(0).unique():
+        sub = data[sym]
+        if not {"Open", "High", "Low", "Close", "Volume"} <= set(sub.columns):
+            continue
+        mask = _fake_mask(sub)
+        if mask.any():
+            data.loc[mask, sym] = float("nan")
+    return data
+
+
 class StockDataFetcher:
     """Fetch historical OHLCV data using yfinance."""
 
@@ -167,6 +198,8 @@ class StockDataFetcher:
             actions=False,
             raise_errors=False,
         )
+        if interval == "1d":
+            df = drop_fake_bars(df)  # P4-4d: holiday placeholder bars
 
         if not df.empty:
             self.cache[cache_key] = (datetime.now(), df)
@@ -229,9 +262,9 @@ class StockDataFetcher:
             # yf.download with group_by='ticker' always returns MultiIndex columns
             # even for a single symbol — slice by sym to get flat (field-only) columns
             try:
-                df = data[sym].dropna(subset=["Close"])
+                df = drop_fake_bars(data[sym].dropna(subset=["Close"]))
             except KeyError:
-                df = data.dropna(subset=["Close"])
+                df = drop_fake_bars(data.dropna(subset=["Close"]))
             if not df.empty:
                 self.cache[f"{sym}_{period}_1d"] = (datetime.now(), df)
                 result[sym] = df
@@ -240,7 +273,7 @@ class StockDataFetcher:
         failed = []
         for sym in missing:
             try:
-                df = data[sym].dropna(subset=["Close"])
+                df = drop_fake_bars(data[sym].dropna(subset=["Close"]))
                 if not df.empty:
                     self.cache[f"{sym}_{period}_1d"] = (datetime.now(), df)
                     result[sym] = df

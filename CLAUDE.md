@@ -11,7 +11,7 @@ Smart stock filter. Downloads OHLCV, runs ~15 technical checks/stock. Each score
 - **Checks**: Volume (institutional footprint), Momentum (breakouts, RS vs Nifty), Technical (RSI/MACD/SMA), Pattern (candlestick, S/R).
 - **Gates** (block weak signals): Market regime (bear −25), Earnings (gap risk), VIX (>25 fear), R:R (reward ≥ 1.5–2× risk).
 - **Modes**: BTST (1–5d), Swing (7–15d, needs ADX>20), Long (20–30d, needs SMA200 rising, small-caps filtered).
-- **Smart Tiers**: tries multiple hold periods, picks best via `(confidence/threshold) × R:R`. Auto = all 9 tiers.
+- **Smart Tiers**: tries multiple hold periods, picks best via `(confidence/threshold) × R:R`. Auto = all 9 tiers. Swing = only `SWING_HOLD_DAYS` (10, P3-2).
 - **Confidence ≠ probability**. 85 = "setup strong across checks", not 85% win chance. Every signal has ATR stop-loss.
 
 ## Developer Persona
@@ -49,7 +49,7 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 
 **`client.py` — StockClient**: coordinates fetchers, central cache (5min stocks, 24h indices). Price fallback: `fast_info.last_price` → `info.currentPrice` → `info.regularMarketPrice`. `fetch_stock_fast()` = fast_info + DB metadata. `fetch_meta_bulk()` = parallel (10 workers) + SQLite cache (`stock_meta`, daily TTL).
 
-**`stock_fetcher.py` — StockDataFetcher**: OHLCV via `yf.download()` (bulk multi-symbol), fallback sequential `yf.Ticker().history()`. Cache 2h daily / 5min intraday. `check_data_freshness()` flags stale (>30h weekday, >72h weekend). Partial candle: if today vol < 60% of 20d avg → use yesterday's completed candle.
+**`stock_fetcher.py` — StockDataFetcher**: OHLCV via `yf.download()` (bulk multi-symbol), fallback sequential `yf.Ticker().history()`. Cache 2h daily / 5min intraday. `check_data_freshness()` flags stale (>30h weekday, >72h weekend). Partial candle: only a bar dated today during market hours is forming (P1-4: volume guess removed).
 
 **`index_fetcher.py` — IndexFetcher**: NSE constituents via `nse.listEquityStocksByIndex()`. Fallback: valid cache (7d) → stale cache (1y) → hardcoded Nifty 50. NSE blocks 403/404 permanently (not rate-limit) → stale cache is primary. `classify_market_cap()`: Nifty100=large, Midcap150=mid, else small.
 
@@ -61,7 +61,8 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 - `get_delivery_trend_score()`: long mode only, 20d accumulation trend.
 - `bulk_refresh_delivery()`: 1 HTTP call/day refreshes all symbols (live); 130d backfill first run.
 - `bootstrap_bulk(symbols, start_date)`: sim path. Backfills full-market bhavcopy from `start_date−90d` (day-1 trades get baseline) → today. Stores ALL EQ symbols (sim+live share one store). Applies completeness guard.
-- Retention `_DELIVERY_RETENTION_DAYS=730` (2y, for sim). Prune uses it (was 85d, too short).
+- Retention `_DELIVERY_RETENTION_DAYS=1460` (4y: 3y sim + 90d warmup). Every live scan's refresh prunes with it — 2y silently deleted sim TRAIN data (2026-11-28).
+- Live delivery is dated like the scored bar (`expected_last_bar`); evening scan before ~18:00 uses the previous day + prints an ℹ re-scan line. Refresh fetches today's file after 18:00; skips with no network when up to date; only retries missing files ≤7 days old.
 - Completeness guard `_MIN_BHAVCOPY_EQ_ROWS=1500`: partial files (~100 rows despite HTTP 200) not marked done → refetch. `any_incomplete` holds `last_refresh` back for same-day retry. Applied in both refresh + bootstrap.
 
 **Other fetchers**:
@@ -69,7 +70,7 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 - `earnings_fetcher.py`: NSE board meeting dates → yfinance calendar fallback.
 - `vix_fetcher.py`: India VIX from NSE (long mode suppression gate).
 - `news_fetcher.py`: headlines (unused in scoring, for LLM enrichment).
-- `fii_fetcher.py`: FII cash net flow. `store_fii_today()` persists, `get_fii_signal(lookback_days=5)` → dict (penalty, consecutive_selling, net_5d). Sustained net selling → penalty. All modes, **live-only** (sim blind).
+- `fii_fetcher.py`: FII cash net flow. `store_fii_today()` persists under **NSE trade date** (not scan date), `get_fii_signal(lookback_days=5)` → dict (penalty, consecutive_selling, net_5d), date-windowed, stale >4d → neutral. Swing: caution line only (not subtracted). **Live-only** (sim blind).
 
 ### Core (`src/core/`)
 
@@ -86,7 +87,7 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
   4. Sector strength: ±3.
   5. Market breadth penalty (few stocks above SMA20).
   6. RS gate: must beat Nifty for BUY in sideways/bear.
-  7. Weak fundamentals: −10 btst/swing if ≤1/5.
+  7. Weak fundamentals: −10 btst only if ≤1/5 (swing removed P3-5).
   8. R:R gate: penalty if below floor (1.8 btst, 1.5 swing, 2.0 long).
   9. ADX floor (swing): <20 → force HOLD.
   10. VIX gate (swing): >25 force HOLD, >20 −10.
@@ -107,7 +108,7 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 > **⚡ ENTRY MODEL (v40, DEFAULT = PULLBACK).** Two scorers, one flag `SWING_PULLBACK_ENABLED` (default **true**). The breakout detail below is the **fallback** (flag=false). The journey: breakout-on-nifty50 was structurally **break-even** — every knob exhausted (entry scoring = ceiling effect; exit mechanics = whipsaw, both dead; see `data/sim_results/2026-06-05_*`). Root cause: nifty50 is too clean (scores can't separate) AND mean-reverts (caps winners, whipsaws stops). **Fix = the UNIVERSE, not the knobs.** nifty100 (adds next50) restores dispersion → scores discriminate → pullback (buy the leader dipping to a rising MA, *with* mean-reversion) finally has edge + enough setups. Validated 3y walk-forward (2026-06-08): HOLDOUT pullback 60.3% WR / +0.64% per-trade / ₹+7,397 vs breakout 51.5% / +0.09% / ₹+4,433 — wins WR + per-trade + total P&L + generalizes (Δ+1.6pp vs −5.6pp), regime-robust (flat in bull, outperforms in bear). **Pullback STARVES on nifty50 (~22 trades/2y) — needs nifty100** (now the default swing universe). NOT levers: RS filter (wins≈losses RS), tighter knife-depth (nifty50-only), exit surgery (dead). Detail: `data/sim_results/2026-06-08_swing_pullback_nifty100_validated.md`.
 >
 > **Pullback scorer** (`_calculate_pullback_momentum` + pullback branches in `calculate_swing_technical_score`): Momentum — proximity to rising EMA20/SMA50 (PRIMARY: at support + above SMA50 = full; extended above = penalty), uptrend confirm (rising 50d+200d), RSI turn-up (cooled 40–52 band + RSI_Slope>0), RS. Technical — cooled RSI (≥40) NOT penalized (it's the setup), MACD turn-up rewarded, range near SUPPORT rewarded (near resistance penalized), ADX only killed <12 (cooling = the dip). **Falling-knife guard** `pullback_uptrend_guard` (shared live+sim, no drift): needs 221 bars; rejects unless price ≥ rising SMA50, rising SMA200, RS>0, dip ≤ `SWING_PULLBACK_MAX_DEPTH_PCT` (15) below 60d high. **Stop** SMA50-anchored (`get_dynamic_target(pullback_mode=True)`): SL just below SMA50, floor 1×ATR, cap atr_cap — tighter than generic ATR → better R:R. Still gated by ADX floor (20) + all post-scoring gates → pullback buys "cooling-but-not-dead" trends.
-- *Volume (max 10, delivery-only)*: Spike **ZEROED** (v25 sim — loss predictor, wins 2.3 vs losses 4.4). Accum **ZEROED** (v26–28 — wins 6.4 vs losses 7.1–7.3, 3 runs). Delivery (0–10, SOLE component, z-score path + fixed fallback). **Sim now scores delivery from bhavcopy DB** (Task 3 — `bootstrap_bulk` backfills incl 90d baseline). Previously sim got delivery=0, scored out of 90 — fixed. Needs sim range bootstrapped (`simulate` does auto).
+- *Volume (max 10, delivery-only)*: Spike **ZEROED** (v25 sim — loss predictor, wins 2.3 vs losses 4.4). Accum **ZEROED** (v26–28 — wins 6.4 vs losses 7.1–7.3, 3 runs). Delivery (0–10, SOLE component, z-score path + fixed fallback). Missing delivery → bar NOT lowered for swing (P3-3; btst still normalizes). **Sim now scores delivery from bhavcopy DB** (Task 3 — `bootstrap_bulk` backfills incl 90d baseline). Previously sim got delivery=0, scored out of 90 — fixed. Needs sim range bootstrapped (`simulate` does auto).
 - *Momentum (max 35)*: 60d high prox (65% ≈ 23pts, PRIMARY): at/above=65%, −3%=45%, −7%=15%, below−15%=−15%. 5d trend (35%/25%/12%/−25%): >4% full, >2% healthy, >0.5% mild, flat 0, <−1% penalty. ATR-norm 1d move **ZEROED** (loss predictor — chasing). Consolidation breakout **ZEROED** (momentum universe has expanding ATR, never fires). RS vs Nifty (lookback 5d: +5/+4/+3/+2/−2/−3). RSI slope bonus +3 (rising >3.0, sideways/bear).
 - *Technical (max 40)*: RSI trending zone (45% = 18pts): 55–65 ideal, 65–75 partial, 50–55 early, >75 negative, <40 hard negative. MACD histogram (30% = 12pts). SMA50 align (35% = 14pts): >5% above+rising full, >2% partial, flat minimal, below negative. SMA200 slope (20% = 8pts): >1% bull, 0.2–1% gentle, −0.2..0.2 flat, <−1% bear. ADX <20 → technical=0. ADX cross-20 bonus +3. ADX exhaustion penalty −3 (falls ≥10 from peak ≥35).
 - *Pattern (max 15)*: close position (6pts: top quarter full, top half partial). Trend align (6pts: >SMA50 +4, >EMA20 +2, <SMA50 −3). Candlestick bonus (3pts: inside bar/bullish engulfing/hammer, best counts; **hammer suppressed in uptrend** = hanging man). Bearish reversal penalty (doji/shooting star/bearish engulfing at resistance). **Distribution hard gates (v32)**: hanging man / doji / evening star at resistance → force HOLD (live) / reject (sim). Swing only, all regimes. Evening star needs `near_resistance` guard (cut false positives 40% midcap).
@@ -132,20 +133,20 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 
 ### Analysis (`src/analysis/`)
 
-- **`market_regime.py` — RegimeDetector**: Bull = Nifty > EMA50 & EMA200, ADX>25; Bear = < both, ADX>25; Sideways else. PCR adds ±5 to threshold. Cache in-mem (60min) → disk (5min) → last-known. Nifty history returned for RS (tz-stripped).
+- **`market_regime.py` — RegimeDetector**: rule = `classify_regime()` (shared with sim, P1-3). Bull = Nifty > EMA50 & EMA200, ADX>`REGIME_BULL_ADX_MIN`(25); Bear = < both, ADX>`REGIME_BEAR_ADX_MIN`(25); Sideways else. Finished bar only; EMA adjust=False. PCR adds ±5 to threshold. Cache in-mem (60min) → disk (5min) → last-known. Nifty history returned for RS (tz-stripped).
 - **`accuracy_tracker.py`**: live outcomes vs actuals, correlates component scores with WR, finds predictive sub-scores.
 - **`fundamentals_fetcher.py`**: Screener.in scrape + yfinance fallback. 0–5 score (PE, D/E, ROE, promoter holding). ROE fallback `eps/bookValue`. Cache `stock_meta` daily.
 
 ### Trading (`src/trading/`)
 
-- **`position_tracker.py` — PositionTracker**: SQLite `positions`. Daily refresh (prices, trailing stops, P&L, days held). Exit: hard SL, trailing SL (activates +6%), target, time expiry. Pyramid: adds +4% (50% size), max 25% capital/stock. SL grace 7d.
+- **`position_tracker.py` — PositionTracker**: SQLite `positions`. Daily refresh (prices, trailing stops, P&L, days held). Exit: hard SL, trailing SL (activates +6%), target, time expiry. Pyramid: adds +4% (50% size), max 25% capital/stock. Re-entry cooldown OFF (P3-4). SL grace 7d; during grace EXIT if >3% below SL (`SL_GRACE_HARD_BREACH`, P1-7).
 - **`position_sizer.py` — PositionSizer**: confidence multiplier (0.5/0.75/1.0). Max 8% capital/trade, 60% deployed, 8 open. Min ₹10,000.
 - **`recovery_analyzer.py`**: underwater positions → HOLD/AVERAGE/WAIT/EXIT. Considers loss depth, days left, fundamentals, regime, sector.
 
 ### Market Context (`src/market/`)
 
 - **`sector_strength.py` — SectorStrength**: sector vs Nifty (30d return). Dual cache in-mem (30min) + disk. **Must pass BOTH sector AND industry** to `get_adjustment()` (industry priority). Asymmetric: −5 weak (below SMA20), +3 strong (above SMA50).
-- **`breadth.py` — MarketBreadth**: advance/decline, % above SMA20. Penalty when weak (distribution).
+- **`breadth.py` — MarketBreadth**: % of current Nifty50 (IndexFetcher, live-first) above SMA20, finished bar. Shared `breadth_series/pct/penalty` with sim (P1-5). −5 <40%, −10 <25%.
 - **`events_calendar.py`**: F&O expiry, RBI, Fed, Budget. Earnings proximity.
 
 ### CLI (`src/cli/`)
@@ -183,7 +184,7 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 3. Price fallback: `fast_info.last_price` → `info.currentPrice` → `info.regularMarketPrice`.
 4. Delivery% live-only — backtest uses 0 (NOTE: superseded — sim now reads bhavcopy DB, v34).
 5. RSI warmup needs 3mo data (14+ candles Wilder's).
-6. Partial candle: vol < 60% 20d avg → yesterday's candle. RS also drops today's partial (both anchored last closed, v33).
+6. Partial candle: market open (9:15–15:30) + last bar dated today → **dual-bar** (`_signal_dual_bar`): finished bar decides BUY/confidence, live bar only sets entry price, ⚠ warnings, `forming` flag (FORMING list). Closed → last bar always finished (P1-4 removed the vol < 60% guess; 15:30–16:00 low vol → info line only). Flow changes logged in `docs/flow-changelog.md`.
 7. Delivery source: bhavcopy (completed day), not intraday. `record_delivery` not called in live scan (v34).
 8. Sector strength: pass BOTH sector AND industry.
 9. Auto mode fetches 1y OHLCV (SMA200). BTST/swing fetch 3mo.
@@ -193,7 +194,7 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 
 1. `scoring_long.py` docstring fixed (was "Tech35/Fund30/Mom20/Vol15"). config = Tech30/Mom40/Vol20/Fund10. **Trust config.py.**
 2. `models/signals.py`: `delivery_score` actual max ~17 (Pydantic `le=20` for flex).
-3. **FIXED (v41, bug 9)**: tiered target caps `MAX_TARGET_*_SHORT/MID/LONG` in `get_dynamic_target()` — all 3 callers (screener/paper_trader/position_tracker) now pass `market_cap_category`, so mid/small-caps get their wider caps. Was defaulting large_cap → mid/small winners capped short, SLs too tight. Inert on nifty100 (all ≥₹2T); bites on mid/small universes.
+3. **FIXED (v41, bug 9)**: tiered target caps `MAX_TARGET_*_SHORT/MID/LONG` in `get_dynamic_target()` — all 3 callers (screener/paper_trader/position_tracker) now pass `market_cap_category`, so mid/small-caps get their wider caps. Was defaulting large_cap → mid/small winners capped short, SLs too tight. NOT inert: 54/100 nifty100 stocks are <₹2T → mid caps. Sim now mirrors this for all modes (P1-2, 2026-11-11; was long-only → sim swing always large caps).
 4. Signal persistence gate removed; `scan_persistence.py` already deleted (prior cleanup).
 5. Long small-cap filter: < ₹20B → `return None`.
 6. **FIXED (v41, bug 9)** — see #3 (was: screener passed `support_level=` but omitted `market_cap_category`).
@@ -241,6 +242,7 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 - **2026-06-08 swing PULLBACK validated (v40, nifty100 3y walk-forward)**: pullback entry now DEFAULT swing. HOLDOUT 60.3% WR / +0.64% per trade / ₹+7,397 vs breakout 51.5% / +0.09% / ₹+4,433 — wins WR + per-trade + total P&L (1/3 the trades) + generalizes (Δ+1.6pp vs breakout −5.6pp). Regime-robust: bull train flat (doesn't chase), bear holdout outperforms (downside protection). Breakout *lost ₹10.6k buying 60d-highs in a +7.3% bull year*. Root unlock = **universe (nifty100 dispersion), not knobs** — reverses "pullback shelved" + "don't expand". Details: `data/sim_results/2026-06-08_swing_pullback_nifty100_validated.md`. NOT the lever: RS filter (wins≈losses RS), tighter knife-depth (nifty50-only), exit mechanics (dead). nifty50 starves pullback (~22 trades/2y).
 - **Didn't work**: ADX floor 20→25 worsened WR; pivot proximity replacement regressed; consolidation breakout recalibration never fires (ATR expansion in momentum universe, 0.70 unreachable, min observed ~0.76); universe expansion degraded.
 - **2026-06-15 pullback trend-RS gate (REJECTED, not shipped)**: hypothesis — pullback gates (falling-knife guard + signal-type RS gate) use 5d "dip-RS" which goes negative *by design* during the dip, so a 20d trend-RS should unblock good pullbacks wrongly rejected. A/B nifty100 3y: variant gave **+26% more HOLDOUT signals (73→92) but −3.8pp WR (60.3→56.5), lower per-trade (+0.66→+0.50%), lower P&L both splits**. The extra dips the 5d RS blocks are genuinely *worse* trades — short RS earns its keep. Loosening RS dilutes with marginal trades. Don't re-attempt RS-loosening (variants 2/3 = harder loosening → expected worse). Conclusion: RS gate is NOT the cause of sparse signals; quiet days = genuinely few qualifying pullbacks (correct conservatism).
+- **2026-11-28 near-stop entry gate (P5-10, REJECTED)**: skipping buys within 1×ATR of stop looked great in the trade split (47.8% vs 64.5% WR) but A/B HOLDOUT fell ₹2,919 → ₹1,807. Freed slots go to other marginal trades. Split tables ≠ removal effect — always A/B.
 - **Sideways/bear**: all 8 losses from sideways/bear; −10 penalty insufficient — needs heavier filter.
 - **Pattern score saturation**: non-discriminating at 10–12pts (wins + losses), low predictive power.
 - **2026-06-02 v34 honest baseline**: 221 trades, ~48% WR. Only trustworthy after DB purge.
@@ -249,6 +251,30 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 - **Root lesson (A1+A2)**: DB band tables LIE — capital-reshuffle (A1) + version-mixing (A2). Only `--overfit-check` (fresh single-version in-memory PaperTrader) is honest. Retire band-table analysis.
 - **DB hygiene (2026-06-02)**: purged 2858 untrustworthy sim rows (2529 NULL + 329 orphan v35). 3275 → 417 clean. Backup kept.
 - **NSE library v2.1.2 broken**: delivery was 0 in all prior sims; v3.0.0 fixed historical delivery.
+
+---
+
+## Swing Audit (2026-11-08 → 11-11)
+
+**Trigger**: `btst scan --mode swing` gave no BUYs for a long time. **Root answer**: mostly a genuinely quiet market. The sim scorer on the same days also topped out around 58, and the bull bar (80) is stricter than sideways (70). Several real bugs made it worse; they're now fixed.
+
+**Files**: to-do list = `docs/superpowers/plans/2026-11-08-swing-audit-actionables.md` (P0→P6, tick boxes). Every flow change (what/why/where/how to spot/undo) = **`docs/flow-changelog.md`**, so check it first when output looks odd. Workflow agreed with user: one item at a time → plan → OK → TDD → full pytest → real-data check → tick + log.
+
+**Done (all P0, no scoring-version bump, bug fixes only)**:
+- Header shows the real BUY bar. When there's no BUY, the footer shows a "Closest" near-miss list (conf, bar, gap, RS, blocker).
+- **P0-1** RS vs Nifty was off by one day (IST→UTC shift). Now uses `tz_localize(None)`; regime disk cache key `regime:nifty:v2`.
+- **P0-2** Delivery is fetched at any hour (was market-hours only → evening scans had delivery=None, bar 80→72).
+- **P0-3** `NSE_HOLIDAYS` = real 2026 list from NSE `/api/holiday-master?type=trading`, keyed `YYYY-MM-DD`. Unknown year → weekends only + warning. **Yearly: add next year's dates.**
+- **P0-4** `is_market_open_simple()` = normal session only (9:15–15:30). The last bar counts as forming only if dated today.
+- **P0-5** **Dual-bar scoring** (`_signal_dual_bar`): during market hours the finished bar decides BUY/confidence (= sim). The live bar only sets entry price, ⚠ warnings (info only, never block) and the `forming` flag → FORMING list. User rule: **never miss trades because of today's move.** Replay on 99 stocks: old code differed from the evening scan on 52/99; new code on 0/99.
+- **P0-6** `pullback_uptrend_guard` is NaN-safe: drops NaN rows, then rejects if still NaN. Shared with the sim → tiny sim shift (SOLARINDS/SIEMENS after 2026-01-15).
+- **P0-7** FII saved under NSE's trade date, the cache keeps DII, and the signal is windowed by date (stale >4d → neutral). Old 58 rows wiped (backup deleted 2026-11-28); history restarts 2026-11-09.
+
+**Known live vs sim differences (open, on the list)**: universe 250 vs nifty100 (P3-1, deferred by user → P5-11 cap-aware idea). FII/earnings are live-only (weak-fundamentals no longer applies to swing).
+
+**User trading routine (advised)**: scan after 3:30pm (finished bar = tested signal) → next morning check the open vs entry (skip if near the target or below the stop; this check is **not** in code) → day 1 place broker SL at signal stop × 0.97 (grace disaster stop, P1-7) → day 8 move it to the signal stop. All bars are **daily** (no intraday data anywhere).
+
+**P1-1 done** (sim entry regime/VIX use bars < D; exits keep D). **P1-2 done** (sim mcap all modes; `_SIM_FLOW_VERSION` in sim cache key — bump when sim flow changes cached fields). **P1-5 done** (shared breadth rule; live Nifty50 names; sim in-memory, no DB). **P1-4 done** (low-volume partial guess removed live+sim). **P1-3 done** (shared `classify_regime` in `market_regime.py`; live classifies on finished bar; `REGIME_BULL/BEAR_ADX_MIN`=25). **P1-6 done** (sim buys at D open, gap fills, same-day exits, near-stop measure). **P1-7 done** (grace 7d kept + disaster stop 3% below SL, sim + tracker; `SL_GRACE_HARD_BREACH`=0.03). **P2 done** → baseline `data/sim_results/2026-11-27_swing_p2_honest_baseline.md` (HOLDOUT 60 / 61.7% / +0.16% / ₹+2,975; full 3y 233 / 59.7% / ₹+7,436, DD ₹−8,933). All later A/B compares to it, not v40. **P3-2 done** (live swing pinned to `SWING_HOLD_DAYS`=10; 15d lost money in sim). **P3-3 done** (swing bar not lowered when delivery missing). **P3-4 done** (re-entry cooldown OFF, `SL_REENTRY_COOLDOWN_DAYS`=0). Same-day sim noise ≈ ±₹500. **P3-5 done** (weak-fundamentals −10 now BTST only). P3 complete (P3-1 deferred). **P5-10 rejected** (near-stop entry gate: 1×ATR TRAIN ↑ but HOLDOUT −₹1.1k; switch `NEAR_STOP_GATE_ATR`=0 off). **P4 done** (P4-1 38 phantom delivery days purged + DATE1 guard; P4-2 rename aliases; P4-3 live outcome tracker; P4-4 data-path fixes incl. holiday fake bars, scan health warnings; P4-5 housekeeping). **Baseline v2** (post-P4, same file): TRAIN 170 / 59.4% / ₹+4,724 · HOLDOUT 65 / 64.6% / ₹+5,948 · full 238 / 60.5% / ₹+9,564. Delivery retention now 4y (2y was pruning sim data on every live scan). **Next**: P5 experiments (P5-1 suggested). Nothing committed yet (branch `long-mode-changes`).
 
 ---
 
@@ -360,7 +386,7 @@ CLI (src/cli/) → Analysis (src/analysis/) → Core (src/core/) → Data (src/d
 
 Entry: `scan`/`analyze` → `_generate_signal_from_df()`. Data: live `Stock` (market_cap, sector, industry) + OHLCV w/ precomputed indicators.
 
-**Gate order**: 1. Long VIX pre-gate (suppress before scoring). 2. Base scoring. 3. ATR volatility (−5/−10). 4. Sector (−5/+3). 5. Breadth. 6. Earnings (−10 approaching, force HOLD inside). 7. Reasoning lines (delivery z, RS, futures premium, consolidation). 8. Ascending flag (+3 bull, +1 sideways). 9. Weak fundamentals (−10 btst/swing if ≤1/5). 10. R:R (proportional). 11. Signal type (`_determine_signal_type` w/ RS gate). 12. Earnings force HOLD (2nd check). 13. Swing ADX floor (<20 force HOLD). 14. Swing VIX (>25 HOLD, >20 −10). 15. Long large-cap (<75 force HOLD). 16. FII (sustained net selling penalty, live-only).
+**Gate order**: 1. Long VIX pre-gate (suppress before scoring). 2. Base scoring. 3. ATR volatility (−5/−10). 4. Sector (−5/+3). 5. Breadth. 6. Earnings (−10 approaching, force HOLD inside). 7. Reasoning lines (delivery z, RS, futures premium, consolidation). 8. Ascending flag (+3 bull, +1 sideways). 9. Weak fundamentals (−10 btst only if ≤1/5; swing removed P3-5). 10. R:R (proportional). 11. Signal type (`_determine_signal_type` w/ RS gate). 12. Earnings force HOLD (2nd check). 13. Swing ADX floor (<20 force HOLD). 14. Swing VIX (>25 HOLD, >20 −10). 15. Long large-cap (<75 force HOLD). 16. FII (sustained net selling penalty, live-only).
 
 **Update rule**: new gate → add at correct position in `_generate_signal_from_df()`.
 
@@ -399,4 +425,4 @@ Entry: `simulate` → `run()` → `_try_open_tier()`. Data: historical OHLCV (no
 - **Technical (40)** — RSI trending zone (18), MACD histogram (12), SMA50 align (14), SMA200 slope (8). ADX<20 → technical=0. ADX cross-20 +3, exhaustion −3.
 - **Pattern (15)** — close position (6), trend align (6), candlestick bonus (3), bearish reversal penalty.
 
-**2. Post-Scoring (in order)**: 1. Regime (sideways −10, bear −25). 2. ATR (−5/−10). 3. Sector (±3). 4. Breadth. 5. Earnings (−10 approaching, HOLD inside). 6. Ascending flag (bull full, sideways partial, bear 0). 7. Weak fundamentals (≤1/5 −10). 8. R:R (below 1.5 floor penalty). 9. RS gate (beat Nifty for BUY sideways/bear). 10. Distribution gate (hanging man/doji/evening star at resistance → force HOLD). 11. VIX (>25 HOLD, >20 −10). 12. ADX floor (<20 HOLD). 13. FII (sustained net selling, live-only sim blind).
+**2. Post-Scoring (in order)**: 1. Regime (sideways −10, bear −25). 2. ATR (−5/−10). 3. Sector (±3). 4. Breadth. 5. Earnings (−10 approaching, HOLD inside). 6. Ascending flag (bull full, sideways partial, bear 0). 8. R:R (below 1.5 floor penalty). 9. RS gate (beat Nifty for BUY sideways/bear). 10. Distribution gate (hanging man/doji/evening star at resistance → force HOLD). 11. VIX (>25 HOLD, >20 −10). 12. ADX floor (<20 HOLD). 13. FII (sustained net selling, live-only sim blind).

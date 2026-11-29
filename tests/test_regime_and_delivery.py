@@ -253,6 +253,35 @@ class TestRegimeDiskCacheRoundtrip:
         assert "Close" in rest_hist.columns
         assert abs(rest_hist["Close"].iloc[0] - orig_hist["Close"].iloc[0]) < 0.01
 
+    def test_ist_dates_not_shifted_back_a_day(self):
+        """^NSEI bars come back as IST midnight. nifty_history must keep that IST date.
+
+        Bug: tz_convert("UTC") turned IST midnight into 18:30 of the previous day, so
+        normalize() relabeled every Nifty bar one trading day early (Nov 6 close filed
+        under Nov 5). Stock OHLCV from yf.download is tz-naive local dates, so RS
+        compared stock day D-1 against Nifty day D.
+        """
+        df = _make_nifty_df(250)
+        df.index = df.index.tz_localize("Asia/Kolkata")
+        last_ist_date = df.index[-1].date()
+
+        mock_ticker = MagicMock()
+        mock_ticker.history.return_value = df
+        mock_ticker.fast_info.last_price = None
+
+        with patch("src.analysis.market_regime.yf.Ticker", return_value=mock_ticker), \
+             patch("src.market.pcr.fetch_pcr", return_value=None), \
+             patch("src.storage.cache_store.cache_store.get", return_value=None), \
+             patch("src.storage.cache_store.cache_store.set"):
+            result = RegimeDetector()._detect()
+
+        hist = result["nifty_history"]
+        assert hist.index.tz is None
+        assert hist.index[-1].date() == last_ist_date, (
+            f"Nifty last bar relabeled {hist.index[-1].date()} (expected {last_ist_date})"
+        )
+        assert abs(hist["Close"].iloc[-1] - df["Close"].iloc[-1]) < 0.01
+
     def test_empty_nifty_history_roundtrip(self):
         """Empty DataFrame (unknown regime) must round-trip without error."""
         original = _make_regime_result()

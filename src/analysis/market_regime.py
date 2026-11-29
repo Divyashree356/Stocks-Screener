@@ -5,12 +5,12 @@ from typing import Optional
 import yfinance as yf
 import pandas as pd
 
-from src.core.indicators import calculate_ema, calculate_adx
+from src.core.indicators import calculate_adx
 import config
 
 _DISK_CACHE_TTL = 5 * 60  # 5 minutes — cross-process consistency
 _DISK_STALE_TTL = 7 * 24 * 60 * 60  # 7 days — emergency fallback when ^NSEI fetch fails
-_DISK_CACHE_KEY = "regime:nifty"
+_DISK_CACHE_KEY = "regime:nifty:v2"  # v2: nifty_history dates fixed (were shifted 1 day early)
 
 
 _DISK_STRIP_KEYS = {"is_stale", "stale_seconds", "_fetched_at"}
@@ -43,6 +43,44 @@ def _regime_from_disk(data: dict) -> dict:
     else:
         nifty_history = pd.DataFrame()
     return {**data, "nifty_history": nifty_history}
+
+
+def classify_regime(df: pd.DataFrame) -> dict:
+    """Pure regime rule — the ONE classifier for live (RegimeDetector) and sim (PaperTrader).
+
+    Input: daily OHLC, finished bars only (caller drops any forming bar).
+    Bull  = close > EMA50 and > EMA200 and ADX > REGIME_BULL_ADX_MIN
+    Bear  = close < EMA50 and < EMA200 and ADX > REGIME_BEAR_ADX_MIN
+    else sideways. EMA200 skipped if < 200 bars. < 50 bars → unknown.
+    EMAs use adjust=False (recursive, stable regardless of history length).
+    """
+    close = df["Close"].dropna()
+    if len(close) < 50:
+        return {"regime": "unknown", "price": None, "ema_50": None, "ema_200": None, "adx": None}
+    df = df.loc[close.index]
+    price = float(close.iloc[-1])
+    ema_50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+    ema_200 = float(close.ewm(span=200, adjust=False).mean().iloc[-1]) if len(close) >= 200 else None
+    adx_series = calculate_adx(df, period=14)
+    adx = float(adx_series.iloc[-1]) if len(adx_series) else 0.0
+    if pd.isna(adx):
+        adx = 0.0
+
+    above = price > ema_50 and (ema_200 is None or price > ema_200)
+    below = price < ema_50 and (ema_200 is None or price < ema_200)
+    if above and adx > config.REGIME_BULL_ADX_MIN:
+        regime = "bull"
+    elif below and adx > config.REGIME_BEAR_ADX_MIN:
+        regime = "bear"
+    else:
+        regime = "sideways"
+    return {"regime": regime, "price": price, "ema_50": ema_50, "ema_200": ema_200, "adx": adx}
+
+
+def _finished_bars(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop today's still-forming bar during market hours (same rule as P0-5 dual-bar)."""
+    from src.core.screener import _has_forming_bar
+    return df.iloc[:-1] if len(df) > 1 and _has_forming_bar(df) else df
 
 
 class RegimeDetector:
@@ -114,7 +152,8 @@ class RegimeDetector:
             df = None
             for _attempt in range(3):
                 try:
-                    df = ticker.history(period="1y", interval="1d")
+                    # 2y: EMA200 needs well over 200 bars to settle
+                    df = ticker.history(period="2y", interval="1d")
                 except Exception:
                     df = None
                 if df is not None and not df.empty and len(df) >= 50:
@@ -128,46 +167,33 @@ class RegimeDetector:
                 # fine for RS. Only UNKNOWN on true cold start (nothing cached anywhere).
                 return self._fallback_regime()
 
-            # Calculate indicators — EMA200 needs 200 candles; fall back to EMA50-only when short history
-            ema_50 = calculate_ema(df['Close'], 50)
-            ema_200 = calculate_ema(df['Close'], 200) if len(df) >= 200 else None
-            adx_series = calculate_adx(df, period=14)
-
-            current_price = float(df['Close'].dropna().iloc[-1])
+            # Classify on FINISHED bars only (P1-3): a live intraday price let the
+            # regime flip during the day and differ from sim. Shared rule with sim.
+            cls = classify_regime(_finished_bars(df))
+            if cls["regime"] == "unknown":
+                return self._fallback_regime()
+            regime = cls["regime"]
+            current_price = cls["price"]
+            ema_50_val, ema_200_val, adx_val = cls["ema_50"], cls["ema_200"], cls["adx"]
+            ema_note = "EMA 50 & 200" if ema_200_val else "EMA 50"
+            # Display only: header shows the latest Nifty print. Never used to classify.
             try:
                 live = ticker.fast_info.last_price
-                # Sanity check: reject live price if >50% off OHLCV close (yfinance returns garbage for ^NSEI)
+                # Sanity check: reject if >50% off close (yfinance returns garbage for ^NSEI)
                 if live and live > 0 and abs(live - current_price) / current_price < 0.5:
                     current_price = float(live)
             except Exception:
                 pass
-            ema_50_val = float(ema_50.iloc[-1])
-            ema_200_val = float(ema_200.iloc[-1]) if ema_200 is not None else None
-            adx_val = float(adx_series.iloc[-1])
 
-            # Classify regime
-            if ema_200_val is not None:
-                above_200 = current_price > ema_200_val
-                below_200 = current_price < ema_200_val
-            else:
-                above_200 = below_200 = None  # unknown — use EMA50 only
-
-            above_50 = current_price > ema_50_val
-
-            if above_50 and (above_200 is None or above_200) and adx_val > 25:
-                regime = "bull"
+            if regime == "bull":
                 adjustment = 0
-                ema_note = "EMA 50 & 200" if ema_200_val else "EMA 50"
                 message = f"Strong uptrend — Nifty above {ema_note}, ADX {adx_val:.1f} confirms trend strength"
-            elif not above_50 and (below_200 is None or below_200) and adx_val > 25:
-                regime = "bear"
+            elif regime == "bear":
                 adjustment = config.REGIME_BEAR_ADJUSTMENT
-                ema_note = "EMA 50 & 200" if ema_200_val else "EMA 50"
                 message = f"Confirmed downtrend — Nifty below {ema_note}, ADX {adx_val:.1f}. Threshold raised by +{adjustment}"
             else:
-                regime = "sideways"
                 adjustment = config.REGIME_SIDEWAYS_ADJUSTMENT
-                if adx_val > 25:
+                if adx_val > config.REGIME_BULL_ADX_MIN:
                     message = f"Transitional market — mixed EMA signals, ADX {adx_val:.1f}. Threshold raised by +{adjustment}"
                 else:
                     message = f"Range-bound market — weak trend (ADX {adx_val:.1f}). Threshold raised by +{adjustment}"
@@ -180,8 +206,11 @@ class RegimeDetector:
 
             # 35 rows covers RS_LOOKBACK_LONG=25 (+1 for return calc + buffer)
             nifty_hist = df[["Close"]].tail(35)
+            # Drop tz but KEEP the IST wall-clock date. ^NSEI bars are IST midnight;
+            # tz_convert("UTC") first would make them 18:30 of the previous day and
+            # normalize() would then file every bar one trading day early.
             if nifty_hist.index.tz is not None:
-                nifty_hist.index = nifty_hist.index.tz_convert("UTC").tz_localize(None)
+                nifty_hist.index = nifty_hist.index.tz_localize(None)
             nifty_hist.index = nifty_hist.index.normalize()
 
             result = {

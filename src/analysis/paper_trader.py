@@ -9,6 +9,7 @@ import hashlib
 import time
 import json
 import logging
+import math
 import pickle  # noqa: S403 — used only for local sim cache files, never for untrusted data
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -38,7 +39,8 @@ from src.core.models import Stock
 from src.core.scoring_long import long_large_cap_gate
 from src.core.indicators.volatility import detect_consolidation_breakout, detect_ascending_flag
 from src.data.delivery_history import get_historical_delivery, get_delivery_zscore_as_of
-from src.data.breadth_history import store_breadth, get_historical_breadth_penalty
+from src.data.stock_fetcher import blank_fake_bars
+from src.market.breadth import breadth_series, breadth_penalty, nifty50_symbols
 from src.market.sector_strength import SECTOR_INDEX_MAP, INDUSTRY_INDEX_MAP, PENALTY_WEAK_SECTOR, BONUS_STRONG_SECTOR
 from src.trading.position_sizer import PositionSizer
 import config
@@ -56,6 +58,83 @@ logger = logging.getLogger(__name__)
 
 NIFTY_TICKER = "^NSEI"
 VIX_TICKER = "^INDIAVIX"
+
+# Bump when sim flow changes what gets stored in the signal cache (not scoring —
+# that's SCORING_VERSION). 1 = P1-2: market_cap computed for all modes.
+_SIM_FLOW_VERSION = 4  # 2 = P1-4: no low-volume partial-candle drop; 3 = P1-6: entry at D open; 4 = P4-4d fake bars
+
+
+def _sim_market_cap(meta: dict, price: float) -> Optional[int]:
+    """Market cap = shares × price (same formula as live scan). None if shares unknown."""
+    shares = (meta or {}).get("shares_outstanding")
+    return int(shares * price) if shares else None
+
+
+def _target_cap_category(mktcap: Optional[float]) -> str:
+    """Category for target/SL caps — exact mirror of live screener.py (None → mid_cap)."""
+    return "large_cap" if (mktcap or 0) >= 2e12 else "mid_cap"
+
+
+# ── P1-6: real fills. Signal decided at D-1 close, bought at D OPEN (gap risk). ──
+# Stop/target stay the rupee levels the signal printed (what the user places live).
+_NEAR_STOP_FALLBACK_PCT = 1.0  # same as live screener when ATR missing
+_UNSET = object()  # P1-7: grace_disaster_pct default = config.SL_GRACE_HARD_BREACH; None = off
+
+
+def _valid_px(x) -> bool:
+    try:
+        return x is not None and not math.isnan(float(x)) and float(x) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _valid_bar(row) -> bool:
+    """Row has real High/Low/Close (not a missing/blanked bar). NaN rows used to fall
+    through every comparison and exit at a NaN close — a fake loss (review fix #1)."""
+    if row is None:
+        return False
+    try:
+        return all(pd.notna(row.get(k)) for k in ("High", "Low", "Close"))
+    except Exception:
+        return False
+
+
+def _entry_fill(day_open, fallback_close: float, stop: float, target: float) -> tuple:
+    """(entry_price | None, tag). Mirrors the user's morning check: open <= stop or
+    open >= target → skip. Missing open → D-1 close (counted as 'open_missing')."""
+    if not _valid_px(day_open):
+        return fallback_close, "open_missing"
+    o = float(day_open)
+    if o <= stop:
+        return None, "gap:below_stop"
+    if o >= target:
+        return None, "gap:above_target"
+    return o, "open"
+
+
+def _stop_exit_price(day_open, stop: float) -> float:
+    """Gap down through the stop fills at the (worse) open, not the stop."""
+    return min(float(day_open), stop) if _valid_px(day_open) else stop
+
+
+def _target_exit_price(day_open, target: float) -> float:
+    """Gap up through the target fills at the (better) open."""
+    return max(float(day_open), target) if _valid_px(day_open) else target
+
+
+def _near_stop(entry: float, stop: float, atr, mult: float = 1.0) -> bool:
+    """Entry within mult×ATR of the stop (mult=1 = live near-stop warning rule)."""
+    gap = entry - stop
+    if _valid_px(atr):
+        return gap < float(atr) * mult
+    return gap / entry * 100 < _NEAR_STOP_FALLBACK_PCT * mult
+
+
+def _near_stop_gate(entry: float, stop: float, atr, gate_atr: float) -> Optional[str]:
+    """P5-10: rejection reason when the gate is on and entry is within gate_atr×ATR of stop."""
+    if gate_atr and gate_atr > 0 and _near_stop(entry, stop, atr, mult=gate_atr):
+        return "swing:reject:near_stop"
+    return None
 
 
 @dataclass
@@ -101,6 +180,9 @@ class _OpenPosition:
     peak_return_pct: float = 0.0  # max favorable excursion % seen during hold
     grace_extended: bool = False  # grace period extension applied once already
     entry_dip_pct: float = 0.0  # % below 60d high at entry (diagnostic — knife vs shallow pullback)
+    near_stop_open: bool = False  # P1-6: bought within 1×ATR of stop (measure only, not a gate)
+    entry_fill: str = "open"      # P1-6: "open" | "open_missing" (fell back to D-1 close)
+    grace_disaster: bool = False  # P1-7: closed by the disaster stop during grace
 
 
 @dataclass
@@ -120,6 +202,7 @@ class SimulationResult:
     component_avgs: Dict[str, Dict[str, float]] = field(default_factory=dict)
     rejections: Dict[str, int] = field(default_factory=dict)
     pattern_breakdown: Dict[str, Dict] = field(default_factory=dict)
+    gap_stats: Dict[str, Dict] = field(default_factory=dict)  # P1-6 near-stop vs normal split
 
 
 class PaperTrader:
@@ -142,6 +225,7 @@ class PaperTrader:
         lower_ext_gates: bool = False,
         sl_grace_days: int = None,
         use_cache: bool = True,
+        grace_disaster_pct=_UNSET,
     ):
         self.mode = mode
         self.max_positions = max_positions
@@ -152,14 +236,22 @@ class PaperTrader:
         self.lower_ext_gates = lower_ext_gates    # kept for CLI compat, no longer affects logic
         self.sl_grace_days = sl_grace_days if sl_grace_days is not None else config.SL_GRACE_DAYS
         self.use_cache = use_cache
+        # P1-7: during grace, sell if price falls this % below the stop (a broker order
+        # placed day 1 at stop×(1−pct)). Mirrors live tracker SL_GRACE_HARD_BREACH. None = off.
+        self.grace_disaster_pct = (config.SL_GRACE_HARD_BREACH * 100
+                                   if grace_disaster_pct is _UNSET else grace_disaster_pct)
         self._closed_trades: List[dict] = []
         self._recently_stopped: Dict[str, date] = {}  # symbol → SL exit date; skip re-entry for 5d
         self._stock_meta: Dict[str, dict] = {}
         self._capital: float = 0.0
         self._position_size: float = 0.0
         self._rejections: Dict[str, int] = {}  # symbol → {sector, industry}
+        self._rejections_info: Dict[str, int] = {}  # P1-6 counters that are not rejections
         self._ind_cache: Dict[str, pd.DataFrame] = {}
         self._sig_cache: Dict[str, dict] = {}
+        # P1-5: breadth = current Nifty50 names, computed in memory per run (no DB)
+        self._breadth_syms: List[str] = []
+        self._breadth_by_day: Dict[date, float] = {}
         self._sig_cache_file: Optional[Path] = None
         self._sig_cache_dirty: bool = False
 
@@ -188,7 +280,9 @@ class PaperTrader:
             progress.update(t_meta, completed=True)
 
             t_data = progress.add_task("Fetching historical data...", total=None)
-            all_data = self._fetch_data(symbols, start_date, fetch_period)
+            self._breadth_syms = nifty50_symbols()
+            all_data = self._fetch_data(symbols, start_date, fetch_period, extra=self._breadth_syms)
+            all_data = blank_fake_bars(all_data)  # P4-4d: holiday placeholder bars → NaN
             progress.update(t_data, completed=True)
 
             t_ind = progress.add_task("Pre-computing indicators...", total=None)
@@ -203,7 +297,7 @@ class PaperTrader:
             trading_days = self._trading_days(all_data, symbols, start_date, end_date)
 
             t_breadth = progress.add_task("Computing historical breadth...", total=None)
-            self._precompute_breadth(all_data, symbols, trading_days)
+            self._precompute_breadth(all_data, trading_days)
             progress.update(t_breadth, completed=True)
 
             t_replay = progress.add_task(f"Replaying {len(trading_days)} days...", total=len(trading_days))
@@ -211,18 +305,22 @@ class PaperTrader:
             max_deployed = capital * config.MAX_CAPITAL_DEPLOYED_PCT / 100
 
             for i, day in enumerate(trading_days):
-                nifty_regime = self._regime(all_data, day)
-                open_positions = self._close_expired(open_positions, all_data, day, nifty_regime)
+                # Exits fill at D's close → D's regime is fair. Entries are decided at
+                # D-1 close → regime/VIX must exclude D (P1-1, no look-ahead).
+                exit_regime = self._regime(all_data, day)
+                open_positions = self._close_expired(open_positions, all_data, day, exit_regime)
+                nifty_regime = self._regime(all_data, day, include_today=False)
                 vix = self._get_vix(all_data, day)
                 vix_high = vix is not None and vix > config.VIX_HALVE_POSITION_THRESHOLD
                 deployed = sum(p.position_value for p in open_positions)
+                new_today: List[_OpenPosition] = []
                 if deployed < max_deployed:
                     held_syms = {p.symbol for p in open_positions}
                     for sym in symbols:
                         deployed = sum(p.position_value for p in open_positions)
                         if sym in held_syms:
                             continue
-                        if sym in self._recently_stopped and day < self._recently_stopped[sym] + timedelta(days=5):
+                        if self._in_cooldown(sym, day):
                             continue
                         if deployed >= max_deployed:
                             break
@@ -230,6 +328,9 @@ class PaperTrader:
                         if pos:
                             open_positions.append(pos)
                             held_syms.add(sym)
+                            new_today.append(pos)
+                # P1-6: bought at D's open → D's own high/low can already hit target/stop
+                open_positions = self._close_same_day(new_today, open_positions, all_data, day, exit_regime)
                 progress.update(t_replay, completed=i + 1)
 
             # Force-close any still-open positions at last available price
@@ -243,6 +344,20 @@ class PaperTrader:
         return self._build_result()
 
     # ── per-day helpers ────────────────────────────────────────────────────────
+
+    def _close_same_day(self, new_today, open_positions, all_data, day, regime):
+        """P1-6: bought at D's open → D's own bar can already hit target/stop. Returns the
+        open-position list without the ones that closed today."""
+        if not new_today:
+            return open_positions
+        kept = self._close_expired(new_today, all_data, day, regime)
+        gone = {id(p) for p in new_today} - {id(p) for p in kept}
+        return [p for p in open_positions if id(p) not in gone]
+
+    def _in_cooldown(self, symbol: str, day: date) -> bool:
+        """Stopped out within SL_REENTRY_COOLDOWN_DAYS (config, same as live) → skip re-entry."""
+        stopped = self._recently_stopped.get(symbol)
+        return stopped is not None and day < stopped + timedelta(days=config.SL_REENTRY_COOLDOWN_DAYS)
 
     def _try_open(
         self, symbol: str, day: date, holding_days: int,
@@ -337,11 +452,10 @@ class PaperTrader:
         if eff_mode == "auto":
             eff_mode = "btst" if tier == "short" else ("swing" if tier == "medium" else "long")
 
-        # Partial candle guard (same as live screener — threshold matches config)
-        avg_vol = df["Volume"].rolling(20).mean().iloc[-1]
-        is_partial = latest["Volume"] < avg_vol * config.PARTIAL_CANDLE_VOLUME_THRESHOLD and len(df) > 1
-        completed_row = df.iloc[-2] if is_partial else latest
-        completed_df = df.iloc[:-1] if is_partial else df
+        # P1-4: history has no forming bars — the last bar (D-1) is always finished.
+        # (Old low-volume guess dropped ~21% of real bars and scored on D-2.)
+        completed_row = latest
+        completed_df = df
 
         # Consolidation breakout (same as live screener — fed into momentum)
         is_cb, _cb_ratio = detect_consolidation_breakout(df)
@@ -374,7 +488,6 @@ class PaperTrader:
 
         # Sub-score defaults (populated per mode below)
         _long_patterns_str = ""
-        _mktcap = None
         vol_spike_score = accum_score = delivery_score = 0
         from src.core.scoring import TechnicalBreakdown
         from src.core.scoring_swing import SwingTechnicalBreakdown, SwingMomentumBreakdown
@@ -387,6 +500,8 @@ class PaperTrader:
         _lmom = LongMomentumBreakdown(0, 0, 0, 0, 0)
 
         meta = self._stock_meta.get(symbol, {})
+        # P1-2: all modes (was long-only → swing/btst always got large-cap caps, unlike live)
+        _mktcap = _sim_market_cap(meta, current_price)
 
         _sig_key = f"{symbol}|{day.isoformat()}|{holding_days}"
         _cached_sig = self._sig_cache.get(_sig_key)
@@ -456,8 +571,6 @@ class PaperTrader:
                 confidence = min(raw, 100)
             elif eff_mode == "long":
                 # Market cap filter: small caps excluded; mid caps require flat base
-                _shares = meta.get("shares_outstanding")
-                _mktcap = int(_shares * current_price) if _shares else None
                 if _mktcap is not None:
                     if _mktcap < 20e9:
                         _reject("long:reject:small_cap")
@@ -531,8 +644,8 @@ class PaperTrader:
             _sl_midsmall_f = config.MAX_STOP_LOSS_MIDSMALL_CAP_LONG if eff_mode == "long" else config.MAX_STOP_LOSS_MIDSMALL_CAP
             _sl_mult_f = config.ATR_STOP_LOSS_MULTIPLIER_LONG if eff_mode == "long" else config.ATR_STOP_LOSS_MULTIPLIER
             # Bug 9 fix: mirror live — pass market_cap_category so mid/small-caps
-            # get wider caps. _mktcap available here (cache or computed at ~460).
-            _mcap_cat_t = "large_cap" if (_mktcap is None or _mktcap >= 2e12) else "mid_cap"
+            # get wider caps. _mktcap computed for all modes (P1-2).
+            _mcap_cat_t = _target_cap_category(_mktcap)
             risk = indicators.get_dynamic_target(
                 historical_df=df, holding_days=holding_days, atr_period=14,
                 multiplier_per_day=config.ATR_TARGET_MULTIPLIER,
@@ -657,8 +770,8 @@ class PaperTrader:
         confidence = max(0, confidence + sector_adj)
 
         # Market breadth penalty (same as live screener)
-        breadth_penalty, _breadth_reason = get_historical_breadth_penalty(day)
-        confidence = max(0, confidence - breadth_penalty)
+        _breadth_pen, _breadth_reason = breadth_penalty(self._breadth_by_day.get(day))
+        confidence = max(0, confidence - _breadth_pen)
 
         # --- Confidence adjustments applied BEFORE signal_type (mirrors live screener order) ---
         # Task 1 gate alignment: live applies ascending-flag bonus + R:R penalty before
@@ -785,6 +898,26 @@ class PaperTrader:
         stop_loss = float(raw_sl) if raw_sl is not None and pd.notna(raw_sl) else current_price * 0.98
         risk_reward = risk.get("risk_reward", 0) or 0  # stored on the position; R:R now penalised pre-signal_type (A2)
 
+        # P1-6: signal levels come from D-1 close; the real buy is D's open.
+        _signal_close = current_price
+        _drow = self._day_row(all_data, symbol, day)
+        if not _valid_bar(_drow):  # stock didn't trade on D → can't buy (review fix #1)
+            _reject("no_bar_on_entry_day")
+            return None
+        current_price, _fill = _entry_fill(
+            _drow.get("Open") if _drow is not None else None, _signal_close, stop_loss, target)
+        if current_price is None:
+            _reject(_fill)
+            return None
+        if _fill == "open_missing":
+            self._rejections_info["open_missing"] = self._rejections_info.get("open_missing", 0) + 1
+        _near = _near_stop(current_price, stop_loss, latest.get("ATR"))
+        if eff_mode == "swing":
+            _gate = _near_stop_gate(current_price, stop_loss, latest.get("ATR"), config.NEAR_STOP_GATE_ATR)
+            if _gate:
+                _reject(_gate)
+                return None
+
         # Position sizing — confidence-aware, risk-based
         position_value = self._capital / self.max_positions  # fallback if no sizer
         if sizer is not None:
@@ -864,7 +997,7 @@ class PaperTrader:
             )
 
         _high60 = float(df["Close"].tail(60).max())
-        _entry_dip = round((_high60 - current_price) / _high60 * 100, 2) if _high60 > 0 else 0.0
+        _entry_dip = round((_high60 - _signal_close) / _high60 * 100, 2) if _high60 > 0 else 0.0  # setup depth at signal
 
         return _OpenPosition(
             trade_id=str(uuid.uuid4()),
@@ -872,6 +1005,8 @@ class PaperTrader:
             signal_date=day,
             entry_price=current_price,
             entry_dip_pct=_entry_dip,
+            near_stop_open=_near,
+            entry_fill=_fill,
             target_price=target,
             stop_loss=stop_loss,
             holding_days=holding_days,
@@ -910,13 +1045,14 @@ class PaperTrader:
         remaining = []
         for pos in positions:
             sym_row = self._day_row(all_data, pos.symbol, day)
-            if sym_row is None:
+            if not _valid_bar(sym_row):  # no real bar today → keep, retry next day
                 remaining.append(pos)
                 continue
 
             day_high = float(sym_row.get("High", pos.entry_price))
             day_low = float(sym_row.get("Low", pos.entry_price))
             day_close = float(sym_row.get("Close", pos.entry_price))
+            day_open = sym_row.get("Open")
 
             # Update peak favorable excursion
             day_return = (day_high - pos.entry_price) / pos.entry_price * 100
@@ -930,14 +1066,19 @@ class PaperTrader:
             in_grace = days_held <= pos.sl_grace_days
 
             if day_low <= pos.stop_loss and not in_grace:
-                exit_price = pos.stop_loss
+                exit_price = _stop_exit_price(day_open, pos.stop_loss)
                 exit_reason = "hit_stoploss"
+            elif (in_grace and self.grace_disaster_pct is not None
+                  and day_low <= pos.stop_loss * (1 - self.grace_disaster_pct / 100)):
+                exit_price = _stop_exit_price(day_open, pos.stop_loss * (1 - self.grace_disaster_pct / 100))
+                exit_reason = "hit_stoploss"
+                pos.grace_disaster = True
             elif day_low <= pos.stop_loss and in_grace and not pos.grace_extended:
                 # SL hit during grace — extend exit_date once only
                 pos.exit_date = pos.exit_date + timedelta(days=pos.sl_grace_days)
                 pos.grace_extended = True
             elif day_high >= pos.target_price:
-                exit_price = pos.target_price
+                exit_price = _target_exit_price(day_open, pos.target_price)
                 exit_reason = "hit_target"
             elif (days_held >= config.REGIME_EXIT_MIN_DAYS
                   and regime in ("sideways", "bear")
@@ -968,10 +1109,20 @@ class PaperTrader:
         return False
 
     def _force_close(self, pos: _OpenPosition, all_data: pd.DataFrame, day: date) -> None:
-        sym_row = self._day_row(all_data, pos.symbol, day)
-        close = float(sym_row.get("Close", pos.entry_price)) if sym_row is not None else pos.entry_price
+        close = self._last_valid_close(all_data, pos.symbol, day)
+        if close is None:
+            close = pos.entry_price
         ret = (close - pos.entry_price) / pos.entry_price * 100
         self._record_closed(pos, day, close, "expired", ret)
+
+    def _last_valid_close(self, all_data: pd.DataFrame, symbol: str, day: date) -> Optional[float]:
+        """Last non-NaN close on or before `day` (review fix #1)."""
+        try:
+            df = all_data[symbol] if isinstance(all_data.columns, pd.MultiIndex) else all_data
+            c = df.loc[df.index.date <= day, "Close"].dropna()
+            return float(c.iloc[-1]) if len(c) else None
+        except Exception:
+            return None
 
     def _record_closed(
         self, pos: _OpenPosition, exit_date: date, exit_price: float, exit_reason: str, ret_pct: float
@@ -1029,6 +1180,9 @@ class PaperTrader:
             "extensions": pos.extensions,
             "entry_dip_pct": pos.entry_dip_pct,
             "peak_return_pct": pos.peak_return_pct,
+            "near_stop_open": pos.near_stop_open,
+            "entry_fill": pos.entry_fill,
+            "grace_disaster": pos.grace_disaster,
             "rs_score": pos.rs_score,
         })
 
@@ -1077,6 +1231,7 @@ class PaperTrader:
                 "SWING_PULLBACK_MAX_DEPTH_PCT", "SWING_PULLBACK_SL_BUFFER_PCT",
             ]
         ]
+        vals.append(("_SIM_FLOW_VERSION", _SIM_FLOW_VERSION))  # module-level sim flow version
         return hashlib.md5(str(vals).encode()).hexdigest()[:8]
 
     def _load_sig_cache(self, symbols: List[str], fetch_period: str) -> None:
@@ -1213,14 +1368,18 @@ class PaperTrader:
             json.dump(result, f)
         return result
 
-    def _fetch_data(self, symbols: List[str], start_date: date, fetch_period: str = "1y") -> pd.DataFrame:
-        """Bulk OHLCV fetch via yfinance. Cached to JSON for 24h."""
+    def _fetch_data(
+        self, symbols: List[str], start_date: date, fetch_period: str = "1y", extra: List[str] = (),
+    ) -> pd.DataFrame:
+        """Bulk OHLCV fetch via yfinance. Cached to JSON for 24h.
+        extra: additional tickers needed for context only (e.g. Nifty50 for breadth)."""
+        extra = [x for x in extra if x not in set(symbols)]
         _CACHE_DIR.mkdir(parents=True, exist_ok=True)
         # Swing needs 400-bar warmup too: SMA200 slope (technical, 8pts) + the pullback
         # uptrend guard both require 220+ bars. 90 starved TRAIN → 0 trades early (mirror
         # of the live piece-1 fix that bumped swing OHLCV fetch 3mo → 1y).
         warmup_days = 400 if self.mode in ("long", "auto", "swing") else 90
-        key = self._cache_key(list(symbols) + [NIFTY_TICKER, VIX_TICKER] + _ALL_SECTOR_TICKERS + [fetch_period, self.mode, f"w{warmup_days}"])
+        key = self._cache_key(list(symbols) + list(extra) + [NIFTY_TICKER, VIX_TICKER] + _ALL_SECTOR_TICKERS + [fetch_period, self.mode, f"w{warmup_days}"])
         data_path = _CACHE_DIR / f"ohlcv_{key}.json"
 
         if self.use_cache and self._cache_valid(data_path):
@@ -1242,7 +1401,7 @@ class PaperTrader:
             logger.warning("sim ohlcv cache corrupted (Nifty has no data), re-downloading: %s", data_path)
             data_path.unlink(missing_ok=True)
 
-        download_syms = list(symbols) + [NIFTY_TICKER, VIX_TICKER] + _ALL_SECTOR_TICKERS
+        download_syms = list(symbols) + list(extra) + [NIFTY_TICKER, VIX_TICKER] + _ALL_SECTOR_TICKERS
         warmup_start = start_date - timedelta(days=warmup_days)
         df = pd.DataFrame()
         for attempt in range(1, 4):
@@ -1317,23 +1476,31 @@ class PaperTrader:
             return None
 
     def _get_vix(self, all_data: pd.DataFrame, day: date) -> Optional[float]:
+        """Last VIX close strictly before `day` (entry decided at D-1 close — no look-ahead)."""
         try:
             if isinstance(all_data.columns, pd.MultiIndex) and VIX_TICKER in all_data.columns:
                 vix_df = all_data[VIX_TICKER]
-                rows = vix_df[vix_df.index.date == day].dropna(subset=["Close"])
+                rows = vix_df[vix_df.index.date < day].dropna(subset=["Close"])
                 if not rows.empty:
-                    return float(rows["Close"].iloc[0])
+                    return float(rows["Close"].iloc[-1])
         except Exception:
             pass
         return None
 
-    def _regime(self, all_data: pd.DataFrame, day: date) -> str:
+    def _regime(self, all_data: pd.DataFrame, day: date, include_today: bool = True) -> str:
+        """Nifty regime as of `day`.
+
+        include_today=True  → uses D's close (exits: decided/filled at D's close).
+        include_today=False → bars before D only (entries: decided at D-1 close).
+        """
         try:
             if isinstance(all_data.columns, pd.MultiIndex) and NIFTY_TICKER in all_data.columns:
                 nifty = all_data[NIFTY_TICKER]
             else:
                 return "unknown"
-            sliced = nifty[nifty.index.date <= day].dropna(subset=["Close"])
+            dates = nifty.index.date
+            mask = dates <= day if include_today else dates < day
+            sliced = nifty[mask].dropna(subset=["Close"])
             return self._calc_regime(sliced)
         except Exception:
             return "unknown"
@@ -1387,59 +1554,30 @@ class PaperTrader:
         except Exception:
             return None
 
-    def _precompute_breadth(
-        self, all_data: pd.DataFrame, symbols: List[str], trading_days: List[date]
-    ) -> None:
-        """Compute % of Nifty50 stocks above SMA20 per trading day and bulk-store.
+    def _precompute_breadth(self, all_data: pd.DataFrame, trading_days: List[date]) -> None:
+        """Breadth per trading day → self._breadth_by_day (in memory, no DB).
 
-        Pre-computes SMA20 series once per symbol (O(N)), then looks up by date.
-        Uses shift(1) so day D uses D-1 close — no look-ahead.
-        Batch-inserts all days in one DB transaction.
+        Same rule as live (src.market.breadth): % of CURRENT Nifty50 names above SMA20.
+        Day D uses the breadth of the last bar before D (entry decided at D-1 close).
+        P1-5: was the sim's own universe + DB 'INSERT OR IGNORE' (first run won forever).
+        Known bias: today's constituents applied to past dates (survivorship, small).
         """
-        tracked = [s for s in symbols if isinstance(all_data.columns, pd.MultiIndex) and s in all_data.columns]
-        if not tracked:
+        self._breadth_by_day = {}
+        if not isinstance(all_data.columns, pd.MultiIndex):
             return
-
-        # Pre-compute above_sma20 boolean series per symbol (shift=1 → no look-ahead)
-        above_map: Dict[str, pd.Series] = {}
-        for sym in tracked:
-            try:
-                df = all_data[sym] if isinstance(all_data.columns, pd.MultiIndex) else all_data
-                close = df["Close"].dropna()
-                sma20 = close.rolling(20).mean()
-                above_map[sym] = (close > sma20).shift(1)  # D uses D-1 value
-            except Exception:
-                continue
-
-        rows = []
+        cols = [s for s in self._breadth_syms if s in all_data.columns.get_level_values(0)]
+        if not cols:
+            return
+        closes = pd.DataFrame({s: all_data[s]["Close"] for s in cols})
+        series = breadth_series(closes)
+        if series.empty:
+            return
+        dates = series.index.date
+        import bisect
         for day in trading_days:
-            above = 0
-            total = 0
-            for sym, series in above_map.items():
-                try:
-                    mask = series.index.date == day
-                    if not mask.any():
-                        continue
-                    val = series[mask].iloc[0]
-                    if pd.isna(val):
-                        continue
-                    total += 1
-                    if bool(val):
-                        above += 1
-                except Exception:
-                    continue
-            if total > 0:
-                rows.append((day.isoformat(), round(above / total * 100, 1)))
-
-        if rows:
-            from src.storage.database import get_db
-            conn = get_db()
-            with conn:
-                conn.executemany(
-                    "INSERT OR IGNORE INTO breadth_history (date, pct_above_sma20) VALUES (?, ?)",
-                    rows,
-                )
-            conn.close()
+            k = bisect.bisect_left(dates, day) - 1  # last bar strictly before `day`
+            if k >= 0:
+                self._breadth_by_day[day] = float(series.iloc[k])
 
     def _signal_type(
         self, confidence: int, regime: str, mode: str, tier: str,
@@ -1500,26 +1638,9 @@ class PaperTrader:
         return "HOLD"
 
     def _calc_regime(self, df: pd.DataFrame) -> str:
-        if len(df) < 50:
-            return "unknown"
-        close = df["Close"]
-        current = close.iloc[-1]
-        ema50 = close.ewm(span=50, adjust=False).mean().iloc[-1]
-        adx_series = calculate_adx(df, period=14)
-        adx = adx_series.iloc[-1] if len(adx_series) > 0 else 0
-        if len(df) >= 200:
-            ema200 = close.ewm(span=200, adjust=False).mean().iloc[-1]
-            if current > ema50 and current > ema200 and adx > 25:
-                return "bull"
-            elif current < ema50 and current < ema200 and adx > 20:
-                return "bear"
-            return "sideways"
-        else:
-            if current > ema50 and adx > 25:
-                return "bull"
-            elif current < ema50 and adx > 20:
-                return "bear"
-            return "sideways"
+        """Shared rule with live (P1-3) — see market_regime.classify_regime."""
+        from src.analysis.market_regime import classify_regime
+        return classify_regime(df)["regime"]
 
     # ── persistence + result ───────────────────────────────────────────────────
 
@@ -1550,6 +1671,22 @@ class PaperTrader:
                     ))
         finally:
             conn.close()
+
+    def _gap_stats(self) -> Dict[str, Dict]:
+        """P1-6 measure: trades bought within 1×ATR of stop vs the rest (not a gate)."""
+        out: Dict[str, Dict] = {}
+        for key, flag in (("near_stop", True), ("normal", False)):
+            grp = [t for t in self._closed_trades if bool(t.get("near_stop_open")) is flag]
+            n = len(grp)
+            w = sum(1 for t in grp if t["outcome"] == "win")
+            out[key] = {
+                "trades": n, "wins": w,
+                "win_rate": round(w / n * 100, 1) if n else 0.0,
+                "avg_return_pct": round(sum(t["actual_return_pct"] for t in grp) / n, 2) if n else 0.0,
+                "pnl": round(sum(t["actual_return_pct"] / 100 * t.get("position_value", 0) for t in grp), 0),
+            }
+        out["open_missing"] = {"count": self._rejections_info.get("open_missing", 0)}
+        return out
 
     def _build_result(self) -> SimulationResult:
         if not self._closed_trades:
@@ -1582,6 +1719,7 @@ class PaperTrader:
         )
 
         result.rejections = dict(sorted(self._rejections.items(), key=lambda x: -x[1]))
+        result.gap_stats = self._gap_stats()
 
         # Component correlation: avg score for wins vs losses
         all_components = [

@@ -277,7 +277,8 @@ class StockClient:
             futures = {executor.submit(_fetch_one, sym): sym for sym in misses}
             for future in as_completed(futures):
                 sym, meta = future.result()
-                if meta:  # only store successful fetches — empty dict = failed, retry next run
+                # only store real fetches — {} or all-None (rate-limited yfinance) = retry next run
+                if meta and any(v is not None for v in meta.values()):
                     fetched[sym] = meta
                 result[sym] = meta
 
